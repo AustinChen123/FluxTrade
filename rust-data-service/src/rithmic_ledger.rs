@@ -11,6 +11,9 @@ mod capture;
 #[path = "connector/rithmic/ledger.rs"]
 pub(crate) mod ledger;
 
+#[path = "connector/rithmic/login_ledger.rs"]
+pub(crate) mod login_ledger;
+
 #[path = "connector/rithmic/ledger_runtime.rs"]
 pub(crate) mod ledger_runtime;
 

@@ -326,6 +326,7 @@ enum IncomingMessage {
 pub(crate) struct RithmicConnection {
     socket: RithmicSocket,
     session: RithmicSession,
+    login_ledger: super::login_ledger::LoginGuard,
     response_timeout: Duration,
     heartbeat_deadline: Instant,
     awaiting_heartbeat: bool,
@@ -734,19 +735,25 @@ pub(super) async fn connect_with_maintenance_guard_and_capture(
     maintenance_active: MaintenanceGuard,
     capture: super::capture::CaptureHandle,
 ) -> Result<RithmicConnection> {
+    let plant = login.plant_label();
     let mut session = RithmicSession::new(login);
 
     ensure_provider_io_allowed(maintenance_active.as_ref())
         .map_err(|error| mark_connect_phase(error, ConnectPhase::DiscoveryWebsocket))?;
     let (mut discovery, _) = match timeout(response_timeout, connect_async(url)).await {
-        Ok(Ok(connection)) => connection,
+        Ok(Ok(connection)) => {
+            super::login_ledger::socket(plant, "system_info", Ok(()));
+            connection
+        }
         Ok(Err(error)) => {
+            super::login_ledger::socket(plant, "system_info", Err("websocket_connect_failed"));
             return Err(mark_connect_phase(
                 mark_retryable_transport(error.into()),
                 ConnectPhase::DiscoveryWebsocket,
             ));
         }
         Err(error) => {
+            super::login_ledger::socket(plant, "system_info", Err("websocket_connect_timeout"));
             return Err(mark_connect_phase(
                 mark_retryable_transport(
                     anyhow::Error::new(error).context("Rithmic system-info connection timed out"),
@@ -781,14 +788,19 @@ pub(super) async fn connect_with_maintenance_guard_and_capture(
     ensure_provider_io_allowed(maintenance_active.as_ref())
         .map_err(|error| mark_connect_phase(error, ConnectPhase::LoginWebsocket))?;
     let (mut socket, _) = match timeout(response_timeout, connect_async(url)).await {
-        Ok(Ok(connection)) => connection,
+        Ok(Ok(connection)) => {
+            super::login_ledger::socket(plant, "login", Ok(()));
+            connection
+        }
         Ok(Err(error)) => {
+            super::login_ledger::socket(plant, "login", Err("websocket_connect_failed"));
             return Err(mark_connect_phase(
                 mark_retryable_transport(error.into()),
                 ConnectPhase::LoginWebsocket,
             ));
         }
         Err(error) => {
+            super::login_ledger::socket(plant, "login", Err("websocket_connect_timeout"));
             return Err(mark_connect_phase(
                 mark_retryable_transport(
                     anyhow::Error::new(error).context("Rithmic login connection timed out"),
@@ -797,31 +809,53 @@ pub(super) async fn connect_with_maintenance_guard_and_capture(
             ));
         }
     };
+    let mut login_ledger = super::login_ledger::LoginGuard::new(plant);
     let login_exchange = async {
         session.mark_reconnected()?;
         ensure_provider_io_allowed(maintenance_active.as_ref())?;
-        send_binary(&mut socket, session.begin_login()?, response_timeout).await?;
+        let frame = session.begin_login()?;
+        super::login_ledger::login_sent(plant);
+        send_binary(&mut socket, frame, response_timeout).await?;
         ensure_provider_io_allowed(maintenance_active.as_ref())?;
         let response =
             receive_binary_guarded(&mut socket, response_timeout, maintenance_active.as_ref())
                 .await?;
         session.reject_terminal(&response)?;
-        session.accept_login(&response)
+        let heartbeat = session.accept_login(&response)?;
+        login_ledger.login_ok();
+        Ok::<_, anyhow::Error>(heartbeat)
     }
-    .await
-    .map_err(|error| mark_connect_phase(error, ConnectPhase::LoginExchange))?;
+    .await;
+    let login_exchange = match login_exchange {
+        Ok(value) => value,
+        Err(error) => {
+            if session.state() == super::session::SessionState::Failed {
+                let (reason, code) = super::session::failure_diagnostics(&error);
+                super::login_ledger::rejected(plant, reason, code);
+            }
+            return Err(mark_connect_phase(error, ConnectPhase::LoginExchange));
+        }
+    };
 
     let heartbeat_deadline = async {
         ensure_provider_io_allowed(maintenance_active.as_ref())?;
+        #[cfg(test)]
+        super::login_ledger::wait_before_heartbeat_for_test().await;
         send_binary(&mut socket, login_exchange, response_timeout).await?;
         deadline_after(response_timeout)
     }
-    .await
-    .map_err(|error| mark_connect_phase(error, ConnectPhase::InitialHeartbeat))?;
+    .await;
+    let heartbeat_deadline = match heartbeat_deadline {
+        Ok(deadline) => deadline,
+        Err(error) => {
+            return Err(mark_connect_phase(error, ConnectPhase::InitialHeartbeat));
+        }
+    };
 
     Ok(RithmicConnection {
         socket,
         session,
+        login_ledger,
         response_timeout,
         heartbeat_deadline,
         awaiting_heartbeat: true,
@@ -1149,6 +1183,10 @@ mod capture_path_tests;
 #[cfg(test)]
 #[path = "transport/transport_capture_sink_matrix.rs"]
 mod capture_sink_matrix;
+
+#[cfg(test)]
+#[path = "transport/login_ledger_tests.rs"]
+mod login_ledger_tests;
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -2263,7 +2301,7 @@ pub(crate) mod tests {
             .unwrap();
     }
 
-    fn assert_template(message: Message, expected: i32) {
+    pub(super) fn assert_template(message: Message, expected: i32) {
         let Message::Binary(payload) = message else {
             panic!("expected binary Rithmic message");
         };

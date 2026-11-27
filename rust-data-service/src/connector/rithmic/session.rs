@@ -145,6 +145,15 @@ pub(crate) struct LoginParameters {
 }
 
 impl LoginParameters {
+    pub(crate) fn plant_label(&self) -> &'static str {
+        match self.plant {
+            Plant::Ticker => "ticker",
+            Plant::Order => "order",
+            Plant::History => "history",
+            Plant::Pnl => "pnl",
+        }
+    }
+
     pub(crate) fn new(
         user: String,
         password: String,

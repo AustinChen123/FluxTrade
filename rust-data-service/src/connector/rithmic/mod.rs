@@ -24,6 +24,8 @@ pub(crate) mod history_runtime;
 #[allow(dead_code)]
 mod ledger;
 
+mod login_ledger;
+
 pub(crate) mod ledger_runtime;
 
 #[allow(dead_code)]
