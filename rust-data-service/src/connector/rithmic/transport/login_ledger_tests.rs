@@ -5,6 +5,506 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::net::TcpListener;
 use tokio_tungstenite::accept_async;
 
+async fn closed_callpoint<F>(listener: &TcpListener, ledger: &std::path::Path, future: F)
+where
+    F: std::future::Future<Output = anyhow::Result<()>>,
+{
+    let result = tokio::time::timeout(std::time::Duration::from_millis(250), future)
+        .await
+        .expect("closed gate call must return without waiting for a provider");
+    assert!(result.is_err(), "the fake server is not a Rithmic provider");
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(25), listener.accept())
+            .await
+            .is_err(),
+        "closed gate opened TCP"
+    );
+    let lines = std::fs::read_to_string(ledger).unwrap_or_default();
+    assert_eq!(
+        lines.lines().count(),
+        0,
+        "closed gate wrote a login ledger line"
+    );
+}
+
+async fn open_callpoint<F>(listener: &TcpListener, future: F)
+where
+    F: std::future::Future<Output = anyhow::Result<()>>,
+{
+    tokio::pin!(future);
+    tokio::select! {
+        accepted = tokio::time::timeout(std::time::Duration::from_secs(2), listener.accept()) => {
+            let (stream, _) = accepted.expect("open gate did not reach fake server").unwrap();
+            drop(stream);
+        }
+        result = &mut future => panic!("call returned before reaching the fake server: {result:?}"),
+    }
+}
+
+fn fake_config(listener: &TcpListener) -> (super::super::config::TestProfile, tempfile::TempDir) {
+    let profile = super::super::config::TestProfile::for_loopback(listener.local_addr().unwrap());
+    let ledger = tempfile::tempdir().unwrap();
+    super::super::login_ledger::set_test_path(ledger.path().join("login.jsonl"));
+    (profile, ledger)
+}
+
+fn set_closed_clock() {
+    super::set_test_now(
+        chrono::DateTime::parse_from_rfc3339("2026-09-19T16:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc),
+    );
+}
+
+fn set_open_clock() {
+    super::set_test_now(
+        chrono::DateTime::parse_from_rfc3339("2026-09-21T16:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc),
+    );
+}
+
+async fn next_binary(socket: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>) {
+    use futures_util::StreamExt;
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            match socket.next().await.unwrap().unwrap() {
+                tokio_tungstenite::tungstenite::Message::Binary(_) => return,
+                tokio_tungstenite::tungstenite::Message::Ping(bytes) => {
+                    use futures_util::SinkExt;
+                    socket
+                        .send(tokio_tungstenite::tungstenite::Message::Pong(bytes))
+                        .await
+                        .unwrap();
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("scripted server timed out waiting for client message");
+}
+
+async fn script_order_stage_then_switch_profile(
+    listener: TcpListener,
+    profile: std::sync::Arc<super::super::config::TestProfile>,
+    pnl_address: std::net::SocketAddr,
+    next_clock: &'static str,
+    switched: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+) {
+    let mut socket = serve_handshake(&listener, 30.0).await;
+    super::tests::send_heartbeat_response(&mut socket).await;
+    next_binary(&mut socket).await; // login-info request
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Binary(
+            codec::encode(&protocol::ResponseLoginInfo {
+                template_id: 301,
+                user_msg: vec!["fluxtrade-ledger-login".into()],
+                rp_code: vec!["0".into()],
+                fcm_id: Some("FCM".into()),
+                ib_id: Some("IB".into()),
+                user_type: Some(3),
+                ..Default::default()
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    next_binary(&mut socket).await; // account-list request
+    for response in [
+        protocol::ResponseAccountList {
+            template_id: 303,
+            user_msg: vec!["fluxtrade-ledger-accounts".into()],
+            rq_handler_rp_code: vec!["0".into()],
+            fcm_id: Some("FCM".into()),
+            ib_id: Some("IB".into()),
+            account_id: Some("ACCOUNT".into()),
+            account_name: Some("Primary".into()),
+            account_currency: Some("USD".into()),
+            ..Default::default()
+        },
+        protocol::ResponseAccountList {
+            template_id: 303,
+            user_msg: vec!["fluxtrade-ledger-accounts".into()],
+            rp_code: vec!["0".into()],
+            ..Default::default()
+        },
+    ] {
+        socket
+            .send(tokio_tungstenite::tungstenite::Message::Binary(
+                codec::encode(&response).unwrap().into(),
+            ))
+            .await
+            .unwrap();
+    }
+    next_binary(&mut socket).await; // orders request
+    profile.set_loopback_url(pnl_address);
+    if let Some(switched) = switched {
+        switched.store(true, Ordering::SeqCst);
+    }
+    super::set_test_now(
+        chrono::DateTime::parse_from_rfc3339(next_clock)
+            .unwrap()
+            .with_timezone(&chrono::Utc),
+    );
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Binary(
+            codec::encode(&protocol::ResponseShowOrders {
+                template_id: 321,
+                user_msg: vec!["fluxtrade-ledger-orders-1".into()],
+                rp_code: vec!["7".into(), "no data".into()],
+                ..Default::default()
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+}
+
+fn pnl_test_guard(
+    close_when: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+) -> MaintenanceGuard {
+    super::test_maintenance_guard_from_bool(move || {
+        close_when
+            .as_ref()
+            .is_some_and(|closed| closed.load(Ordering::SeqCst))
+            || super::maintenance_active(super::TEST_NOW.with(std::cell::Cell::get))
+    })
+}
+
+macro_rules! callpoint_pair {
+    ($closed_test:ident, $open_test:ident, $call:expr) => {
+        #[tokio::test]
+        async fn $closed_test() {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let (profile, ledger_dir) = fake_config(&listener);
+            set_closed_clock();
+            let ledger = ledger_dir.path().join("login.jsonl");
+            closed_callpoint(&listener, &ledger, ($call)(profile.profile)).await;
+            super::super::login_ledger::disable_for_test();
+        }
+
+        #[tokio::test]
+        async fn $open_test() {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let (profile, _ledger_dir) = fake_config(&listener);
+            set_open_clock();
+            open_callpoint(&listener, ($call)(profile.profile)).await;
+            super::super::login_ledger::disable_for_test();
+        }
+    };
+}
+
+callpoint_pair!(
+    history_download_closed_gate_opens_no_socket,
+    history_download_open_gate_connects,
+    |profile: String| async move {
+        super::super::history_runtime::run(
+            &profile,
+            "RITHMIC:NQ-202609",
+            "CME",
+            "NQU6",
+            1_767_225_600_000,
+            1_767_226_200_000,
+            None,
+        )
+        .await
+        .map(|_| ())
+    }
+);
+
+#[tokio::test]
+async fn ledger_pnl_snapshot_closed_gate_opens_no_pnl_socket_or_ledger_line() {
+    let order_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let pnl_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let profile = std::sync::Arc::new(super::super::config::TestProfile::for_loopback(
+        order_listener.local_addr().unwrap(),
+    ));
+    let ledger_dir = tempfile::tempdir().unwrap();
+    let ledger = ledger_dir.path().join("login.jsonl");
+    super::super::login_ledger::set_test_path(ledger.clone());
+    set_open_clock();
+    let server_profile = std::sync::Arc::clone(&profile);
+    let order_stage_reached = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let pnl_address = pnl_listener.local_addr().unwrap();
+    let server = tokio::spawn(script_order_stage_then_switch_profile(
+        order_listener,
+        server_profile,
+        pnl_address,
+        "2026-09-21T12:00:00Z",
+        Some(std::sync::Arc::clone(&order_stage_reached)),
+    ));
+    let guard = pnl_test_guard(Some(order_stage_reached));
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        super::super::ledger_runtime::run_with_recovery_guarded_for_test(
+            &profile.profile,
+            None,
+            None,
+            guard,
+        ),
+    )
+    .await
+    .expect("closed PNL gate call timed out");
+    let error = result.expect_err("the fake PNL provider must not complete a snapshot");
+    assert_eq!(super::connect_failure_kind(&error), "maintenance");
+    server.await.unwrap();
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(50), pnl_listener.accept())
+            .await
+            .is_err()
+    );
+    let content = std::fs::read_to_string(ledger).unwrap();
+    assert!(
+        content
+            .lines()
+            .any(|line| line.contains("\"plant\":\"order\"")
+                && line.contains("\"event\":\"login_ok\"")),
+        "ORDER stage did not write its login ledger line"
+    );
+    assert!(content
+        .lines()
+        .all(|line| !line.contains("\"plant\":\"pnl\"")));
+    super::super::login_ledger::disable_for_test();
+}
+
+#[tokio::test]
+async fn ledger_pnl_snapshot_open_gate_connects_to_pnl_server() {
+    let order_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let pnl_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let profile = std::sync::Arc::new(super::super::config::TestProfile::for_loopback(
+        order_listener.local_addr().unwrap(),
+    ));
+    let ledger_dir = tempfile::tempdir().unwrap();
+    super::super::login_ledger::set_test_path(ledger_dir.path().join("login.jsonl"));
+    set_open_clock();
+    let server_profile = std::sync::Arc::clone(&profile);
+    let server = tokio::spawn(script_order_stage_then_switch_profile(
+        order_listener,
+        server_profile,
+        pnl_listener.local_addr().unwrap(),
+        "2026-09-21T12:00:00Z",
+        None,
+    ));
+    let guard = pnl_test_guard(None);
+    let profile_name = profile.profile.clone();
+    let future = async move {
+        super::super::ledger_runtime::run_with_recovery_guarded_for_test(
+            &profile_name,
+            None,
+            None,
+            guard,
+        )
+        .await
+        .map(|_| ())
+    };
+    open_callpoint(&pnl_listener, future).await;
+    server.await.unwrap();
+    super::super::login_ledger::disable_for_test();
+}
+
+callpoint_pair!(
+    last_trade_snapshot_closed_gate_opens_no_socket,
+    last_trade_snapshot_open_gate_connects,
+    |profile: String| async move {
+        super::super::last_trade_snapshot::run(
+            &profile,
+            "CME",
+            "NQU6",
+            std::time::Duration::from_secs(3),
+        )
+        .await
+        .map(|_| ())
+    }
+);
+
+#[tokio::test]
+async fn live_reconnect_loop_closed_gate_polls_without_opening_socket_or_ledger() {
+    use super::{PayloadOutcome, ReconnectPolicy, ReconnectRuntimeConfig};
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (_profile, ledger_dir) = fake_config(&listener);
+    let ledger = ledger_dir.path().join("login.jsonl");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let clock_calls = Arc::clone(&calls);
+    let runtime = ReconnectRuntimeConfig::new(
+        std::time::Duration::from_millis(100),
+        ReconnectPolicy::new(
+            std::time::Duration::from_millis(1),
+            std::time::Duration::from_millis(2),
+        )
+        .unwrap(),
+        move || {
+            clock_calls.fetch_add(1, Ordering::SeqCst);
+            chrono::DateTime::parse_from_rfc3339("2026-09-19T16:00:00Z")
+                .unwrap()
+                .with_timezone(&chrono::Utc)
+        },
+    )
+    .with_maintenance_poll_delay(std::time::Duration::from_millis(10));
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    let future = super::run_with_reconnect(
+        &url,
+        super::tests::login(),
+        Vec::new(),
+        |_| Ok(()),
+        |_| Ok(PayloadOutcome::Handled),
+        runtime,
+    );
+    tokio::pin!(future);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(38), &mut future)
+            .await
+            .is_err()
+    );
+    assert!(
+        calls.load(Ordering::SeqCst) >= 3,
+        "fewer than three closed-gate poll cycles"
+    );
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(25), listener.accept())
+            .await
+            .is_err(),
+        "closed reconnect loop opened TCP"
+    );
+    assert_eq!(
+        std::fs::read_to_string(ledger)
+            .unwrap_or_default()
+            .lines()
+            .count(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn live_reconnect_loop_reaches_fake_server_at_maintenance_open() {
+    use super::{PayloadOutcome, ReconnectPolicy, ReconnectRuntimeConfig};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (_profile, _) = fake_config(&listener);
+    let origin = tokio::time::Instant::now();
+    let clock_origin = origin;
+    let runtime = ReconnectRuntimeConfig::new(
+        std::time::Duration::from_millis(100),
+        ReconnectPolicy::new(
+            std::time::Duration::from_millis(1),
+            std::time::Duration::from_millis(2),
+        )
+        .unwrap(),
+        move || {
+            let elapsed = tokio::time::Instant::now().duration_since(clock_origin);
+            chrono::DateTime::parse_from_rfc3339("2026-09-20T21:59:58Z")
+                .unwrap()
+                .with_timezone(&chrono::Utc)
+                + chrono::Duration::from_std(elapsed).unwrap()
+        },
+    )
+    .with_maintenance_poll_delay(std::time::Duration::from_secs(15 * 60));
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    let mut future = Box::pin(super::run_with_reconnect(
+        &url,
+        super::tests::login(),
+        Vec::new(),
+        |_| Ok(()),
+        |_| Ok(PayloadOutcome::Handled),
+        runtime,
+    ));
+    tokio::select! {
+        accepted = tokio::time::timeout(std::time::Duration::from_secs(3), listener.accept()) => { drop(accepted.expect("did not reconnect by open").unwrap().0); }
+        result = &mut future => panic!("reconnect returned before opening: {result:?}"),
+    }
+    assert!(tokio::time::Instant::now().duration_since(origin) < std::time::Duration::from_secs(3));
+    drop(future);
+}
+
+#[tokio::test]
+async fn live_reconnect_loop_open_gate_reaches_fake_server() {
+    use super::{PayloadOutcome, ReconnectPolicy, ReconnectRuntimeConfig};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (_profile, _ledger_dir) = fake_config(&listener);
+    let now = chrono::DateTime::parse_from_rfc3339("2026-09-21T12:00:00Z")
+        .unwrap()
+        .with_timezone(&chrono::Utc);
+    let runtime = ReconnectRuntimeConfig::new(
+        std::time::Duration::from_millis(100),
+        ReconnectPolicy::new(
+            std::time::Duration::from_millis(1),
+            std::time::Duration::from_millis(2),
+        )
+        .unwrap(),
+        move || now,
+    );
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    let future = super::run_with_reconnect(
+        &url,
+        super::tests::login(),
+        Vec::new(),
+        |_| Ok(()),
+        |_| Ok(PayloadOutcome::Handled),
+        runtime,
+    );
+    open_callpoint(&listener, future).await;
+}
+
+#[test]
+fn test_credentials_registry_is_cfg_test_only_and_scanner_rejects_planted_violation() {
+    fn scan(source: &str) -> bool {
+        let occurrences = source.matches("TEST_CREDENTIALS").count();
+        occurrences == 4
+            && source.contains("#[cfg(test)]\nstatic TEST_CREDENTIALS")
+            && source.contains("#[cfg(test)]\nimpl Drop for TestCredentialsRegistration")
+            && source.contains("#[cfg(test)]\npub(crate) fn register_test_credentials")
+            && source.contains("#[cfg(test)]\n    let test_path = TEST_CREDENTIALS")
+    }
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("src/connector/rithmic/config.rs");
+    let source = std::fs::read_to_string(path).unwrap();
+    assert!(scan(&source));
+    assert!(!scan(&format!(
+        "{source}\nfn planted_violation() {{ let _ = TEST_CREDENTIALS; }}"
+    )));
+}
+
+callpoint_pair!(
+    front_month_closed_gate_opens_no_socket,
+    front_month_open_gate_connects,
+    |profile: String| async move {
+        super::super::front_month_runtime::run(
+            &profile,
+            "NQ",
+            "CME",
+            true,
+            std::time::Duration::from_secs(3),
+        )
+        .await
+        .map(|_| ())
+    }
+);
+
+callpoint_pair!(
+    ledger_order_snapshot_closed_gate_opens_no_socket,
+    ledger_order_snapshot_open_gate_connects,
+    |profile: String| async move {
+        super::super::ledger_runtime::run(&profile, None)
+            .await
+            .map(|_| ())
+    }
+);
+
+callpoint_pair!(
+    order_runtime_start_closed_gate_opens_no_socket,
+    order_runtime_start_open_gate_connects,
+    |profile: String| async move {
+        super::super::order_session::connect_and_prepare(&profile, None)
+            .await
+            .map(|(connection, _, _, _)| drop(connection))
+    }
+);
+
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
 fn ledger_path() -> (tempfile::TempDir, std::path::PathBuf) {
@@ -463,7 +963,9 @@ async fn maintenance_after_login_connect_settles_guard_before_send() {
         &url,
         login(),
         Duration::from_secs(2),
-        Arc::new(move || check_calls.fetch_add(1, Ordering::SeqCst) == 5),
+        super::test_maintenance_guard_from_bool(move || {
+            check_calls.fetch_add(1, Ordering::SeqCst) == 5
+        }),
     )
     .await;
     assert!(result.is_err());
@@ -590,6 +1092,332 @@ fn production_sources_have_one_login_send_in_shared_connect() {
     assert_eq!(calls.len(), 1, "production login call sites: {calls:?}");
     assert!(calls[0].0.ends_with("connector/rithmic/transport.rs"));
     assert_eq!(calls[0].1, "connect_with_maintenance_guard_and_capture");
+
+    let connector =
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/connector/rithmic");
+    let ledger = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/rithmic_ledger.rs");
+    for path in [
+        connector.join("transport.rs"),
+        connector.join("order_session.rs"),
+        connector.join("ledger_runtime.rs"),
+        ledger.clone(),
+    ] {
+        let source = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            !source.contains("Arc::new(|| false)"),
+            "constant-false guard at {}",
+            path.display()
+        );
+    }
+    fn gate_source_violations(path_label: &str, source: &str) -> Vec<String> {
+        fn erase_comments_and_literals(source: &str) -> String {
+            let bytes = source.as_bytes();
+            let mut out = vec![b' '; bytes.len()];
+            let (mut i, mut block_depth) = (0, 0usize);
+            while i < bytes.len() {
+                if block_depth > 0 {
+                    if bytes.get(i..i + 2) == Some(b"/*") {
+                        block_depth += 1;
+                        i += 2;
+                    } else if bytes.get(i..i + 2) == Some(b"*/") {
+                        block_depth -= 1;
+                        i += 2;
+                    } else {
+                        if bytes[i] == b'\n' {
+                            out[i] = b'\n';
+                        }
+                        i += 1;
+                    }
+                    continue;
+                }
+                if bytes.get(i..i + 2) == Some(b"//") {
+                    while i < bytes.len() && bytes[i] != b'\n' {
+                        i += 1;
+                    }
+                    continue;
+                }
+                if bytes.get(i..i + 2) == Some(b"/*") {
+                    block_depth = 1;
+                    i += 2;
+                    continue;
+                }
+                let raw_start = if bytes[i] == b'r' || bytes.get(i..i + 2) == Some(b"br") {
+                    let mut j = i + usize::from(bytes[i] == b'b');
+                    if bytes.get(j) == Some(&b'r') {
+                        j += 1;
+                        let mut hashes = 0;
+                        while bytes.get(j) == Some(&b'#') {
+                            hashes += 1;
+                            j += 1;
+                        }
+                        if bytes.get(j) == Some(&b'\"') {
+                            Some((j + 1, hashes))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some((mut j, hashes)) = raw_start {
+                    while j < bytes.len() {
+                        if bytes[j] == b'\"'
+                            && (0..hashes).all(|n| bytes.get(j + 1 + n) == Some(&b'#'))
+                        {
+                            i = j + 1 + hashes;
+                            break;
+                        }
+                        if bytes[j] == b'\n' {
+                            out[j] = b'\n';
+                        }
+                        j += 1;
+                    }
+                    if j >= bytes.len() {
+                        i = bytes.len();
+                    }
+                    continue;
+                }
+                if bytes[i] == b'\"' || bytes[i] == b'\'' {
+                    let quote = bytes[i];
+                    if quote == b'\'' {
+                        let close = (i + 1..bytes.len().min(i + 17))
+                            .find(|&j| bytes[j] == b'\'' || bytes[j] == b'\n');
+                        let is_char = close.is_some_and(|j| {
+                            if bytes[j] != b'\'' {
+                                return false;
+                            }
+                            let content = &bytes[i + 1..j];
+                            std::str::from_utf8(content).is_ok_and(|text| {
+                                text.chars().count() == 1 || text.starts_with('\\')
+                            })
+                        });
+                        if !is_char {
+                            // Keep a lifetime token; only character literals are erased.
+                            out[i] = bytes[i];
+                            i += 1;
+                            continue;
+                        }
+                    }
+                    i += 1;
+                    while i < bytes.len() {
+                        if bytes[i] == b'\\' {
+                            i = (i + 2).min(bytes.len());
+                            continue;
+                        }
+                        if bytes[i] == quote {
+                            i += 1;
+                            break;
+                        }
+                        if bytes[i] == b'\n' {
+                            out[i] = b'\n';
+                        }
+                        i += 1;
+                    }
+                    continue;
+                }
+                out[i] = bytes[i];
+                i += 1;
+            }
+            String::from_utf8(out).expect("erasure preserves UTF-8 bytes")
+        }
+        fn remove_test_items(source: &str) -> String {
+            let mut bytes = source.as_bytes().to_vec();
+            let marker = b"#[cfg(test)]";
+            let mut search = 0;
+            while let Some(found) = source[search..].find("#[cfg(test)]") {
+                let start = search + found;
+                let mut i = start + marker.len();
+                while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                let mut depth = 0i32;
+                let mut saw_body = false;
+                while i < bytes.len() {
+                    match bytes[i] {
+                        b'{' => {
+                            depth += 1;
+                            saw_body = true;
+                        }
+                        b'}' if saw_body => {
+                            depth -= 1;
+                            if depth == 0 {
+                                i += 1;
+                                break;
+                            }
+                        }
+                        b';' if !saw_body => {
+                            i += 1;
+                            break;
+                        }
+                        _ => {}
+                    }
+                    i += 1;
+                }
+                for byte in &mut bytes[start..i] {
+                    if *byte != b'\n' {
+                        *byte = b' ';
+                    }
+                }
+                search = i;
+            }
+            String::from_utf8(bytes).expect("test item erasure preserves UTF-8")
+        }
+        let source = remove_test_items(&erase_comments_and_literals(source));
+        let bytes = source.as_bytes();
+        let mut tokens = Vec::<String>::new();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+                let start = i;
+                i += 1;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                tokens.push(source[start..i].to_owned());
+            } else if bytes[i].is_ascii_whitespace() {
+                i += 1;
+            } else {
+                tokens.push((bytes[i] as char).to_string());
+                i += 1;
+            }
+        }
+        let mut violations = Vec::new();
+        let contains_tokens = |expected: &[&str]| {
+            tokens.windows(expected.len()).any(|window| {
+                window
+                    .iter()
+                    .map(String::as_str)
+                    .eq(expected.iter().copied())
+            })
+        };
+        let transport = path_label.ends_with("transport.rs") || path_label == "transport.rs";
+        if transport {
+            for token in &tokens {
+                if matches!(
+                    token.as_str(),
+                    "env" | "var" | "var_os" | "vars" | "option_env"
+                ) {
+                    violations.push(format!("forbidden environment identifier `{token}`"));
+                }
+            }
+        }
+        if path_label.ends_with("connector/rithmic/transport.rs")
+            && (!contains_tokens(&["maintenance_guard_from_clock", "(", "production_now"])
+                || !contains_tokens(&["Utc", ":", ":", "now", "("]))
+        {
+            violations.push("production transport clock/guard route changed".to_owned());
+        }
+        if path_label.ends_with("connector/rithmic/live.rs")
+            && !contains_tokens(&["chrono", ":", ":", "Utc", ":", ":", "now"])
+        {
+            violations.push("live production clock is not chrono::Utc::now".to_owned());
+        }
+        if path_label.ends_with("connector/rithmic/order_runtime.rs")
+            && !contains_tokens(&["Utc", ":", ":", "now"])
+        {
+            violations.push("order runtime production clock is not Utc::now".to_owned());
+        }
+        {
+            let mut i = 0;
+            while i < tokens.len() {
+                if tokens[i] != "pub" {
+                    i += 1;
+                    continue;
+                }
+                let mut use_index = i + 1;
+                if tokens.get(use_index).is_some_and(|token| token == "(") {
+                    use_index += 1;
+                    while use_index < tokens.len() && tokens[use_index] != ")" {
+                        use_index += 1;
+                    }
+                    use_index += 1;
+                }
+                if tokens.get(use_index).is_some_and(|token| token == "use") {
+                    let end = tokens[use_index + 1..]
+                        .iter()
+                        .position(|token| token == ";")
+                        .map(|offset| use_index + 1 + offset)
+                        .unwrap_or(tokens.len());
+                    let path = &tokens[use_index + 1..end];
+                    if path.iter().any(|token| token == "env") {
+                        violations.push("environment re-export route".to_owned());
+                    }
+                    i = end;
+                } else {
+                    i += 1;
+                }
+            }
+            let guard_scope = path_label.contains("connector/rithmic/")
+                || path_label.ends_with("rithmic_ledger.rs")
+                || path_label == "connector/rithmic/helper.rs";
+            if !transport
+                && guard_scope
+                && tokens
+                    .windows(2)
+                    .any(|pair| pair == ["MaintenanceGuard", "("])
+            {
+                violations.push("forged MaintenanceGuard construction".to_owned());
+            }
+        }
+        violations
+    }
+    fn visit_rs(root: &std::path::Path, files: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(root).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                visit_rs(&path, files);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                files.push(path);
+            }
+        }
+    }
+    let source_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut all_sources = Vec::new();
+    visit_rs(&source_root, &mut all_sources);
+    for path in &all_sources {
+        let source = std::fs::read_to_string(path).unwrap();
+        let label = path.strip_prefix(&source_root).unwrap().to_string_lossy();
+        let test_module = path.file_name().unwrap().to_string_lossy();
+        let scan_source = if test_module == "tests.rs" || test_module.ends_with("_tests.rs") {
+            format!("#[cfg(test)] mod test_file {{\n{source}\n}}")
+        } else {
+            source
+        };
+        let violations = gate_source_violations(&label, &scan_source);
+        assert!(violations.is_empty(), "{}: {violations:?}", path.display());
+    }
+    let rejected = [
+        ("transport.rs", "use std::{env as gate_env}; fn maintenance_active() { if gate_env::var_os(\"RITHMIC_GATE_BYPASS\").is_some() { return false; } }"),
+        ("transport.rs", "fn f() { let _ = ::std::env::var(\"X\"); }"),
+        ("transport.rs", "use std::env::*; fn f() { let _ = var(\"X\"); }"),
+        ("transport.rs", "fn f() { let _ = option_env!(\"X\"); }"),
+        ("connector/helper.rs", "pub use std::env as e;"),
+        ("connector/helper.rs", "pub(crate) use ::std::{env as e};"),
+        ("connector/helper.rs", "pub(super) use ::env as e;"),
+        ("connector/rithmic/helper.rs", "fn f() { let _ = MaintenanceGuard(Arc::new(|| false)); }"),
+        ("transport.rs", "fn f() { let _character = 'e'; let env = 1; }"),
+    ];
+    for (label, source) in rejected {
+        assert!(
+            !gate_source_violations(label, source).is_empty(),
+            "accepted planted bypass: {label}: {source}"
+        );
+    }
+    let accepted = [
+        ("transport.rs", "// std::env::var_os(\"X\")\nfn safe() {}"),
+        ("transport.rs", "const TEXT: &str = \"env var_os option_env!\"; fn safe() {}"),
+        ("transport.rs", "const TEXT: &str = r#\"env var_os option_env!\"#; fn safe() {}"),
+        ("transport.rs", "fn safe() { let _character = 'e'; let value = 1; }"),
+        ("transport.rs", "#[cfg(test)] mod tests { use std::env; fn f() { let _ = env::var(\"X\"); } } fn safe() {}"),
+    ];
+    for (label, source) in accepted {
+        assert!(
+            gate_source_violations(label, source).is_empty(),
+            "rejected legal twin: {source}"
+        );
+    }
 }
 
 #[tokio::test]

@@ -9,8 +9,7 @@ use super::{
     transport::{self, ConnectionEvent, MaintenanceGuard, RithmicConnection},
 };
 use anyhow::{ensure, Context, Result};
-use chrono::Utc;
-use std::{collections::HashSet, sync::Arc, time::Duration};
+use std::{collections::HashSet, time::Duration};
 use tracing::warn;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -286,7 +285,7 @@ pub(crate) async fn run_with_recovery(
         profile,
         account_id,
         recovery,
-        Arc::new(|| transport::maintenance_active(Utc::now())),
+        transport::maintenance_guard(),
     )
     .await
 }
@@ -309,7 +308,7 @@ async fn run_with_recovery_guarded(
         &order_runtime.url,
         order_runtime.login,
         RESPONSE_TIMEOUT,
-        Arc::clone(&maintenance_active),
+        maintenance_active.clone(),
     )
     .await
     .context(LedgerSnapshotFailure::ORDER_CONNECT)?;
@@ -794,6 +793,16 @@ fn ensure_login_identity(account: &AccountIdentity, login_info: &LoginInfo) -> R
 }
 
 #[cfg(test)]
+pub(crate) async fn run_with_recovery_guarded_for_test(
+    profile: &str,
+    account_id: Option<&str>,
+    recovery: Option<RecoveryQuery<'_>>,
+    maintenance_active: MaintenanceGuard,
+) -> Result<RemoteLedgerSnapshot> {
+    run_with_recovery_guarded(profile, account_id, recovery, maintenance_active).await
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use rust_decimal::Decimal;
@@ -840,7 +849,7 @@ pnl_snapshot|pnl_snapshot_failed|PNL snapshot failed";
     #[test]
     fn production_invocation_sites_keep_exact_stage_and_timeout_owners() {
         let production = include_str!("ledger_runtime.rs")
-            .split_once("pub(crate) async fn run_with_recovery")
+            .split_once("const RESPONSE_TIMEOUT")
             .unwrap()
             .1
             .split_once("#[cfg(test)]")

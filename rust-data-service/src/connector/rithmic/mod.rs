@@ -21,6 +21,10 @@ mod history;
 
 pub(crate) mod history_runtime;
 
+#[cfg(test)]
+#[path = "last_trade_snapshot.rs"]
+pub(crate) mod last_trade_snapshot;
+
 #[allow(dead_code)]
 mod ledger;
 

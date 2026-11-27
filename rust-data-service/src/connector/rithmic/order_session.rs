@@ -10,8 +10,7 @@ use super::{
     transport::{self, MaintenanceGuard, RithmicConnection},
 };
 use anyhow::Result;
-use chrono::Utc;
-use std::{sync::Arc, time::Duration};
+use std::time::Duration;
 
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
 pub(super) const TRADE_ROUTES_KEY: &str = "fluxtrade-order-routes";
@@ -76,13 +75,8 @@ pub(super) async fn connect_and_prepare(
 )> {
     let runtime = config::load(profile, Plant::Order)
         .map_err(|error| mark_order_session_failure(error, OrderSessionDisposition::Fatal))?;
-    connect_and_prepare_runtime_guarded(
-        runtime,
-        account_id,
-        Arc::new(|| transport::maintenance_active(Utc::now())),
-        None,
-    )
-    .await
+    connect_and_prepare_runtime_guarded(runtime, account_id, transport::maintenance_guard(), None)
+        .await
 }
 
 #[cfg(test)]
@@ -95,7 +89,8 @@ pub(super) async fn connect_and_prepare_runtime(
     UserType,
     Vec<TradeRoute>,
 )> {
-    connect_and_prepare_runtime_guarded(runtime, account_id, Arc::new(|| false), None).await
+    connect_and_prepare_runtime_guarded(runtime, account_id, transport::maintenance_guard(), None)
+        .await
 }
 
 #[cfg(test)]
@@ -109,8 +104,13 @@ pub(super) async fn connect_and_prepare_runtime_with_capture(
     UserType,
     Vec<TradeRoute>,
 )> {
-    connect_and_prepare_runtime_guarded(runtime, account_id, Arc::new(|| false), Some(capture))
-        .await
+    connect_and_prepare_runtime_guarded(
+        runtime,
+        account_id,
+        transport::maintenance_guard(),
+        Some(capture),
+    )
+    .await
 }
 
 async fn connect_and_prepare_runtime_guarded(

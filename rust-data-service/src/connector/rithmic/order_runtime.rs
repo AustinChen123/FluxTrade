@@ -579,7 +579,7 @@ mod tests {
     use tokio_tungstenite::{accept_async, tungstenite::protocol::Message, WebSocketStream};
 
     fn outside_maintenance() -> chrono::DateTime<Utc> {
-        chrono::DateTime::parse_from_rfc3339("2026-09-21T12:00:00Z")
+        chrono::DateTime::parse_from_rfc3339("2026-09-21T16:00:00Z")
             .unwrap()
             .with_timezone(&Utc)
     }
@@ -674,7 +674,7 @@ mod tests {
                 }
             },
             || {
-                chrono::DateTime::parse_from_rfc3339("2026-09-19T12:00:00Z")
+                chrono::DateTime::parse_from_rfc3339("2026-09-20T16:00:00Z")
                     .unwrap()
                     .with_timezone(&Utc)
             },
@@ -693,6 +693,163 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    async fn connected_runtime_cme_window_case(next_time: &'static str, expect_pause: bool) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let (connected_tx, connected_rx) = tokio::sync::oneshot::channel();
+        let (keep_open_tx, keep_open_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let mut socket = serve_order_startup(&listener).await;
+            let _ = connected_tx.send(());
+            let request = timeout(Duration::from_secs(2), socket.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_template(request, 312);
+            if expect_pause {
+                let closed = timeout(Duration::from_secs(1), async {
+                    loop {
+                        tokio::select! {
+                            accepted = listener.accept() => {
+                                let (stream, _) = accepted.unwrap();
+                                panic!("unexpected reconnect: {stream:?}");
+                            }
+                            event = socket.next() => match event {
+                                None | Some(Err(_)) | Some(Ok(Message::Close(_))) => break,
+                                Some(Ok(_)) => {}
+                            }
+                        }
+                    }
+                })
+                .await
+                .is_ok();
+                assert!(closed, "the runtime did not close its order session");
+            } else {
+                assert!(timeout(Duration::from_millis(150), socket.next())
+                    .await
+                    .is_err());
+                assert!(timeout(Duration::from_millis(150), listener.accept())
+                    .await
+                    .is_err());
+                let _ = keep_open_rx.await;
+            }
+        });
+
+        let login = LoginParameters::new(
+            "test-user".to_string(),
+            "test-password".to_string(),
+            "test-system".to_string(),
+            "FluxTrade".to_string(),
+            "0.1.0".to_string(),
+            Plant::Order,
+        )
+        .unwrap();
+        let (command_tx, command_rx) = mpsc::channel(1);
+        let (event_tx, _event_rx) = std_mpsc::channel();
+        let connected = Arc::new(AtomicBool::new(false));
+        let generation = Arc::new(AtomicU64::new(0));
+        let (ready_tx, ready_rx) = std_mpsc::sync_channel(1);
+        let parse_time = |value: &str| {
+            chrono::DateTime::parse_from_rfc3339(value)
+                .unwrap()
+                .with_timezone(&Utc)
+        };
+        let clock: Arc<std::sync::Mutex<chrono::DateTime<Utc>>> =
+            Arc::new(std::sync::Mutex::new(parse_time("2026-09-21T20:00:00Z")));
+        let runtime_clock = Arc::clone(&clock);
+        let lease_name = if expect_pause {
+            "order-cme-window-closed-loopback"
+        } else {
+            "order-cme-window-open-loopback"
+        };
+        let lease = ProfileLease::acquire(lease_name).unwrap();
+        let runtime = tokio::spawn(run_with_connector(
+            lease,
+            command_rx,
+            event_tx,
+            Arc::clone(&connected),
+            generation,
+            ready_tx,
+            {
+                let url = url.clone();
+                let login = login.clone();
+                move || {
+                    let runtime = RuntimeConfig {
+                        url: url.clone(),
+                        login: login.clone(),
+                    };
+                    async move { connect_and_prepare_runtime(runtime, Some("ACCOUNT")).await }
+                }
+            },
+            move || *runtime_clock.lock().unwrap(),
+        ));
+
+        ready_rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .unwrap();
+        connected_rx.await.unwrap();
+        assert!(connected.load(Ordering::Acquire));
+        let (reply_tx, reply_rx) = std_mpsc::sync_channel(1);
+        command_tx
+            .send(Command::Submit {
+                order: test_order(),
+                deadline: Instant::now() + Duration::from_secs(10),
+                reply: reply_tx,
+            })
+            .await
+            .unwrap();
+        // Ensure the request reached the scripted server and became pending before the clock change.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        *clock.lock().unwrap() = parse_time(next_time);
+
+        if expect_pause {
+            let error = reply_rx
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "Rithmic order runtime paused for maintenance"
+            );
+            timeout(Duration::from_secs(1), async {
+                while connected.load(Ordering::Acquire) {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .unwrap();
+            server.await.unwrap();
+        } else {
+            assert!(
+                reply_rx.try_recv().is_err(),
+                "open CME time must leave pending reply unresolved"
+            );
+            assert!(connected.load(Ordering::Acquire));
+            tokio::time::sleep(Duration::from_millis(350)).await;
+            assert!(connected.load(Ordering::Acquire));
+            assert!(reply_rx.try_recv().is_err());
+            let _ = keep_open_tx.send(());
+            server.await.unwrap();
+        }
+        command_tx.send(Command::Shutdown).await.unwrap();
+        timeout(Duration::from_secs(1), runtime)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn connected_order_runtime_fails_pending_command_at_cme_closed_instant() {
+        connected_runtime_cme_window_case("2026-09-21T21:05:00Z", true).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn connected_order_runtime_keeps_pending_command_at_cme_open_instant() {
+        connected_runtime_cme_window_case("2026-09-21T20:59:00Z", false).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

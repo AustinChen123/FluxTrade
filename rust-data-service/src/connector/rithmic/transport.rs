@@ -10,7 +10,10 @@ use chrono::{DateTime, Datelike, Duration as ChronoDuration, TimeZone, Timelike,
 use futures_util::{SinkExt, StreamExt};
 use std::error::Error;
 use std::future::Future;
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use std::time::Duration;
 use tokio::net::TcpStream;
 use tokio::time::{sleep_until, timeout, Instant};
@@ -24,7 +27,39 @@ type RithmicSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 pub(crate) use super::capture::{
     test_owner_writer, Direction as CaptureDirection, TestWriterState,
 };
-pub(crate) type MaintenanceGuard = Arc<dyn Fn() -> bool + Send + Sync>;
+#[derive(Clone)]
+pub(crate) struct MaintenanceGuard(Arc<dyn Fn() -> bool + Send + Sync>);
+
+impl MaintenanceGuard {
+    pub(crate) fn is_active(&self) -> bool {
+        (self.0)()
+    }
+}
+
+impl AsRef<dyn Fn() -> bool + Send + Sync + 'static> for MaintenanceGuard {
+    fn as_ref(&self) -> &(dyn Fn() -> bool + Send + Sync + 'static) {
+        &*self.0
+    }
+}
+
+pub(crate) fn maintenance_guard_from_clock<N>(clock: N) -> MaintenanceGuard
+where
+    N: Fn() -> DateTime<Utc> + Send + Sync + 'static,
+{
+    MaintenanceGuard(Arc::new(move || maintenance_active(clock())))
+}
+
+pub(crate) fn maintenance_guard() -> MaintenanceGuard {
+    maintenance_guard_from_clock(production_now)
+}
+
+#[cfg(test)]
+pub(crate) fn test_maintenance_guard_from_bool<F>(active: F) -> MaintenanceGuard
+where
+    F: Fn() -> bool + Send + Sync + 'static,
+{
+    MaintenanceGuard(Arc::new(active))
+}
 const MAINTENANCE_POLL_DELAY: Duration = Duration::from_secs(15 * 60);
 const POST_MAINTENANCE_VERIFICATION_ATTEMPTS: u8 = 3;
 const DAILY_MAINTENANCE_START_MINUTE: u32 = 17 * 60 + 15;
@@ -152,10 +187,29 @@ pub(crate) fn mark_test_stable_connection(error: anyhow::Error) -> anyhow::Error
 }
 
 pub(crate) fn maintenance_retry_delay(now: DateTime<Utc>) -> Option<Duration> {
-    maintenance_active(now).then_some(MAINTENANCE_POLL_DELAY)
+    if !maintenance_active(now) {
+        return None;
+    }
+    let horizon = now + ChronoDuration::minutes(15);
+    let next_second = now.timestamp().checked_add(1).expect("timestamp in range");
+    let mut instant = Utc
+        .timestamp_opt(next_second, 0)
+        .single()
+        .expect("timestamp in range");
+    while instant <= horizon {
+        if !maintenance_active(instant) {
+            return Some((instant - now).to_std().unwrap_or(Duration::from_secs(1)));
+        }
+        instant += ChronoDuration::seconds(1);
+    }
+    Some(MAINTENANCE_POLL_DELAY)
 }
 
 pub(crate) fn maintenance_active(now: DateTime<Utc>) -> bool {
+    !cme_equity_open(now) || rithmic_maintenance(now)
+}
+
+fn rithmic_maintenance(now: DateTime<Utc>) -> bool {
     let eastern_offset_hours = if eastern_daylight_saving_active(now) {
         -4
     } else {
@@ -171,6 +225,87 @@ pub(crate) fn maintenance_active(now: DateTime<Utc>) -> bool {
         Weekday::Sat => true,
         Weekday::Sun => minute_of_day < SUNDAY_VERIFICATION_START_MINUTE,
     }
+}
+
+// Source: pandas_market_calendars 5.4.0 CME_Equity. Extend before 2028-12.
+fn cme_equity_open(now: DateTime<Utc>) -> bool {
+    let eastern_offset_hours = if eastern_daylight_saving_active(now) {
+        -4
+    } else {
+        -5
+    };
+    let eastern = now + ChronoDuration::hours(eastern_offset_hours);
+    let local_date = eastern.date_naive();
+    let minute = eastern.hour() * 60 + eastern.minute();
+    let trade_date = if minute >= 18 * 60 {
+        local_date + ChronoDuration::days(1)
+    } else {
+        local_date
+    };
+    let first_trade_date = chrono::NaiveDate::from_ymd_opt(2026, 1, 2).unwrap();
+    let last_trade_date = chrono::NaiveDate::from_ymd_opt(2028, 12, 29).unwrap();
+    if trade_date < first_trade_date || trade_date > last_trade_date {
+        if should_emit_horizon_warning(&HORIZON_WARNING_EMITTED) {
+            tracing::warn!(table_end = %last_trade_date, "CME equity calendar horizon closed; extend before table end");
+        }
+        return false;
+    }
+    if !matches!(
+        trade_date.weekday(),
+        Weekday::Mon | Weekday::Tue | Weekday::Wed | Weekday::Thu | Weekday::Fri
+    ) {
+        return false;
+    }
+    let date = trade_date.format("%Y-%m-%d").to_string();
+    if matches!(
+        date.as_str(),
+        "2026-01-01" | "2026-12-25" | "2027-01-01" | "2027-12-24" | "2028-12-25"
+    ) {
+        return false;
+    }
+    let close_minute = match date.as_str() {
+        "2026-01-19" | "2026-02-16" | "2026-05-25" | "2026-06-19" | "2026-07-03" | "2026-09-07"
+        | "2026-11-26" | "2026-11-27" | "2026-12-24" | "2027-01-18" | "2027-02-15"
+        | "2027-05-31" | "2027-06-18" | "2027-07-05" | "2027-09-06" | "2027-11-25"
+        | "2027-11-26" | "2028-01-17" | "2028-02-21" | "2028-05-29" | "2028-06-19"
+        | "2028-07-03" | "2028-07-04" | "2028-09-04" | "2028-11-23" | "2028-11-24" => 13 * 60,
+        "2026-04-03" | "2027-03-26" | "2028-04-14" => 9 * 60 + 15,
+        _ => 17 * 60,
+    };
+    if minute >= 18 * 60 {
+        true
+    } else if local_date == trade_date {
+        minute < close_minute
+    } else {
+        false
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_NOW: std::cell::Cell<DateTime<Utc>> = std::cell::Cell::new(Utc.with_ymd_and_hms(2026, 9, 21, 16, 0, 0).unwrap());
+}
+
+static HORIZON_WARNING_EMITTED: AtomicBool = AtomicBool::new(false);
+
+fn should_emit_horizon_warning(emitted: &AtomicBool) -> bool {
+    !emitted.swap(true, Ordering::Relaxed)
+}
+
+fn production_now() -> DateTime<Utc> {
+    #[cfg(test)]
+    {
+        return TEST_NOW.with(std::cell::Cell::get);
+    }
+    #[cfg(not(test))]
+    {
+        Utc::now()
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_now(now: DateTime<Utc>) {
+    TEST_NOW.with(|clock| clock.set(now));
 }
 
 fn eastern_daylight_saving_active(now: DateTime<Utc>) -> bool {
@@ -388,7 +523,7 @@ impl<N> ReconnectRuntimeConfig<N> {
     }
 
     #[cfg(test)]
-    fn with_maintenance_poll_delay(mut self, delay: Duration) -> Self {
+    pub(crate) fn with_maintenance_poll_delay(mut self, delay: Duration) -> Self {
         self.maintenance_poll_delay = delay;
         self
     }
@@ -463,12 +598,19 @@ where
                 delay_seconds = maintenance_poll_delay.as_secs_f64(),
                 "Rithmic maintenance active; provider connection suppressed"
             );
-            tokio::time::sleep(maintenance_poll_delay).await;
+            let delay = maintenance_retry_delay(maintenance_now())
+                .map_or(maintenance_poll_delay, |until_open| {
+                    until_open.min(maintenance_poll_delay)
+                });
+            info!(
+                delay_seconds = delay.as_secs_f64(),
+                "Rithmic maintenance retry scheduled"
+            );
+            tokio::time::sleep(delay).await;
             continue;
         }
         let guard_clock = Arc::clone(&maintenance_now);
-        let connection_guard: MaintenanceGuard =
-            Arc::new(move || maintenance_active(guard_clock()));
+        let connection_guard = maintenance_guard_from_clock(move || guard_clock());
         let retry_cause = match connect_with_maintenance_guard(
             url,
             login.clone(),
@@ -691,7 +833,7 @@ pub(crate) async fn connect(
     login: LoginParameters,
     response_timeout: Duration,
 ) -> Result<RithmicConnection> {
-    connect_with_maintenance_guard(url, login, response_timeout, Arc::new(|| false)).await
+    connect_with_maintenance_guard(url, login, response_timeout, maintenance_guard()).await
 }
 
 pub(crate) async fn connect_with_maintenance_guard(
@@ -722,7 +864,7 @@ pub(crate) async fn connect_with_capture(
         url,
         login,
         response_timeout,
-        Arc::new(|| false),
+        maintenance_guard(),
         capture,
     )
     .await
@@ -942,8 +1084,8 @@ impl RithmicConnection {
     where
         N: Fn() -> bool,
     {
-        let connection_guard = Arc::clone(&self.maintenance_active);
-        self.next_event_guarded_inner(move || connection_guard() || maintenance_active())
+        let connection_guard = self.maintenance_active.clone();
+        self.next_event_guarded_inner(move || connection_guard.is_active() || maintenance_active())
             .await
     }
 
@@ -1220,40 +1362,230 @@ pub(crate) mod tests {
     }
 
     fn outside_maintenance() -> DateTime<Utc> {
-        utc("2026-09-21T12:00:00Z")
+        utc("2026-09-21T16:00:00Z")
+    }
+
+    #[tokio::test]
+    async fn reconnect_connection_guard_blocks_gate_closing_after_loop_check() {
+        let temp = tempfile::tempdir().unwrap();
+        let ledger = temp.path().join("login.jsonl");
+        super::super::login_ledger::set_test_path(ledger.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let clock_calls = Arc::new(AtomicUsize::new(0));
+        let clock_counter = Arc::clone(&clock_calls);
+        let runtime = ReconnectRuntimeConfig::new(
+            Duration::from_secs(1),
+            ReconnectPolicy::new(Duration::from_millis(1), Duration::from_millis(2)).unwrap(),
+            move || {
+                if clock_counter.fetch_add(1, Ordering::SeqCst) == 0 {
+                    utc("2026-09-21T16:00:00Z")
+                } else {
+                    utc("2026-09-19T16:00:00Z")
+                }
+            },
+        );
+        let runtime_task = tokio::spawn(async move {
+            run_with_reconnect(
+                &url,
+                login(),
+                Vec::new(),
+                |_| Ok(()),
+                |_| Ok(PayloadOutcome::Handled),
+                runtime,
+            )
+            .await
+        });
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), listener.accept())
+                .await
+                .is_err(),
+            "the connection guard must reject the socket after the loop-top clock check"
+        );
+        assert!(clock_calls.load(Ordering::SeqCst) >= 2);
+        assert!(
+            !std::fs::read_to_string(&ledger)
+                .unwrap_or_default()
+                .lines()
+                .any(|line| line.contains("login_sent")),
+            "a blocked connection must not write login_sent"
+        );
+        runtime_task.abort();
+        assert!(tokio::time::timeout(Duration::from_secs(1), runtime_task)
+            .await
+            .unwrap()
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn reconnect_connection_guard_allows_always_open_clock() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let runtime = ReconnectRuntimeConfig::new(
+            Duration::from_secs(1),
+            ReconnectPolicy::new(Duration::from_millis(1), Duration::from_millis(2)).unwrap(),
+            || utc("2026-09-21T16:00:00Z"),
+        );
+        let runtime_task = tokio::spawn(async move {
+            run_with_reconnect(
+                &url,
+                login(),
+                Vec::new(),
+                |_| Ok(()),
+                |_| Ok(PayloadOutcome::Handled),
+                runtime,
+            )
+            .await
+        });
+
+        let (stream, _) = tokio::time::timeout(Duration::from_secs(1), listener.accept())
+            .await
+            .expect("always-open clock should reach the fake listener")
+            .unwrap();
+        drop(stream);
+        runtime_task.abort();
+        assert!(tokio::time::timeout(Duration::from_secs(1), runtime_task)
+            .await
+            .unwrap()
+            .is_err());
     }
 
     #[test]
     fn maintenance_state_matrix_covers_daylight_and_standard_time() {
         for (timestamp, expected) in [
-            ("2026-09-14T21:14:59Z", false),
+            ("2026-09-14T21:14:59Z", true),
             ("2026-09-14T21:15:00Z", true),
             ("2026-09-14T21:49:59Z", true),
-            ("2026-09-14T21:50:00Z", false),
-            ("2026-09-18T21:14:59Z", false),
+            ("2026-09-14T21:50:00Z", true),
+            ("2026-09-18T20:59:59Z", false),
             ("2026-09-18T21:15:00Z", true),
             ("2026-09-19T12:00:00Z", true),
             ("2026-09-20T16:14:59Z", true),
-            ("2026-09-20T16:15:00Z", false),
-            ("2026-12-14T22:14:59Z", false),
+            ("2026-09-20T16:15:00Z", true),
+            ("2026-12-14T21:59:59Z", false),
             ("2026-12-14T22:15:00Z", true),
-            ("2026-12-14T22:50:00Z", false),
-            ("2026-12-18T22:14:59Z", false),
+            ("2026-12-14T22:50:00Z", true),
+            ("2026-12-18T21:59:59Z", false),
             ("2026-12-18T22:15:00Z", true),
             ("2026-12-20T17:14:59Z", true),
-            ("2026-12-20T17:15:00Z", false),
+            ("2026-12-20T17:15:00Z", true),
         ] {
             assert_eq!(maintenance_active(utc(timestamp)), expected, "{timestamp}");
         }
     }
 
     #[test]
-    fn maintenance_retry_never_requests_provider_io() {
+    fn cme_equity_calendar_oracle_covers_all_305_rows() {
+        let rows = include_str!("transport/cme_equity_boundaries.tsv");
+        let mut count = 0;
+        for row in rows.lines().skip(2) {
+            let fields: Vec<_> = row.split('\t').collect();
+            assert_eq!(fields.len(), 4, "{row}");
+            assert_eq!(
+                cme_equity_open(utc(fields[0])),
+                fields[1] == "open",
+                "{row}"
+            );
+            count += 1;
+        }
+        assert_eq!(count, 305);
+    }
+
+    #[test]
+    fn cme_equity_design_boundaries_cover_dst_standard_maintenance_and_holidays() {
+        for (local, expected) in [
+            ("2026-09-20T17:59:00-04:00", false),
+            ("2026-09-20T18:00:00-04:00", true),
+            ("2026-09-21T16:59:00-04:00", true),
+            ("2026-09-21T17:00:00-04:00", false),
+            ("2026-09-21T17:59:00-04:00", false),
+            ("2026-09-21T18:00:00-04:00", true),
+            ("2026-09-25T17:00:00-04:00", false),
+            ("2026-09-26T12:00:00-04:00", false),
+            ("2026-12-13T17:59:00-05:00", false),
+            ("2026-12-13T18:00:00-05:00", true),
+            ("2026-12-14T16:59:00-05:00", true),
+            ("2026-12-14T17:00:00-05:00", false),
+            ("2026-12-25T12:00:00-05:00", false),
+            ("2026-11-26T12:59:00-05:00", true),
+            ("2026-11-26T13:00:00-05:00", false),
+            ("2029-01-02T11:00:00-05:00", false),
+        ] {
+            let instant = DateTime::parse_from_rfc3339(local)
+                .unwrap()
+                .with_timezone(&Utc);
+            assert_eq!(cme_equity_open(instant), expected, "{local}");
+        }
+        assert!(maintenance_active(utc("2026-12-14T22:15:00Z")));
+        assert!(!maintenance_active(utc("2026-12-14T21:50:00Z")));
+    }
+
+    #[test]
+    fn maintenance_retry_delay_tracks_next_gate_open() {
         assert_eq!(
-            maintenance_retry_delay(utc("2026-09-19T12:00:00Z")),
+            maintenance_retry_delay(utc("2026-09-20T21:59:00Z")),
+            Some(Duration::from_secs(60))
+        );
+        assert_eq!(
+            maintenance_retry_delay(utc("2026-09-19T16:00:00Z")),
             Some(Duration::from_secs(900))
         );
-        assert_eq!(maintenance_retry_delay(utc("2026-09-21T12:00:00Z")), None);
+        assert_eq!(
+            maintenance_retry_delay(utc("2028-12-29T22:00:00Z")),
+            Some(Duration::from_secs(900))
+        );
+        assert_eq!(maintenance_retry_delay(utc("2026-09-21T16:00:00Z")), None);
+    }
+
+    #[test]
+    fn maintenance_retry_delay_is_exact_for_fractional_and_whole_seconds() {
+        assert_eq!(
+            maintenance_retry_delay(utc("2026-09-20T21:59:59.500Z")),
+            Some(Duration::from_millis(500))
+        );
+        assert_eq!(
+            maintenance_retry_delay(utc("2026-09-20T21:59:59Z")),
+            Some(Duration::from_secs(1))
+        );
+    }
+
+    #[test]
+    fn horizon_warning_decision_is_once_across_threads() {
+        let emitted = Arc::new(AtomicBool::new(false));
+        let results = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut threads = Vec::new();
+        for _ in 0..2 {
+            let emitted = Arc::clone(&emitted);
+            let results = Arc::clone(&results);
+            threads.push(std::thread::spawn(move || {
+                results
+                    .lock()
+                    .unwrap()
+                    .push(should_emit_horizon_warning(&emitted));
+            }));
+        }
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        let results = results.lock().unwrap();
+        assert_eq!(results.iter().filter(|value| **value).count(), 1);
+        assert_eq!(results.iter().filter(|value| !**value).count(), 1);
+    }
+
+    #[test]
+    fn maintenance_guard_clock_controls_gate() {
+        let guard = maintenance_guard_from_clock(|| utc("2026-09-19T16:00:00Z"));
+        assert!(guard.is_active());
+    }
+
+    #[test]
+    fn maintenance_retry_never_requests_provider_io() {
+        assert_eq!(
+            maintenance_retry_delay(utc("2026-09-19T16:00:00Z")),
+            Some(Duration::from_secs(900))
+        );
+        assert_eq!(maintenance_retry_delay(utc("2026-09-21T16:00:00Z")), None);
     }
 
     #[test]
@@ -1330,7 +1662,7 @@ pub(crate) mod tests {
                 |_| Ok(PayloadOutcome::Handled),
                 ReconnectRuntimeConfig::new(Duration::from_millis(50), policy, move || {
                     if runtime_checks.fetch_add(1, Ordering::SeqCst) == 0 {
-                        utc("2026-09-19T12:00:00Z")
+                        utc("2026-09-20T16:00:00Z")
                     } else {
                         outside_maintenance()
                     }
@@ -1417,7 +1749,7 @@ pub(crate) mod tests {
                 |_| Ok(PayloadOutcome::Handled),
                 ReconnectRuntimeConfig::new(Duration::from_secs(1), policy, move || {
                     if clock_maintenance.load(Ordering::Acquire) {
-                        utc("2026-09-19T12:00:00Z")
+                        utc("2026-09-20T16:00:00Z")
                     } else {
                         outside_maintenance()
                     }
@@ -1598,7 +1930,7 @@ pub(crate) mod tests {
         });
         let maintenance = Arc::new(AtomicBool::new(false));
         let guard_state = Arc::clone(&maintenance);
-        let guard: MaintenanceGuard = Arc::new(move || guard_state.load(Ordering::Acquire));
+        let guard = test_maintenance_guard_from_bool(move || guard_state.load(Ordering::Acquire));
         let mut connection =
             connect_with_maintenance_guard(&url, login(), Duration::from_secs(1), guard)
                 .await
@@ -1614,6 +1946,168 @@ pub(crate) mod tests {
         assert!(connection.send_payload(payload).await.is_err());
         assert!(connection.next_event().await.is_err());
         server.abort();
+    }
+
+    async fn connected_cme_closed_session_leaves_without_reconnect(
+        next_time: &'static str,
+        expect_disconnect: bool,
+        test_name: &'static str,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let (connected_tx, connected_rx) = tokio::sync::oneshot::channel();
+        let (wake_tx, wake_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut discovery = accept_async(stream).await.unwrap();
+            assert_template(discovery.next().await.unwrap().unwrap(), 16);
+            discovery
+                .send(Message::Pong(Vec::new().into()))
+                .await
+                .unwrap();
+            discovery.send(Message::Ping(vec![1].into())).await.unwrap();
+            discovery
+                .send(Message::Binary(
+                    codec::encode(&protocol::ResponseRithmicSystemInfo {
+                        template_id: 17,
+                        rp_code: vec!["0".to_string()],
+                        system_name: vec!["test-system".to_string()],
+                        ..Default::default()
+                    })
+                    .unwrap()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+            assert!(matches!(
+                discovery.next().await.unwrap().unwrap(),
+                Message::Pong(_)
+            ));
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = accept_async(stream).await.unwrap();
+            assert_template(socket.next().await.unwrap().unwrap(), 10);
+            socket
+                .send(Message::Binary(
+                    codec::encode(&protocol::ResponseLogin {
+                        template_id: 11,
+                        rp_code: vec!["0".to_string()],
+                        heartbeat_interval: Some(30.0),
+                        ..Default::default()
+                    })
+                    .unwrap()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+            assert_template(socket.next().await.unwrap().unwrap(), 18);
+            send_heartbeat_response(&mut socket).await;
+            assert_template(socket.next().await.unwrap().unwrap(), 100);
+            let _ = connected_tx.send(());
+            let _ = wake_rx.await;
+            send_test_payload(&mut socket, 12).await;
+            let closed = timeout(Duration::from_secs(2), async {
+                loop {
+                    tokio::select! {
+                        accepted = listener.accept() => {
+                            let (stream, _) = accepted.unwrap();
+                            panic!("{test_name}: unexpected reconnect: {stream:?}");
+                        }
+                            event = socket.next() => match event {
+                                None | Some(Err(_)) | Some(Ok(Message::Close(_))) => break,
+                                Some(Ok(_)) => {}
+                        }
+                    }
+                }
+            })
+            .await
+            .is_ok();
+            if closed {
+                assert!(
+                    timeout(Duration::from_millis(20), listener.accept())
+                        .await
+                        .is_err(),
+                    "{test_name}: listener accepted a reconnect during two poll delays"
+                );
+            }
+            closed
+        });
+        let clock = Arc::new(std::sync::Mutex::new(utc("2026-09-21T20:00:00Z")));
+        let runtime_clock = Arc::clone(&clock);
+        let policy =
+            ReconnectPolicy::new(Duration::from_millis(1), Duration::from_millis(2)).unwrap();
+        let startup_payload = codec::encode(&protocol::RequestMarketDataUpdate {
+            template_id: 100,
+            ..Default::default()
+        })
+        .unwrap();
+        let runtime = tokio::spawn(async move {
+            run_with_reconnect(
+                &url,
+                login(),
+                vec![startup_payload],
+                |_| Ok(()),
+                |_| Ok(PayloadOutcome::Handled),
+                ReconnectRuntimeConfig::new(Duration::from_secs(1), policy, move || {
+                    *runtime_clock.lock().unwrap()
+                })
+                .with_maintenance_poll_delay(Duration::from_millis(10)),
+            )
+            .await
+        });
+
+        timeout(Duration::from_secs(2), connected_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        *clock.lock().unwrap() = utc(next_time);
+        let _ = wake_tx.send(());
+        if expect_disconnect {
+            assert!(
+                timeout(Duration::from_secs(3), server)
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                "{test_name}: server did not observe socket closure or a reconnect"
+            );
+            assert!(
+                !runtime.is_finished(),
+                "maintenance quiescence should keep the supervisor alive"
+            );
+        } else {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(
+                !runtime.is_finished(),
+                "{test_name}: open CME instant must keep session alive"
+            );
+            assert!(
+                !server.is_finished(),
+                "{test_name}: server observed an unexpected disconnect"
+            );
+            runtime.abort();
+            server.abort();
+        }
+        runtime.abort();
+    }
+
+    #[tokio::test]
+    async fn connected_session_leaves_at_cme_closed_instant_outside_rithmic_maintenance() {
+        connected_cme_closed_session_leaves_without_reconnect(
+            "2026-09-21T21:05:00Z",
+            true,
+            "CME closed",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn connected_session_stays_at_cme_open_instant_outside_rithmic_maintenance() {
+        connected_cme_closed_session_leaves_without_reconnect(
+            "2026-09-21T20:59:00Z",
+            false,
+            "CME open",
+        )
+        .await;
     }
 
     #[tokio::test]
@@ -2197,10 +2691,48 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn production_connect_closed_gate_never_opens_discovery_or_writes_ledger() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("ledger.jsonl");
+        super::super::login_ledger::set_test_path(path.clone());
+        set_test_now(utc("2026-09-19T16:00:00Z"));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let error = match connect(&url, login(), Duration::from_secs(1)).await {
+            Ok(_) => panic!("closed gate must suppress connect"),
+            Err(error) => error,
+        };
+        assert_eq!(connect_failure_kind(&error), "maintenance");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), listener.accept())
+                .await
+                .is_err()
+        );
+        assert!(!path.exists());
+        set_test_now(utc("2026-09-21T16:00:00Z"));
+    }
+
+    #[tokio::test]
+    async fn production_connect_open_gate_reaches_discovery_socket() {
+        set_test_now(utc("2026-09-21T16:00:00Z"));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { serve_handshake(&listener, 30.0).await });
+        let result = connect(&url, login(), Duration::from_millis(50)).await;
+        assert!(result.is_ok());
+        drop(result);
+        let socket = tokio::time::timeout(Duration::from_secs(1), server)
+            .await
+            .unwrap()
+            .unwrap();
+        drop(socket);
+    }
+
+    #[tokio::test]
     async fn connect_maintenance_diagnostics_do_not_open_provider_socket() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
-        let guard: MaintenanceGuard = Arc::new(|| true);
+        let guard = test_maintenance_guard_from_bool(|| true);
         let error = match connect_with_maintenance_guard(
             &url,
             login(),

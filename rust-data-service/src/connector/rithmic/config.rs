@@ -3,11 +3,93 @@ use anyhow::{ensure, Context, Result};
 use serde::Deserialize;
 use std::{collections::HashMap, fs, path::Path};
 
+#[cfg(test)]
+use std::sync::{Mutex, OnceLock};
+
 const CREDENTIALS_PATH_ENV: &str = "FLUXTRADE_CREDENTIALS_PATH";
 
 pub(crate) struct RuntimeConfig {
     pub url: String,
     pub login: LoginParameters,
+}
+
+#[cfg(test)]
+static TEST_CREDENTIALS: OnceLock<Mutex<HashMap<String, std::path::PathBuf>>> = OnceLock::new();
+
+#[cfg(test)]
+pub(crate) struct TestCredentialsRegistration {
+    profile: String,
+}
+
+#[cfg(test)]
+pub(crate) struct TestProfile {
+    pub profile: String,
+    credentials_path: std::path::PathBuf,
+    _directory: tempfile::TempDir,
+    _registration: TestCredentialsRegistration,
+}
+
+#[cfg(test)]
+impl TestProfile {
+    pub(crate) fn for_loopback(address: std::net::SocketAddr) -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let profile = format!(
+            "rithmic-test-{}",
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("credentials.toml");
+        fs::write(
+            &path,
+            format!(
+                "[rithmic.{profile}]\nuser='dummy-user'\npassword='dummy-password'\nsystem_name='test-system'\nurl='ws://{address}'\n"
+            ),
+        )
+        .unwrap();
+        let registration = register_test_credentials(profile.clone(), path.clone());
+        Self {
+            profile,
+            credentials_path: path,
+            _directory: directory,
+            _registration: registration,
+        }
+    }
+
+    pub(crate) fn set_loopback_url(&self, address: std::net::SocketAddr) {
+        let contents = fs::read_to_string(&self.credentials_path).unwrap();
+        let rewritten = contents
+            .lines()
+            .map(|line| {
+                if line.starts_with("url=") {
+                    format!("url='ws://{address}'")
+                } else {
+                    line.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        fs::write(&self.credentials_path, rewritten).unwrap();
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestCredentialsRegistration {
+    fn drop(&mut self) {
+        if let Some(registry) = TEST_CREDENTIALS.get() {
+            registry.lock().unwrap().remove(&self.profile);
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn register_test_credentials(
+    profile: String,
+    path: std::path::PathBuf,
+) -> TestCredentialsRegistration {
+    let registry = TEST_CREDENTIALS.get_or_init(|| Mutex::new(HashMap::new()));
+    let previous = registry.lock().unwrap().insert(profile.clone(), path);
+    assert!(previous.is_none(), "test profile names must be unique");
+    TestCredentialsRegistration { profile }
 }
 
 #[derive(Deserialize)]
@@ -26,8 +108,20 @@ struct Profile {
 }
 
 pub(crate) fn load(profile: &str, plant: Plant) -> Result<RuntimeConfig> {
+    #[cfg(test)]
+    let test_path = TEST_CREDENTIALS
+        .get()
+        .and_then(|registry| registry.lock().unwrap().get(profile).cloned());
+    #[cfg(not(test))]
     let path = std::env::var(CREDENTIALS_PATH_ENV)
         .with_context(|| format!("{CREDENTIALS_PATH_ENV} is required for Rithmic"))?;
+    #[cfg(test)]
+    let path: std::path::PathBuf = match test_path {
+        Some(path) => path,
+        None => std::env::var(CREDENTIALS_PATH_ENV)
+            .with_context(|| format!("{CREDENTIALS_PATH_ENV} is required for Rithmic"))?
+            .into(),
+    };
     let contents = fs::read_to_string(Path::new(&path)).with_context(|| {
         format!("failed to read Rithmic credentials from {CREDENTIALS_PATH_ENV}")
     })?;
@@ -67,6 +161,10 @@ fn parse(contents: &str, profile: &str, plant: Plant) -> Result<RuntimeConfig> {
 fn secure_url(value: &str) -> Result<String> {
     let value = value.trim();
     ensure!(!value.is_empty(), "Rithmic URL must not be empty");
+    #[cfg(test)]
+    if value.starts_with("ws://127.0.0.1:") {
+        return Ok(value.to_string());
+    }
     ensure!(!value.starts_with("ws://"), "Rithmic URL must use TLS");
     if value.starts_with("wss://") {
         Ok(value.to_string())
