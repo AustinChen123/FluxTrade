@@ -38,6 +38,10 @@ struct Entry<'a> {
     reason: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     provider_response_code: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tp_max_session_count: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    op_max_session_count: Option<i32>,
     process_sessions: isize,
 }
 
@@ -111,9 +115,6 @@ fn write(
     code: Option<u32>,
     sessions: isize,
 ) {
-    let Some(path) = configured_path() else {
-        return;
-    };
     let entry = Entry {
         ts_utc_ms: chrono::Utc::now().timestamp_millis(),
         pid: std::process::id(),
@@ -125,7 +126,39 @@ fn write(
         error,
         reason,
         provider_response_code: code,
+        tp_max_session_count: None,
+        op_max_session_count: None,
         process_sessions: sessions,
+    };
+    append(&entry);
+}
+
+pub(crate) fn server_limits(
+    plant: &str,
+    tp_max_session_count: Option<i32>,
+    op_max_session_count: Option<i32>,
+) {
+    let entry = Entry {
+        ts_utc_ms: chrono::Utc::now().timestamp_millis(),
+        pid: std::process::id(),
+        process: process_name(),
+        plant,
+        event: "login_info_limits",
+        socket: None,
+        ok: None,
+        error: None,
+        reason: None,
+        provider_response_code: None,
+        tp_max_session_count,
+        op_max_session_count,
+        process_sessions: sessions(),
+    };
+    append(&entry);
+}
+
+fn append(entry: &Entry<'_>) {
+    let Some(path) = configured_path() else {
+        return;
     };
     let result = serde_json::to_vec(&entry)
         .map_err(std::io::Error::other)
@@ -278,6 +311,7 @@ pub(crate) async fn wait_before_heartbeat_for_test() {
 #[cfg(test)]
 mod tests {
     use super::{apply_delta, open_regular};
+    use serde_json::Value;
     use std::sync::atomic::{AtomicIsize, Ordering};
     use std::sync::mpsc;
     use std::time::Duration;
@@ -322,5 +356,60 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("ledger.jsonl");
         assert!(open_regular_on_worker(path).is_ok());
+    }
+
+    #[test]
+    fn server_limits_line_has_exact_fields() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("ledger.jsonl");
+        super::set_test_path(path.clone());
+        super::server_limits("order", Some(1), Some(10));
+        let lines = std::fs::read_to_string(&path).unwrap();
+        let rows: Vec<Value> = lines
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        let keys: std::collections::BTreeSet<_> = row
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                "ts_utc_ms",
+                "pid",
+                "process",
+                "plant",
+                "event",
+                "tp_max_session_count",
+                "op_max_session_count",
+                "process_sessions"
+            ]
+            .into_iter()
+            .collect()
+        );
+        assert_eq!(row["plant"], "order");
+        assert_eq!(row["event"], "login_info_limits");
+        assert_eq!(row["tp_max_session_count"], serde_json::json!(1));
+        assert_eq!(row["op_max_session_count"], serde_json::json!(10));
+
+        std::fs::write(&path, "").unwrap();
+        super::server_limits("order", None, None);
+        let line = std::fs::read_to_string(&path).unwrap();
+        let row: Value = serde_json::from_str(line.trim()).unwrap();
+        assert!(row.get("tp_max_session_count").is_none());
+        assert!(row.get("op_max_session_count").is_none());
+
+        std::fs::write(&path, "").unwrap();
+        super::login_sent("order");
+        let line = std::fs::read_to_string(&path).unwrap();
+        let row: Value = serde_json::from_str(line.trim()).unwrap();
+        assert!(row.get("tp_max_session_count").is_none());
+        assert!(row.get("op_max_session_count").is_none());
+        super::disable_for_test();
     }
 }

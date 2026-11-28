@@ -514,6 +514,11 @@ pub(crate) async fn discover_order_account_with_login(
     .await
     .flatten_timeout("Rithmic login-info snapshot timed out")
     .context(LedgerSnapshotFailure::ORDER_LOGIN_INFO)?;
+    super::login_ledger::server_limits(
+        "order",
+        login_info.tp_max_session_count,
+        login_info.op_max_session_count,
+    );
 
     connection
         .send_payload(
@@ -917,6 +922,8 @@ pnl_snapshot|pnl_snapshot_failed|PNL snapshot failed";
             fcm_id: "FCM".to_string(),
             ib_id: "IB".to_string(),
             user_type: ledger::UserType::Trader,
+            tp_max_session_count: None,
+            op_max_session_count: None,
         }
     }
 

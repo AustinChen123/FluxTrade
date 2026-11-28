@@ -946,6 +946,177 @@ callpoint_pair!(
     }
 );
 
+#[tokio::test(flavor = "current_thread")]
+async fn ledger_order_snapshot_records_server_session_limits() {
+    use futures_util::{SinkExt, StreamExt};
+    use serde_json::Value;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let profile = super::super::config::TestProfile::for_loopback(listener.local_addr().unwrap());
+    let ledger_dir = tempfile::tempdir().unwrap();
+    let ledger_path = ledger_dir.path().join("login.jsonl");
+    super::super::login_ledger::set_test_path(ledger_path.clone());
+    set_open_clock();
+    let server = tokio::spawn(async move {
+        use tokio_tungstenite::accept_async;
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut discovery = accept_async(stream).await.unwrap();
+        let _ = discovery.next().await;
+        discovery
+            .send(tokio_tungstenite::tungstenite::Message::Pong(
+                Vec::new().into(),
+            ))
+            .await
+            .unwrap();
+        discovery
+            .send(tokio_tungstenite::tungstenite::Message::Ping(
+                vec![1].into(),
+            ))
+            .await
+            .unwrap();
+        discovery.next().await.unwrap().unwrap(); // client pong
+        discovery
+            .send(tokio_tungstenite::tungstenite::Message::Binary(
+                codec::encode(&protocol::ResponseRithmicSystemInfo {
+                    template_id: 17,
+                    rp_code: vec!["0".into()],
+                    system_name: vec!["test-system".into()],
+                    ..Default::default()
+                })
+                .unwrap()
+                .into(),
+            ))
+            .await
+            .unwrap();
+        let _ = discovery.next().await;
+        drop(discovery);
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut socket = accept_async(stream).await.unwrap();
+        let _ = socket.next().await; // login request
+        socket
+            .send(tokio_tungstenite::tungstenite::Message::Binary(
+                codec::encode(&protocol::ResponseLogin {
+                    template_id: 11,
+                    rp_code: vec!["0".into()],
+                    heartbeat_interval: Some(30.0),
+                    ..Default::default()
+                })
+                .unwrap()
+                .into(),
+            ))
+            .await
+            .unwrap();
+        next_binary(&mut socket).await; // initial heartbeat request
+        super::tests::send_heartbeat_response(&mut socket).await;
+
+        let request = loop {
+            match socket.next().await.unwrap().unwrap() {
+                tokio_tungstenite::tungstenite::Message::Binary(bytes) => break bytes.to_vec(),
+                tokio_tungstenite::tungstenite::Message::Ping(bytes) => socket
+                    .send(tokio_tungstenite::tungstenite::Message::Pong(bytes))
+                    .await
+                    .unwrap(),
+                _ => {}
+            }
+        };
+        let login_request: protocol::RequestLoginInfo = codec::decode(&request).unwrap();
+        let mut login_info = protocol::ResponseLoginInfo {
+            template_id: 301,
+            user_msg: vec!["fluxtrade-ledger-login".into()],
+            rp_code: vec!["0".into()],
+            fcm_id: Some("FCM".into()),
+            ib_id: Some("IB".into()),
+            user_type: Some(3),
+            tp_max_session_count: Some(1),
+            op_max_session_count: Some(10),
+            ..Default::default()
+        };
+        login_info.user_msg = login_request.user_msg;
+        socket
+            .send(tokio_tungstenite::tungstenite::Message::Binary(
+                codec::encode(&login_info).unwrap().into(),
+            ))
+            .await
+            .unwrap();
+        let request = loop {
+            match socket.next().await.unwrap().unwrap() {
+                tokio_tungstenite::tungstenite::Message::Binary(bytes) => break bytes.to_vec(),
+                tokio_tungstenite::tungstenite::Message::Ping(bytes) => socket
+                    .send(tokio_tungstenite::tungstenite::Message::Pong(bytes))
+                    .await
+                    .unwrap(),
+                _ => {}
+            }
+        };
+        let decoded: protocol::RequestAccountList = codec::decode(&request).unwrap();
+        assert_eq!(decoded.template_id, 302);
+        for response in [
+            protocol::ResponseAccountList {
+                template_id: 303,
+                user_msg: vec!["fluxtrade-ledger-accounts".into()],
+                rq_handler_rp_code: vec!["0".into()],
+                fcm_id: Some("FCM".into()),
+                ib_id: Some("IB".into()),
+                account_id: Some("ACCOUNT".into()),
+                account_name: Some("Primary".into()),
+                account_currency: Some("USD".into()),
+                ..Default::default()
+            },
+            protocol::ResponseAccountList {
+                template_id: 303,
+                user_msg: vec!["fluxtrade-ledger-accounts".into()],
+                rp_code: vec!["0".into()],
+                ..Default::default()
+            },
+        ] {
+            socket
+                .send(tokio_tungstenite::tungstenite::Message::Binary(
+                    codec::encode(&response).unwrap().into(),
+                ))
+                .await
+                .unwrap();
+        }
+        let _ = socket.next().await;
+    });
+    let runtime =
+        super::super::config::load(&profile.profile, super::super::session::Plant::Order).unwrap();
+    let mut connection = super::connect(
+        &runtime.url,
+        runtime.login,
+        std::time::Duration::from_secs(3),
+    )
+    .await
+    .unwrap();
+    let result =
+        super::super::ledger_runtime::discover_order_account_with_login(&mut connection, None)
+            .await;
+    assert!(result.is_ok(), "{result:?}");
+    drop(connection);
+    server.await.unwrap();
+    let text = std::fs::read_to_string(ledger_dir.path().join("login.jsonl")).unwrap();
+    let rows: Vec<Value> = text
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let limits: Vec<_> = rows
+        .iter()
+        .filter(|row| row["event"] == "login_info_limits")
+        .collect();
+    assert_eq!(limits.len(), 1);
+    assert_eq!(limits[0]["plant"], "order");
+    assert_eq!(limits[0]["tp_max_session_count"], 1);
+    assert_eq!(limits[0]["op_max_session_count"], 10);
+    let limits_index = rows
+        .iter()
+        .position(|row| row["event"] == "login_info_limits")
+        .unwrap();
+    let login_ok_index = rows
+        .iter()
+        .position(|row| row["plant"] == "order" && row["event"] == "login_ok")
+        .unwrap();
+    assert!(limits_index > login_ok_index);
+    super::super::login_ledger::disable_for_test();
+}
+
 callpoint_pair!(
     order_runtime_start_closed_gate_opens_no_socket,
     order_runtime_start_open_gate_connects,
