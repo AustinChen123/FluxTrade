@@ -125,7 +125,16 @@ pub(crate) fn load(profile: &str, plant: Plant) -> Result<RuntimeConfig> {
     let contents = fs::read_to_string(Path::new(&path)).with_context(|| {
         format!("failed to read Rithmic credentials from {CREDENTIALS_PATH_ENV}")
     })?;
-    parse(&contents, profile, plant)
+    let mut config = parse(&contents, profile, plant)?;
+    let canonical_path =
+        fs::canonicalize(&path).context("failed to resolve Rithmic credentials path")?;
+    let credentials_dir = canonical_path
+        .parent()
+        .context("Rithmic credentials path has no parent directory")?;
+    config.login = config
+        .login
+        .with_session_registry(credentials_dir.join("rithmic-sessions"), profile.to_owned());
+    Ok(config)
 }
 
 fn parse(contents: &str, profile: &str, plant: Plant) -> Result<RuntimeConfig> {
@@ -190,6 +199,20 @@ url = "example.invalid:443"
     fn profile_maps_to_tls_runtime_config_without_exposing_secrets() {
         let config = parse(VALID, "test", Plant::Ticker).unwrap();
         assert_eq!(config.url, "wss://example.invalid:443");
+    }
+
+    #[test]
+    fn load_attaches_canonical_session_registry_and_login_identity() {
+        let profile = TestProfile::for_loopback("127.0.0.1:12345".parse().unwrap());
+        let config = load(&profile.profile, Plant::Ticker).unwrap();
+        let credentials_path = fs::canonicalize(&profile.credentials_path).unwrap();
+        let expected_dir = credentials_path.parent().unwrap().join("rithmic-sessions");
+        assert_eq!(
+            config.login.session_registry(),
+            Some((expected_dir.as_path(), profile.profile.as_str()))
+        );
+        assert_eq!(config.login.user(), "dummy-user");
+        assert_eq!(config.login.system_name(), "test-system");
     }
 
     #[test]

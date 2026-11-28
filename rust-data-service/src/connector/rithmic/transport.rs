@@ -10,6 +10,7 @@ use chrono::{DateTime, Datelike, Duration as ChronoDuration, TimeZone, Timelike,
 use futures_util::{SinkExt, StreamExt};
 use std::error::Error;
 use std::future::Future;
+use std::path::PathBuf;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
@@ -462,6 +463,7 @@ pub(crate) struct RithmicConnection {
     socket: RithmicSocket,
     session: RithmicSession,
     login_ledger: super::login_ledger::LoginGuard,
+    session_reservation: super::session_registry::Reservation,
     response_timeout: Duration,
     heartbeat_deadline: Instant,
     awaiting_heartbeat: bool,
@@ -878,8 +880,23 @@ pub(super) async fn connect_with_maintenance_guard_and_capture(
     capture: super::capture::CaptureHandle,
 ) -> Result<RithmicConnection> {
     let plant = login.plant_label();
+    let reservation_target = login.session_registry().map(|(dir, profile)| {
+        use super::session_registry::SessionKey;
+        (
+            PathBuf::from(dir),
+            SessionKey {
+                user: login.user().to_owned(),
+                system: login.system_name().to_owned(),
+                plant: plant.to_owned(),
+                profile: profile.to_owned(),
+            },
+        )
+    });
     let mut session = RithmicSession::new(login);
 
+    ensure_provider_io_allowed(maintenance_active.as_ref())
+        .map_err(|error| mark_connect_phase(error, ConnectPhase::DiscoveryWebsocket))?;
+    let mut session_reservation = session_reservation_target(reservation_target)?;
     ensure_provider_io_allowed(maintenance_active.as_ref())
         .map_err(|error| mark_connect_phase(error, ConnectPhase::DiscoveryWebsocket))?;
     let (mut discovery, _) = match timeout(response_timeout, connect_async(url)).await {
@@ -956,6 +973,10 @@ pub(super) async fn connect_with_maintenance_guard_and_capture(
         session.mark_reconnected()?;
         ensure_provider_io_allowed(maintenance_active.as_ref())?;
         let frame = session.begin_login()?;
+        session_reservation
+            .mark_login_sent()
+            .map_err(anyhow::Error::new)?;
+        ensure_provider_io_allowed(maintenance_active.as_ref())?;
         super::login_ledger::login_sent(plant);
         send_binary(&mut socket, frame, response_timeout).await?;
         ensure_provider_io_allowed(maintenance_active.as_ref())?;
@@ -998,6 +1019,7 @@ pub(super) async fn connect_with_maintenance_guard_and_capture(
         socket,
         session,
         login_ledger,
+        session_reservation,
         response_timeout,
         heartbeat_deadline,
         awaiting_heartbeat: true,
@@ -1006,6 +1028,34 @@ pub(super) async fn connect_with_maintenance_guard_and_capture(
         capture,
         #[cfg(test)]
         fail_next_send: false,
+    })
+}
+
+fn session_reservation_target(
+    target: Option<(PathBuf, super::session_registry::SessionKey)>,
+) -> Result<super::session_registry::Reservation> {
+    use super::session_registry::{Refusal, Registry};
+
+    let Some((dir, key)) = target else {
+        return Err(mark_connect_phase(
+            anyhow::Error::new(Refusal::RegistryUnavailable(
+                "session registry is not configured".into(),
+            )),
+            ConnectPhase::DiscoveryWebsocket,
+        ));
+    };
+    let registry =
+        Registry::open(dir, Arc::new(|| Utc::now().timestamp_millis())).map_err(|refusal| {
+            mark_connect_phase(
+                anyhow::Error::new(refusal),
+                ConnectPhase::DiscoveryWebsocket,
+            )
+        })?;
+    registry.reserve(&key).map_err(|refusal| {
+        mark_connect_phase(
+            anyhow::Error::new(refusal),
+            ConnectPhase::DiscoveryWebsocket,
+        )
     })
 }
 
@@ -1336,8 +1386,9 @@ pub(crate) mod tests {
     use super::super::session::{Plant, RithmicSession, SessionState};
     use super::super::{codec, protocol};
     use super::*;
+    use std::sync::OnceLock;
     use std::sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex,
     };
     use tokio::net::TcpListener;
@@ -2413,7 +2464,20 @@ pub(crate) mod tests {
         assert!(!formatted.contains("also-sensitive"));
     }
 
+    pub(crate) fn fresh_test_registry() -> (PathBuf, String) {
+        static ROOT: OnceLock<tempfile::TempDir> = OnceLock::new();
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        // shortcut: the per-process root is never removed (a few KB per test run); upgrade if test temp files become a problem.
+        let root = ROOT.get_or_init(|| tempfile::tempdir().unwrap());
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        (
+            root.path().join(id.to_string()).join("rithmic-sessions"),
+            format!("raw-test-{id}"),
+        )
+    }
+
     pub(super) fn login() -> LoginParameters {
+        let (registry, profile) = fresh_test_registry();
         LoginParameters::new(
             "test-user".to_string(),
             "test-password".to_string(),
@@ -2421,6 +2485,19 @@ pub(crate) mod tests {
             "FluxTrade".to_string(),
             "0.1.0".to_string(),
             Plant::Ticker,
+        )
+        .unwrap()
+        .with_session_registry(registry, profile)
+    }
+
+    pub(super) fn unregistered_login() -> LoginParameters {
+        LoginParameters::new(
+            "test-user".into(),
+            "test-password".into(),
+            "test-system".into(),
+            "FluxTrade".into(),
+            "0.1.0".into(),
+            super::super::session::Plant::Ticker,
         )
         .unwrap()
     }

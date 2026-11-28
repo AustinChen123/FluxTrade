@@ -8,6 +8,27 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::SameProfilePlantLive => write!(
+                formatter,
+                "rithmic session registry refused: same profile and plant already live"
+            ),
+            Self::PlantCapReached { live, residual } => write!(
+                formatter,
+                "rithmic session registry refused: plant cap reached (live: {live}, residual: {residual})"
+            ),
+            Self::RegistryUnavailable(reason) => write!(
+                formatter,
+                "rithmic session registry unavailable: {reason}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for Refusal {}
+
 /// RITHMIC_SESSION_PLAN.md:126, 130-134: maximum sessions per plant.
 const SESSION_CAP_PER_PLANT: usize = 2;
 /// RITHMIC_SESSION_PLAN.md:117, 130-134: conservative ended-session holdoff.
@@ -58,6 +79,17 @@ struct Inner {
     clock: Arc<dyn Fn() -> i64 + Send + Sync>,
 }
 
+impl Drop for Inner {
+    fn drop(&mut self) {
+        // One alive file per Registry::open would otherwise accumulate forever.
+        let _ = fs::remove_file(
+            self.dir
+                .join("alive")
+                .join(format!("{}.lock", self.owner_name)),
+        );
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct Registry(Arc<Inner>);
 
@@ -71,6 +103,7 @@ pub(crate) struct Reservation {
 struct PendingEnd {
     id: String,
     sent: bool,
+    ended_ms: i64,
 }
 
 impl Registry {
@@ -231,9 +264,10 @@ impl Reservation {
 
 impl Drop for Reservation {
     fn drop(&mut self) {
+        let ended_ms = (self.registry.0.clock)();
         let started = Instant::now();
         loop {
-            if finish_reservation(&self.registry, &self.id, self.sent).is_ok() {
+            if finish_reservation(&self.registry, &self.id, self.sent, ended_ms).is_ok() {
                 return;
             }
             if started.elapsed() >= DROP_LOCK_BUDGET {
@@ -248,12 +282,18 @@ impl Drop for Reservation {
             pending.push(PendingEnd {
                 id: self.id.clone(),
                 sent: self.sent,
+                ended_ms,
             });
         }
     }
 }
 
-fn finish_reservation(registry: &Registry, id: &str, sent: bool) -> Result<(), Refusal> {
+fn finish_reservation(
+    registry: &Registry,
+    id: &str,
+    sent: bool,
+    ended_ms: i64,
+) -> Result<(), Refusal> {
     let lock_path = registry.0.dir.join("registry.lock");
     let lock = OpenOptions::new()
         .read(true)
@@ -265,7 +305,6 @@ fn finish_reservation(registry: &Registry, id: &str, sent: bool) -> Result<(), R
     flock(&lock, FlockOperation::NonBlockingLockExclusive)
         .map_err(|_| unavailable("registry lock busy"))?;
     let mut state = read_state(&registry.0.dir)?;
-    let now_ms = (registry.0.clock)();
     if sent {
         if let Some(entry) = state
             .entries
@@ -273,7 +312,7 @@ fn finish_reservation(registry: &Registry, id: &str, sent: bool) -> Result<(), R
             .find(|entry| entry.id == id && entry.state != "ended")
         {
             entry.state = "ended".into();
-            entry.ended_ms = Some(now_ms);
+            entry.ended_ms = Some(ended_ms);
         }
     } else {
         state.entries.retain(|entry| entry.id != id);
@@ -317,7 +356,7 @@ fn normalize_entries(dir: &Path, state: &mut State, now_ms: i64) -> Result<(), R
 fn apply_pending(
     inner: &Inner,
     state: &mut State,
-    now_ms: i64,
+    _now_ms: i64,
 ) -> Result<Vec<PendingEnd>, Refusal> {
     let pending = std::mem::take(
         &mut *inner
@@ -333,7 +372,7 @@ fn apply_pending(
                 .find(|entry| entry.id == end.id && entry.state != "ended")
             {
                 entry.state = "ended".into();
-                entry.ended_ms = Some(now_ms);
+                entry.ended_ms = Some(end.ended_ms);
             }
         } else {
             state.entries.retain(|entry| entry.id != end.id);
@@ -419,7 +458,12 @@ fn owner_alive(dir: &Path, entry: &Entry) -> Result<bool, Refusal> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(_) => return Err(unavailable("cannot inspect process liveness")),
     };
-    check_private(&path)?;
+    let metadata = file
+        .metadata()
+        .map_err(|_| unavailable("registry metadata unavailable"))?;
+    if metadata.permissions().mode() & 0o077 != 0 {
+        return Err(unavailable("registry permissions are not private"));
+    }
     match flock(&file, FlockOperation::NonBlockingLockExclusive) {
         Ok(()) => Ok(false),
         Err(rustix::io::Errno::AGAIN) => Ok(true),
@@ -520,6 +564,82 @@ mod tests {
             Err(error) => error,
             Ok(_) => panic!("expected reservation refusal"),
         }
+    }
+
+    #[test]
+    fn refusal_display_and_anyhow_downcast_are_stable() {
+        let cases = [
+            (
+                Refusal::SameProfilePlantLive,
+                "same profile and plant already live",
+            ),
+            (
+                Refusal::PlantCapReached {
+                    live: 1,
+                    residual: 2,
+                },
+                "plant cap reached (live: 1, residual: 2)",
+            ),
+            (
+                Refusal::RegistryUnavailable("private reason".into()),
+                "private reason",
+            ),
+        ];
+        for (refusal, expected) in cases {
+            assert!(refusal.to_string().contains(expected));
+        }
+        let error = anyhow::Error::new(Refusal::SameProfilePlantLive);
+        assert_eq!(
+            error.downcast_ref::<Refusal>(),
+            Some(&Refusal::SameProfilePlantLive)
+        );
+    }
+
+    #[test]
+    fn owner_alive_uses_open_handle_permissions() {
+        let (_temp, registry, _) = fixture();
+        let reservation = login(&registry, &key("owner"));
+        let alive_path = registry
+            .0
+            .dir
+            .join("alive")
+            .join(format!("{}.lock", registry.0.owner_name));
+        fs::set_permissions(&alive_path, fs::Permissions::from_mode(0o660)).unwrap();
+        assert!(matches!(
+            registry.reserve(&key("candidate")),
+            Err(Refusal::RegistryUnavailable(_))
+        ));
+        fs::set_permissions(&alive_path, fs::Permissions::from_mode(0o600)).unwrap();
+        drop(reservation);
+    }
+
+    #[test]
+    fn registry_owner_file_is_removed_and_ended_sessions_obey_residual_cap() {
+        let temp = directory();
+        let dir = temp.path().join("registry");
+        let clock = Arc::new(AtomicI64::new(NOW));
+        let a = open_at(&dir, &clock);
+        let a_path = dir.join("alive").join(format!("{}.lock", a.0.owner_name));
+        assert!(a_path.exists());
+        let a_reservation = login(&a, &key_for("a", "ticker"));
+        drop(a_reservation);
+        drop(a);
+        assert!(!a_path.exists());
+
+        let b = open_at(&dir, &clock);
+        let b_path = dir.join("alive").join(format!("{}.lock", b.0.owner_name));
+        assert!(b_path.exists());
+        let b_reservation = login(&b, &key_for("b", "ticker"));
+        assert_eq!(
+            refusal(b.reserve(&key_for("c", "ticker"))),
+            Refusal::PlantCapReached {
+                live: 1,
+                residual: 1
+            }
+        );
+        drop(b_reservation);
+        clock.store(NOW + RESIDUAL_WINDOW_MS, Ordering::SeqCst);
+        assert!(b.reserve(&key_for("c", "ticker")).is_ok());
     }
 
     #[test]
@@ -1354,6 +1474,58 @@ mod tests {
         std::io::stderr().flush().unwrap();
         let mut input = String::new();
         let _ = std::io::stdin().read_line(&mut input);
+    }
+
+    #[test]
+    fn pending_sent_end_keeps_drop_time() {
+        let (_temp, registry, clock) = fixture();
+        let live_owner = open_at(registry.0.dir.clone(), &clock);
+        let _live = login(&live_owner, &key_for("live", "ticker"));
+        let sent = login(&registry, &key_for("sent", "ticker"));
+        let lock_path = registry.0.dir.join("registry.lock");
+        let (locked_tx, locked_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+        let holder = std::thread::spawn(move || {
+            let lock = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(lock_path)
+                .unwrap();
+            flock(&lock, FlockOperation::LockExclusive).unwrap();
+            locked_tx.send(()).unwrap();
+            release_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap();
+            flock(&lock, FlockOperation::Unlock).unwrap();
+        });
+        locked_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+        let started = Instant::now();
+        drop(sent);
+        assert!(started.elapsed() < std::time::Duration::from_millis(200));
+        assert_eq!(registry.0.pending.lock().unwrap().len(), 1);
+
+        clock.store(NOW + 10 * 60 * 1000, Ordering::SeqCst);
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        assert_eq!(
+            refusal(registry.reserve(&key_for("apply", "ticker"))),
+            Refusal::PlantCapReached {
+                live: 1,
+                residual: 1
+            }
+        );
+        clock.store(NOW + 15 * 60 * 1000 - 1, Ordering::SeqCst);
+        assert_eq!(
+            refusal(registry.reserve(&key_for("z", "ticker"))),
+            Refusal::PlantCapReached {
+                live: 1,
+                residual: 1
+            }
+        );
+        clock.store(NOW + 15 * 60 * 1000, Ordering::SeqCst);
+        assert!(registry.reserve(&key_for("z", "ticker")).is_ok());
     }
 
     #[test]

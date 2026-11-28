@@ -1,3 +1,4 @@
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{ensure, Context, Result};
@@ -142,9 +143,29 @@ pub(crate) struct LoginParameters {
     app_name: String,
     app_version: String,
     plant: Plant,
+    session_registry: Option<(PathBuf, String)>,
 }
 
 impl LoginParameters {
+    pub(crate) fn with_session_registry(mut self, dir: PathBuf, profile: String) -> Self {
+        self.session_registry = Some((dir, profile));
+        self
+    }
+
+    pub(crate) fn user(&self) -> &str {
+        &self.user
+    }
+
+    pub(crate) fn system_name(&self) -> &str {
+        &self.system_name
+    }
+
+    pub(crate) fn session_registry(&self) -> Option<(&Path, &str)> {
+        self.session_registry
+            .as_ref()
+            .map(|(dir, profile)| (dir.as_path(), profile.as_str()))
+    }
+
     pub(crate) fn plant_label(&self) -> &'static str {
         match self.plant {
             Plant::Ticker => "ticker",
@@ -179,6 +200,7 @@ impl LoginParameters {
             app_name,
             app_version,
             plant,
+            session_registry: None,
         })
     }
 }
@@ -553,6 +575,20 @@ pub(crate) fn handshake_rejection_with_contexts() -> anyhow::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_login_has_no_session_registry_target() {
+        let login = LoginParameters::new(
+            "user".into(),
+            "password".into(),
+            "system".into(),
+            "app".into(),
+            "version".into(),
+            Plant::Ticker,
+        )
+        .unwrap();
+        assert_eq!(login.session_registry(), None);
+    }
 
     fn login(plant: Plant) -> LoginParameters {
         LoginParameters::new(

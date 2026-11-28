@@ -738,6 +738,7 @@ mod tests {
             }
         });
 
+        let (registry, profile) = super::super::transport::tests::fresh_test_registry();
         let login = LoginParameters::new(
             "test-user".to_string(),
             "test-password".to_string(),
@@ -746,7 +747,8 @@ mod tests {
             "0.1.0".to_string(),
             Plant::Order,
         )
-        .unwrap();
+        .unwrap()
+        .with_session_registry(registry, profile);
         let (command_tx, command_rx) = mpsc::channel(1);
         let (event_tx, _event_rx) = std_mpsc::channel();
         let connected = Arc::new(AtomicBool::new(false));
@@ -968,6 +970,7 @@ mod tests {
                 .is_err());
         });
 
+        let (registry, profile) = super::super::transport::tests::fresh_test_registry();
         let login = LoginParameters::new(
             "test-user".to_string(),
             "test-password".to_string(),
@@ -976,7 +979,8 @@ mod tests {
             "0.1.0".to_string(),
             Plant::Order,
         )
-        .unwrap();
+        .unwrap()
+        .with_session_registry(registry, profile);
         let (_command_tx, command_rx) = mpsc::channel(1);
         let (event_tx, event_rx) = std_mpsc::channel();
         let connected = Arc::new(AtomicBool::new(false));
@@ -1037,6 +1041,7 @@ mod tests {
             unexpected_template
         });
 
+        let (registry, profile) = super::super::transport::tests::fresh_test_registry();
         let login = LoginParameters::new(
             "test-user".to_string(),
             "test-password".to_string(),
@@ -1045,7 +1050,8 @@ mod tests {
             "0.1.0".to_string(),
             Plant::Order,
         )
-        .unwrap();
+        .unwrap()
+        .with_session_registry(registry, profile);
         let (command_tx, command_rx) = mpsc::channel(1);
         let (event_tx, _event_rx) = std_mpsc::channel();
         let connected = Arc::new(AtomicBool::new(false));
@@ -1142,6 +1148,7 @@ mod tests {
             .await;
         });
 
+        let (registry, profile) = super::super::transport::tests::fresh_test_registry();
         let login = LoginParameters::new(
             "test-user".to_string(),
             "test-password".to_string(),
@@ -1150,7 +1157,8 @@ mod tests {
             "0.1.0".to_string(),
             Plant::Order,
         )
-        .unwrap();
+        .unwrap()
+        .with_session_registry(registry, profile);
         let (command_tx, command_rx) = mpsc::channel(1);
         let (event_tx, event_rx) = std_mpsc::channel();
         let connected = Arc::new(AtomicBool::new(false));
@@ -1698,6 +1706,7 @@ mod tests {
             let _ = progress_sender.send(());
         });
 
+        let (registry, profile) = super::super::transport::tests::fresh_test_registry();
         let login = LoginParameters::new(
             "test-user".to_string(),
             "test-password".to_string(),
@@ -1706,7 +1715,8 @@ mod tests {
             "0.1.0".to_string(),
             Plant::Order,
         )
-        .unwrap();
+        .unwrap()
+        .with_session_registry(registry, profile);
         let (command_tx, command_rx) = mpsc::channel(1);
         let (event_tx, _event_rx) = std_mpsc::channel();
         let connected = Arc::new(AtomicBool::new(false));

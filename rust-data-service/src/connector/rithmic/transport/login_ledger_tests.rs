@@ -5,6 +5,452 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::net::TcpListener;
 use tokio_tungstenite::accept_async;
 
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reserve_wait_across_gate_close_opens_no_socket() {
+    use super::super::config::TestProfile;
+    use super::super::session_registry::{Registry, SessionKey};
+    use rustix::fs::{flock, FlockOperation};
+    use std::fs::OpenOptions;
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc,
+    };
+    use std::time::Duration;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let profile = TestProfile::for_loopback(listener.local_addr().unwrap());
+    let config =
+        super::super::config::load(&profile.profile, super::super::session::Plant::Ticker).unwrap();
+    let (registry_dir, profile_name) = config.login.session_registry().unwrap();
+    let registry_dir = registry_dir.to_path_buf();
+    let registry = Registry::open(
+        &registry_dir,
+        Arc::new(|| chrono::Utc::now().timestamp_millis()),
+    )
+    .unwrap();
+    drop(registry);
+    let key = SessionKey {
+        user: config.login.user().into(),
+        system: config.login.system_name().into(),
+        plant: config.login.plant_label().into(),
+        profile: profile_name.into(),
+    };
+    let ledger = tempfile::tempdir().unwrap();
+    let ledger_path = ledger.path().join("login.jsonl");
+    super::super::login_ledger::set_test_path(ledger_path.clone());
+    let closed = Arc::new(AtomicBool::new(false));
+    let (gate_tx, gate_rx) = mpsc::channel();
+    let gate_closed = Arc::clone(&closed);
+    let guard = super::test_maintenance_guard_from_bool(move || {
+        let _ = gate_tx.send(());
+        gate_closed.load(Ordering::Acquire)
+    });
+
+    let lock_path = registry_dir.join("registry.lock");
+    let holder_closed = Arc::clone(&closed);
+    let holder = std::thread::spawn(move || {
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(lock_path)
+            .unwrap();
+        flock(&lock, FlockOperation::LockExclusive).unwrap();
+        gate_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        holder_closed.store(true, Ordering::Release);
+        flock(&lock, FlockOperation::Unlock).unwrap();
+    });
+
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        super::connect_with_maintenance_guard(
+            &config.url,
+            config.login,
+            Duration::from_secs(2),
+            guard,
+        ),
+    )
+    .await
+    .expect("connect should finish after lock release");
+    holder.join().unwrap();
+    let error = match result {
+        Ok(_) => panic!("closed gate must block discovery socket"),
+        Err(error) => error,
+    };
+    assert_eq!(super::connect_phase(&error), "discovery_websocket");
+    assert_eq!(super::connect_failure_kind(&error), "maintenance");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(250), listener.accept())
+            .await
+            .is_err()
+    );
+    assert!(std::fs::read_to_string(ledger_path)
+        .unwrap_or_default()
+        .lines()
+        .all(|line| !line.contains("login_sent")));
+    let reservation = Registry::open(
+        &registry_dir,
+        Arc::new(|| chrono::Utc::now().timestamp_millis()),
+    )
+    .unwrap()
+    .reserve(&key)
+    .expect("unsent reservation should be removed on drop");
+    drop(reservation);
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mark_wait_across_gate_close_sends_no_login_frame() {
+    use super::super::config::TestProfile;
+    use super::super::session_registry::{Refusal, Registry, SessionKey};
+    use futures_util::{SinkExt, StreamExt};
+    use rustix::fs::{flock, FlockOperation};
+    use std::fs::OpenOptions;
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc,
+    };
+    use std::time::Duration;
+    use tokio_tungstenite::accept_hdr_async;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let profile = TestProfile::for_loopback(listener.local_addr().unwrap());
+    let config =
+        super::super::config::load(&profile.profile, super::super::session::Plant::Ticker).unwrap();
+    let (registry_dir, profile_name) = config.login.session_registry().unwrap();
+    let registry_dir = registry_dir.to_path_buf();
+    let registry = Registry::open(
+        &registry_dir,
+        Arc::new(|| chrono::Utc::now().timestamp_millis()),
+    )
+    .unwrap();
+    drop(registry);
+    let key = SessionKey {
+        user: config.login.user().into(),
+        system: config.login.system_name().into(),
+        plant: config.login.plant_label().into(),
+        profile: profile_name.into(),
+    };
+    let ledger = tempfile::tempdir().unwrap();
+    let ledger_path = ledger.path().join("login.jsonl");
+    super::super::login_ledger::set_test_path(ledger_path.clone());
+    let closed = Arc::new(AtomicBool::new(false));
+    let armed = Arc::new(AtomicBool::new(false));
+    let (gate_tx, gate_rx) = mpsc::channel();
+    let gate_closed = Arc::clone(&closed);
+    let gate_armed = Arc::clone(&armed);
+    let guard = super::test_maintenance_guard_from_bool(move || {
+        if gate_armed.load(Ordering::Acquire) {
+            let _ = gate_tx.send(());
+        }
+        gate_closed.load(Ordering::Acquire)
+    });
+    let server_closed = Arc::clone(&closed);
+    let server_armed = Arc::clone(&armed);
+    let server_dir = registry_dir.clone();
+    let server_ledger = ledger_path.clone();
+    let (server_tx, server_rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        let result = async {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut discovery = accept_async(stream).await.unwrap();
+            assert_template(discovery.next().await.unwrap().unwrap(), 16);
+            discovery
+                .send(Message::Pong(Vec::new().into()))
+                .await
+                .unwrap();
+            discovery.send(Message::Ping(vec![1].into())).await.unwrap();
+            discovery
+                .send(Message::Binary(
+                    codec::encode(&protocol::ResponseRithmicSystemInfo {
+                        template_id: 17,
+                        rp_code: vec!["0".into()],
+                        system_name: vec!["test-system".into()],
+                        ..Default::default()
+                    })
+                    .unwrap()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+            assert!(matches!(discovery.next().await.unwrap().unwrap(), Message::Pong(_)));
+            drop(discovery);
+
+            let (lock_ready_tx, lock_ready_rx) = mpsc::channel();
+            let lock_path = server_dir.join("registry.lock");
+            let lock_closed = Arc::clone(&server_closed);
+            let lock_thread = std::thread::spawn(move || {
+                let lock = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(lock_path)
+                    .unwrap();
+                flock(&lock, FlockOperation::LockExclusive).unwrap();
+                lock_ready_tx.send(()).unwrap();
+                gate_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                std::thread::sleep(Duration::from_millis(100));
+                lock_closed.store(true, Ordering::Release);
+                flock(&lock, FlockOperation::Unlock).unwrap();
+            });
+            lock_ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+            let (stream, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            let mut socket = accept_hdr_async(stream, move |_request: &tokio_tungstenite::tungstenite::http::Request<()>, response: tokio_tungstenite::tungstenite::http::Response<()>| {
+                server_armed.store(true, Ordering::Release);
+                Ok(response)
+            })
+            .await
+            .unwrap();
+            // The lock holder is released only by the first gate evaluation after this handshake.
+            let received = tokio::time::timeout(Duration::from_millis(400), socket.next()).await;
+            match received {
+                Err(_) | Ok(None) | Ok(Some(Err(_))) => {}
+                Ok(Some(Ok(Message::Close(_)))) => {}
+                Ok(Some(Ok(message))) => panic!("unexpected login frame after closed gate: {message:?}"),
+            }
+            lock_thread.join().unwrap();
+            assert!(!std::fs::read_to_string(server_ledger)
+                .unwrap_or_default()
+                .lines()
+                .any(|line| line.contains("\"event\":\"login_sent\"")));
+            Ok::<(), String>(())
+        }
+        .await;
+        server_tx.send(result).unwrap();
+    });
+
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        super::connect_with_maintenance_guard(
+            &config.url,
+            config.login,
+            Duration::from_secs(2),
+            guard,
+        ),
+    )
+    .await
+    .expect("connect should finish after mark lock release");
+    let error = match result {
+        Ok(_) => panic!("closed gate must block login frame"),
+        Err(error) => error,
+    };
+    assert_eq!(super::connect_phase(&error), "login_exchange");
+    assert_eq!(super::connect_failure_kind(&error), "maintenance");
+    server.await.unwrap();
+    server_rx.await.unwrap().unwrap();
+    let first = Registry::open(
+        &registry_dir,
+        Arc::new(|| chrono::Utc::now().timestamp_millis()),
+    )
+    .unwrap()
+    .reserve(&SessionKey {
+        profile: "x".into(),
+        ..key.clone()
+    })
+    .unwrap();
+    assert!(matches!(
+        Registry::open(
+            &registry_dir,
+            Arc::new(|| chrono::Utc::now().timestamp_millis())
+        )
+        .unwrap()
+        .reserve(&SessionKey {
+            profile: "y".into(),
+            ..key
+        }),
+        Err(Refusal::PlantCapReached {
+            live: 1,
+            residual: 1
+        })
+    ));
+    drop(first);
+}
+
+#[tokio::test]
+async fn occupied_registry_refuses_before_any_socket() {
+    use super::super::session_registry::{Refusal, Registry, SessionKey};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (profile, _ledger) = fake_config(&listener);
+    let config =
+        super::super::config::load(&profile.profile, super::super::session::Plant::Ticker).unwrap();
+    let (dir, profile_name) = config.login.session_registry().unwrap();
+    let registry = Registry::open(
+        dir,
+        std::sync::Arc::new(|| chrono::Utc::now().timestamp_millis()),
+    )
+    .unwrap();
+    let key = SessionKey {
+        user: config.login.user().into(),
+        system: config.login.system_name().into(),
+        plant: config.login.plant_label().into(),
+        profile: profile_name.into(),
+    };
+    let mut held = registry.reserve(&key).unwrap();
+    held.mark_login_sent().unwrap();
+
+    let result = super::connect(
+        &format!("ws://{}", listener.local_addr().unwrap()),
+        config.login,
+        std::time::Duration::from_secs(1),
+    )
+    .await;
+    let error = match result {
+        Ok(_) => panic!("occupied registry must refuse"),
+        Err(error) => error,
+    };
+    assert!(error
+        .chain()
+        .any(|source| source.downcast_ref::<Refusal>() == Some(&Refusal::SameProfilePlantLive)));
+    assert_eq!(super::connect_phase(&error), "discovery_websocket");
+    assert_eq!(super::connect_failure_kind(&error), "unclassified");
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(25), listener.accept())
+            .await
+            .is_err()
+    );
+    let ledger_path = _ledger.path().join("login.jsonl");
+    assert_eq!(
+        std::fs::read_to_string(ledger_path)
+            .unwrap_or_default()
+            .lines()
+            .count(),
+        0
+    );
+    drop(held);
+}
+
+#[tokio::test]
+async fn missing_registry_target_refuses() {
+    use super::super::session_registry::Refusal;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let result = super::connect(
+        &format!("ws://{}", listener.local_addr().unwrap()),
+        super::tests::unregistered_login(),
+        std::time::Duration::from_secs(1),
+    )
+    .await;
+    let error = match result {
+        Ok(_) => panic!("missing registry target must refuse"),
+        Err(error) => error,
+    };
+    assert!(error.chain().any(|source| source.downcast_ref::<Refusal>()
+        == Some(&Refusal::RegistryUnavailable(
+            "session registry is not configured".into()
+        ))));
+    assert_eq!(super::connect_phase(&error), "discovery_websocket");
+    assert_eq!(super::connect_failure_kind(&error), "unclassified");
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(25), listener.accept())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn plant_cap_refuses_before_any_socket() {
+    use super::super::session_registry::{Refusal, Registry, SessionKey};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (profile, ledger) = fake_config(&listener);
+    let config =
+        super::super::config::load(&profile.profile, super::super::session::Plant::Ticker).unwrap();
+    let (dir, profile_name) = config.login.session_registry().unwrap();
+    let registry = Registry::open(
+        dir,
+        std::sync::Arc::new(|| chrono::Utc::now().timestamp_millis()),
+    )
+    .unwrap();
+    let key = SessionKey {
+        user: config.login.user().into(),
+        system: config.login.system_name().into(),
+        plant: config.login.plant_label().into(),
+        profile: profile_name.into(),
+    };
+    let mut first = registry
+        .reserve(&SessionKey {
+            profile: "other-1".into(),
+            ..key.clone()
+        })
+        .unwrap();
+    first.mark_login_sent().unwrap();
+    let mut second = registry
+        .reserve(&SessionKey {
+            profile: "other-2".into(),
+            ..key.clone()
+        })
+        .unwrap();
+    second.mark_login_sent().unwrap();
+
+    let refusal = |error: &anyhow::Error| {
+        error
+            .chain()
+            .find_map(|source| source.downcast_ref::<Refusal>())
+            .cloned()
+    };
+    let result = super::connect(
+        &format!("ws://{}", listener.local_addr().unwrap()),
+        config.login,
+        Duration::from_secs(1),
+    )
+    .await;
+    let error = match result {
+        Ok(_) => panic!("plant cap must refuse"),
+        Err(error) => error,
+    };
+    assert_eq!(
+        refusal(&error),
+        Some(Refusal::PlantCapReached {
+            live: 2,
+            residual: 0
+        })
+    );
+    assert_eq!(super::connect_phase(&error), "discovery_websocket");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(25), listener.accept())
+            .await
+            .is_err()
+    );
+    let ledger_lines =
+        std::fs::read_to_string(ledger.path().join("login.jsonl")).unwrap_or_default();
+    assert_eq!(ledger_lines.lines().count(), 0);
+
+    drop(first);
+    let config =
+        super::super::config::load(&profile.profile, super::super::session::Plant::Ticker).unwrap();
+    let result = super::connect(
+        &format!("ws://{}", listener.local_addr().unwrap()),
+        config.login,
+        Duration::from_secs(1),
+    )
+    .await;
+    let error = match result {
+        Ok(_) => panic!("residual still fills plant cap"),
+        Err(error) => error,
+    };
+    assert_eq!(
+        refusal(&error),
+        Some(Refusal::PlantCapReached {
+            live: 1,
+            residual: 1
+        })
+    );
+    assert_eq!(super::connect_phase(&error), "discovery_websocket");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(25), listener.accept())
+            .await
+            .is_err()
+    );
+    let ledger_lines =
+        std::fs::read_to_string(ledger.path().join("login.jsonl")).unwrap_or_default();
+    assert_eq!(ledger_lines.lines().count(), 0);
+    drop(second);
+}
+
 async fn closed_callpoint<F>(listener: &TcpListener, ledger: &std::path::Path, future: F)
 where
     F: std::future::Future<Output = anyhow::Result<()>>,
@@ -821,6 +1267,136 @@ async fn unwritable_ledger_does_not_change_connect_or_drop() {
 }
 
 #[tokio::test]
+async fn connection_holds_and_releases_reservation() {
+    use super::super::session_registry::{Refusal, Registry, SessionKey};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let profile = super::super::config::TestProfile::for_loopback(listener.local_addr().unwrap());
+    let config =
+        super::super::config::load(&profile.profile, super::super::session::Plant::Ticker).unwrap();
+    let registry_dir = config.login.session_registry().unwrap().0.to_owned();
+    let key = SessionKey {
+        user: config.login.user().into(),
+        system: config.login.system_name().into(),
+        plant: config.login.plant_label().into(),
+        profile: profile.profile.clone(),
+    };
+    let registry = Registry::open(
+        &registry_dir,
+        std::sync::Arc::new(|| chrono::Utc::now().timestamp_millis()),
+    )
+    .unwrap();
+    let server = tokio::spawn(async move { serve_handshake(&listener, 30.0).await });
+    let connection = connect(&config.url, config.login, Duration::from_secs(3))
+        .await
+        .unwrap();
+    assert!(matches!(
+        registry.reserve(&key),
+        Err(Refusal::SameProfilePlantLive)
+    ));
+    drop(connection);
+
+    let held = registry
+        .reserve(&key)
+        .expect("dropped connection releases live reservation");
+    let other = SessionKey {
+        profile: "q".into(),
+        ..key
+    };
+    assert!(matches!(
+        registry.reserve(&other),
+        Err(Refusal::PlantCapReached {
+            live: 1,
+            residual: 1
+        })
+    ));
+    drop(held);
+    drop(server.await.unwrap());
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn login_frame_not_sent_when_mark_fails() {
+    use super::super::config::TestProfile;
+    use super::super::session_registry::Refusal;
+    use std::os::unix::fs::PermissionsExt;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let profile = TestProfile::for_loopback(listener.local_addr().unwrap());
+    let config =
+        super::super::config::load(&profile.profile, super::super::session::Plant::Ticker).unwrap();
+    let registry_dir = config.login.session_registry().unwrap().0.to_owned();
+    let server_registry_dir = registry_dir.clone();
+    let ledger = tempfile::tempdir().unwrap();
+    let ledger_path = ledger.path().join("login.jsonl");
+    super::super::login_ledger::set_test_path(ledger_path.clone());
+    let (server_result, server_result_rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        use futures_util::StreamExt;
+        let result = async {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut discovery = accept_async(stream).await.unwrap();
+            assert_template(discovery.next().await.unwrap().unwrap(), 16);
+            discovery
+                .send(Message::Pong(Vec::new().into()))
+                .await
+                .unwrap();
+            discovery.send(Message::Ping(vec![1].into())).await.unwrap();
+            discovery
+                .send(Message::Binary(
+                    codec::encode(&protocol::ResponseRithmicSystemInfo {
+                        template_id: 17,
+                        rp_code: vec!["0".into()],
+                        system_name: vec!["test-system".into()],
+                        ..Default::default()
+                    })
+                    .unwrap()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+            assert!(matches!(
+                discovery.next().await.unwrap().unwrap(),
+                Message::Pong(_)
+            ));
+            drop(discovery);
+
+            std::fs::set_permissions(&server_registry_dir, std::fs::Permissions::from_mode(0o770))
+                .unwrap();
+            let (stream, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            let mut socket = accept_async(stream).await.unwrap();
+            let received = tokio::time::timeout(Duration::from_millis(300), socket.next()).await;
+            match received {
+                Err(_) | Ok(None) | Ok(Some(Err(_))) => {}
+                Ok(Some(Ok(Message::Close(_)))) => {}
+                Ok(Some(Ok(message))) => panic!("unexpected pre-login frame: {message:?}"),
+            }
+            Ok::<(), String>(())
+        }
+        .await;
+        server_result.send(result).unwrap();
+    });
+    let result = connect(&config.url, config.login, Duration::from_secs(2)).await;
+    std::fs::set_permissions(&registry_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    server.await.unwrap();
+    server_result_rx.await.unwrap().unwrap();
+    let error = match result {
+        Ok(_) => panic!("registry permission failure must abort login"),
+        Err(error) => error,
+    };
+    assert!(error.chain().any(|source| matches!(
+        source.downcast_ref::<Refusal>(),
+        Some(Refusal::RegistryUnavailable(_))
+    )));
+    assert_eq!(super::connect_phase(&error), "login_exchange");
+    let lines = std::fs::read_to_string(ledger_path).unwrap_or_default();
+    assert!(!lines.contains("\"event\":\"login_sent\""));
+}
+
+#[tokio::test]
 async fn login_response_timeout_cancellation_settles_guard_once() {
     let (_temp, path) = ledger_path();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -919,9 +1495,13 @@ async fn initial_heartbeat_timeout_cancellation_after_login_ok_settles_guard_onc
 #[tokio::test]
 async fn maintenance_after_login_connect_settles_guard_before_send() {
     use std::sync::{atomic::AtomicUsize, Arc};
+    use tokio_tungstenite::accept_hdr_async;
     let (_temp, path) = ledger_path();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ws://{}", listener.local_addr().unwrap());
+    let login_connected = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let server_login_connected = Arc::clone(&login_connected);
+    let check_login_connected = Arc::clone(&login_connected);
     let server = tokio::spawn(async move {
         let mut discovery = accept_async(listener.accept().await.unwrap().0)
             .await
@@ -953,7 +1533,12 @@ async fn maintenance_after_login_connect_settles_guard_before_send() {
         if let Ok(Ok((stream, _))) =
             tokio::time::timeout(Duration::from_millis(500), listener.accept()).await
         {
-            let _socket = accept_async(stream).await.unwrap();
+            let _socket = accept_hdr_async(stream, move |_request: &tokio_tungstenite::tungstenite::http::Request<()>, response: tokio_tungstenite::tungstenite::http::Response<()>| {
+                server_login_connected.store(true, Ordering::Release);
+                Ok(response)
+            })
+            .await
+            .unwrap();
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     });
@@ -964,7 +1549,8 @@ async fn maintenance_after_login_connect_settles_guard_before_send() {
         login(),
         Duration::from_secs(2),
         super::test_maintenance_guard_from_bool(move || {
-            check_calls.fetch_add(1, Ordering::SeqCst) == 5
+            check_calls.fetch_add(1, Ordering::SeqCst);
+            check_login_connected.load(Ordering::Acquire)
         }),
     )
     .await;

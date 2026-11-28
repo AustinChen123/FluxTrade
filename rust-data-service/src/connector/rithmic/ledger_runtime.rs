@@ -162,6 +162,7 @@ pub(crate) async fn scripted_connect_failure(failure: LedgerSnapshotFailure) -> 
             .unwrap();
     });
 
+    let (registry, profile) = transport::tests::fresh_test_registry();
     let login = LoginParameters::new(
         "test-user".to_string(),
         "test-password".to_string(),
@@ -170,7 +171,8 @@ pub(crate) async fn scripted_connect_failure(failure: LedgerSnapshotFailure) -> 
         "0.1.0".to_string(),
         Plant::Order,
     )
-    .unwrap();
+    .unwrap()
+    .with_session_registry(registry, profile);
     let error = match transport::connect(&url, login, Duration::from_secs(1)).await {
         Ok(_) => panic!("scripted handshake rejection must fail connection"),
         Err(error) => error.context(failure),
@@ -184,6 +186,7 @@ pub(crate) async fn scripted_connect_failure(failure: LedgerSnapshotFailure) -> 
 pub(crate) fn scripted_login_failure(rp_code: &str) -> anyhow::Error {
     use super::{codec, protocol, session::LoginParameters};
 
+    let (registry, profile) = transport::tests::fresh_test_registry();
     let login = LoginParameters::new(
         "test-user".to_string(),
         "test-password".to_string(),
@@ -192,7 +195,8 @@ pub(crate) fn scripted_login_failure(rp_code: &str) -> anyhow::Error {
         "0.1.0".to_string(),
         Plant::Order,
     )
-    .unwrap();
+    .unwrap()
+    .with_session_registry(registry, profile);
     let mut session = super::session::RithmicSession::new(login);
     session.begin_system_info().unwrap();
     let system_info = codec::encode(&protocol::ResponseRithmicSystemInfo {
