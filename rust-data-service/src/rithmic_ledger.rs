@@ -14,6 +14,10 @@ pub(crate) mod ledger;
 #[path = "connector/rithmic/login_ledger.rs"]
 pub(crate) mod login_ledger;
 
+#[path = "connector/rithmic/session_registry.rs"]
+#[allow(dead_code)] // R1b-2 wires reservations into the shared connect path.
+pub(crate) mod session_registry;
+
 #[path = "connector/rithmic/ledger_runtime.rs"]
 pub(crate) mod ledger_runtime;
 

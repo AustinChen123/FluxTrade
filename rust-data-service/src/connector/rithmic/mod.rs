@@ -30,6 +30,9 @@ mod ledger;
 
 mod login_ledger;
 
+#[allow(dead_code)] // R1b-2 wires reservations into the shared connect path.
+mod session_registry;
+
 pub(crate) mod ledger_runtime;
 
 #[allow(dead_code)]
