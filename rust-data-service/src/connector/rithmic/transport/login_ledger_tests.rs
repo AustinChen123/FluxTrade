@@ -43,10 +43,12 @@ async fn reserve_wait_across_gate_close_opens_no_socket() {
     let (gate_tx, gate_rx) = mpsc::channel();
     let gate_closed = Arc::clone(&closed);
     let guard = super::test_maintenance_guard_from_bool(move || {
+        let value = gate_closed.load(Ordering::Acquire);
         let _ = gate_tx.send(());
-        gate_closed.load(Ordering::Acquire)
+        value
     });
 
+    let (lock_ready_tx, lock_ready_rx) = mpsc::channel();
     let lock_path = registry_dir.join("registry.lock");
     let holder_closed = Arc::clone(&closed);
     let holder = std::thread::spawn(move || {
@@ -56,11 +58,13 @@ async fn reserve_wait_across_gate_close_opens_no_socket() {
             .open(lock_path)
             .unwrap();
         flock(&lock, FlockOperation::LockExclusive).unwrap();
+        lock_ready_tx.send(()).unwrap();
         gate_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         std::thread::sleep(Duration::from_millis(100));
         holder_closed.store(true, Ordering::Release);
         flock(&lock, FlockOperation::Unlock).unwrap();
     });
+    lock_ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
 
     let result = tokio::time::timeout(
         Duration::from_secs(5),
@@ -141,10 +145,11 @@ async fn mark_wait_across_gate_close_sends_no_login_frame() {
     let gate_closed = Arc::clone(&closed);
     let gate_armed = Arc::clone(&armed);
     let guard = super::test_maintenance_guard_from_bool(move || {
+        let value = gate_closed.load(Ordering::Acquire);
         if gate_armed.load(Ordering::Acquire) {
             let _ = gate_tx.send(());
         }
-        gate_closed.load(Ordering::Acquire)
+        value
     });
     let server_closed = Arc::clone(&closed);
     let server_armed = Arc::clone(&armed);

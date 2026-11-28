@@ -226,7 +226,7 @@ impl Registry {
             .map_err(|_| unavailable("cannot lock registry"))?;
         let now_ms = (self.0.clock)();
         let mut state = read_state(&self.0.dir)?;
-        let pending = apply_pending(&self.0, &mut state, now_ms)?;
+        let pending = apply_pending(&self.0, &mut state)?;
         let result = operation(&mut state, now_ms);
         let should_persist = !matches!(result, Err(Refusal::RegistryUnavailable(_)));
         let persist_result = if should_persist {
@@ -353,11 +353,7 @@ fn normalize_entries(dir: &Path, state: &mut State, now_ms: i64) -> Result<(), R
     Ok(())
 }
 
-fn apply_pending(
-    inner: &Inner,
-    state: &mut State,
-    _now_ms: i64,
-) -> Result<Vec<PendingEnd>, Refusal> {
+fn apply_pending(inner: &Inner, state: &mut State) -> Result<Vec<PendingEnd>, Refusal> {
     let pending = std::mem::take(
         &mut *inner
             .pending
