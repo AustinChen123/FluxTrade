@@ -103,12 +103,13 @@ pub(crate) struct Reservation {
     registry: Registry,
     id: String,
     sent: bool,
+    logged_out: bool,
 }
 
 #[derive(Clone)]
 struct PendingEnd {
     id: String,
-    sent: bool,
+    residual: bool,
     ended_ms: i64,
 }
 
@@ -213,6 +214,7 @@ impl Registry {
             registry: self.clone(),
             id,
             sent: false,
+            logged_out: false,
         })
     }
 
@@ -269,14 +271,21 @@ impl Reservation {
         self.sent = true;
         Ok(())
     }
+
+    /// Call only after the server answered RequestLogout with ResponseLogout rp_code "0" (RITHMIC_SESSION_PLAN.md:249); R2 wires the caller.
+    #[allow(dead_code)]
+    pub(crate) fn mark_logged_out(&mut self) {
+        self.logged_out = true;
+    }
 }
 
 impl Drop for Reservation {
     fn drop(&mut self) {
         let ended_ms = (self.registry.0.clock)();
+        let residual = self.sent && !self.logged_out;
         let started = Instant::now();
         loop {
-            if finish_reservation(&self.registry, &self.id, self.sent, ended_ms).is_ok() {
+            if finish_reservation(&self.registry, &self.id, residual, ended_ms).is_ok() {
                 return;
             }
             if started.elapsed() >= DROP_LOCK_BUDGET {
@@ -290,7 +299,7 @@ impl Drop for Reservation {
         if let Ok(mut pending) = self.registry.0.pending.lock() {
             pending.push(PendingEnd {
                 id: self.id.clone(),
-                sent: self.sent,
+                residual,
                 ended_ms,
             });
         }
@@ -300,7 +309,7 @@ impl Drop for Reservation {
 fn finish_reservation(
     registry: &Registry,
     id: &str,
-    sent: bool,
+    residual: bool,
     ended_ms: i64,
 ) -> Result<(), Refusal> {
     let lock_path = registry.0.dir.join("registry.lock");
@@ -314,7 +323,7 @@ fn finish_reservation(
     flock(&lock, FlockOperation::NonBlockingLockExclusive)
         .map_err(|_| unavailable("registry lock busy"))?;
     let mut state = read_state(&registry.0.dir)?;
-    if sent {
+    if residual {
         if let Some(entry) = state
             .entries
             .iter_mut()
@@ -370,7 +379,7 @@ fn apply_pending(inner: &Inner, state: &mut State) -> Result<Vec<PendingEnd>, Re
             .map_err(|_| unavailable("pending ends are unavailable"))?,
     );
     for end in &pending {
-        if end.sent {
+        if end.residual {
             if let Some(entry) = state
                 .entries
                 .iter_mut()
@@ -1115,6 +1124,121 @@ mod tests {
             registry.reserve(&key("same")),
             Err(Refusal::SameProfilePlantLive)
         ));
+    }
+
+    #[test]
+    fn drop_end_matrix_sent_by_logged_out() {
+        // Design: RITHMIC_SESSION_PLAN.md:249; no confirmed logout retains residual.
+        let expected = [
+            (false, false, true),
+            (false, true, true),
+            (true, false, false),
+            (true, true, true),
+        ];
+        let mut witnessed = 0;
+        for (sent, logged_out, allowed) in expected {
+            let (_temp, registry, _) = fixture();
+            let mut reservation = registry.reserve(&key_for("a", "ticker")).unwrap();
+            let id = reservation.id.clone();
+            if sent {
+                reservation.mark_login_sent().unwrap();
+            }
+            if logged_out {
+                reservation.mark_logged_out();
+            }
+            drop(reservation);
+            witnessed += 1;
+
+            let result = registry.reserve(&key_for("b", "ticker"));
+            assert_eq!(
+                result.is_ok(),
+                allowed,
+                "sent={sent}, logged_out={logged_out}"
+            );
+            registry
+                .with_state(|state, _| {
+                    let entries: Vec<_> = state
+                        .entries
+                        .iter()
+                        .filter(|entry| entry.id == id)
+                        .collect();
+                    if sent && !logged_out {
+                        assert_eq!(entries.len(), 1);
+                        assert_eq!(entries[0].state, "ended");
+                    } else {
+                        assert!(entries.is_empty());
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            if !allowed {
+                assert_eq!(
+                    refusal(result),
+                    Refusal::PlantCapReached {
+                        live: 0,
+                        residual: 1
+                    },
+                    "sent={sent}, logged_out={logged_out}"
+                );
+            }
+        }
+        assert_eq!(witnessed, 4);
+    }
+
+    #[test]
+    fn pending_logged_out_end_leaves_no_residual() {
+        for logged_out in [true, false] {
+            let (_temp, registry, _) = fixture();
+            let mut reservation = registry.reserve(&key_for("a", "ticker")).unwrap();
+            reservation.mark_login_sent().unwrap();
+            if logged_out {
+                reservation.mark_logged_out();
+            }
+            let lock_path = registry.0.dir.join("registry.lock");
+            let (locked_tx, locked_rx) = std::sync::mpsc::sync_channel(1);
+            let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+            let holder = std::thread::spawn(move || {
+                let lock = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(lock_path)
+                    .unwrap();
+                flock(&lock, FlockOperation::LockExclusive).unwrap();
+                locked_tx.send(()).unwrap();
+                release_rx
+                    .recv_timeout(std::time::Duration::from_secs(2))
+                    .unwrap();
+                flock(&lock, FlockOperation::Unlock).unwrap();
+            });
+            locked_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap();
+            let started = Instant::now();
+            drop(reservation);
+            assert!(started.elapsed() < std::time::Duration::from_millis(200));
+            assert_eq!(registry.0.pending.lock().unwrap().len(), 1);
+            release_tx.send(()).unwrap();
+            holder.join().unwrap();
+
+            let result = registry.reserve(&key_for("b", "ticker"));
+            if logged_out {
+                assert!(result.is_ok());
+                registry
+                    .with_state(|state, _| {
+                        assert!(!state.entries.iter().any(|entry| entry.profile == "a"));
+                        Ok(())
+                    })
+                    .unwrap();
+            } else {
+                assert_eq!(
+                    refusal(result),
+                    Refusal::PlantCapReached {
+                        live: 0,
+                        residual: 1
+                    }
+                );
+            }
+        }
     }
 
     #[test]
