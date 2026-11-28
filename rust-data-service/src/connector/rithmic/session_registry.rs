@@ -29,8 +29,14 @@ impl std::fmt::Display for Refusal {
 
 impl std::error::Error for Refusal {}
 
-/// RITHMIC_SESSION_PLAN.md:126, 130-134: maximum sessions per plant.
-const SESSION_CAP_PER_PLANT: usize = 2;
+/// RITHMIC_SESSION_PLAN.md:248, 252 (owner 2026-11-28): maximum sessions per plant.
+fn plant_cap(plant: &str) -> Option<usize> {
+    match plant {
+        "ticker" => Some(1),
+        "order" | "pnl" | "history" => Some(2),
+        _ => None,
+    }
+}
 /// RITHMIC_SESSION_PLAN.md:117, 130-134: conservative ended-session holdoff.
 const RESIDUAL_WINDOW_MS: i64 = 15 * 60 * 1000;
 const DROP_LOCK_BUDGET: std::time::Duration = std::time::Duration::from_millis(100);
@@ -145,6 +151,9 @@ impl Registry {
     }
 
     pub(crate) fn reserve(&self, key: &SessionKey) -> Result<Reservation, Refusal> {
+        let cap = plant_cap(&key.plant).ok_or_else(|| {
+            Refusal::RegistryUnavailable(format!("unknown Rithmic plant {:?}", key.plant))
+        })?;
         let id = {
             let mut next = self
                 .0
@@ -182,7 +191,7 @@ impl Registry {
                     }
                 }
             }
-            if live + residual + 1 > SESSION_CAP_PER_PLANT {
+            if live + residual + 1 > cap {
                 return Err(Refusal::PlantCapReached { live, residual });
             }
             state.entries.push(Entry {
@@ -617,7 +626,7 @@ mod tests {
         let a = open_at(&dir, &clock);
         let a_path = dir.join("alive").join(format!("{}.lock", a.0.owner_name));
         assert!(a_path.exists());
-        let a_reservation = login(&a, &key_for("a", "ticker"));
+        let a_reservation = login(&a, &key_for("a", "order"));
         drop(a_reservation);
         drop(a);
         assert!(!a_path.exists());
@@ -625,9 +634,9 @@ mod tests {
         let b = open_at(&dir, &clock);
         let b_path = dir.join("alive").join(format!("{}.lock", b.0.owner_name));
         assert!(b_path.exists());
-        let b_reservation = login(&b, &key_for("b", "ticker"));
+        let b_reservation = login(&b, &key_for("b", "order"));
         assert_eq!(
-            refusal(b.reserve(&key_for("c", "ticker"))),
+            refusal(b.reserve(&key_for("c", "order"))),
             Refusal::PlantCapReached {
                 live: 1,
                 residual: 1
@@ -635,7 +644,7 @@ mod tests {
         );
         drop(b_reservation);
         clock.store(NOW + RESIDUAL_WINDOW_MS, Ordering::SeqCst);
-        assert!(b.reserve(&key_for("c", "ticker")).is_ok());
+        assert!(b.reserve(&key_for("c", "order")).is_ok());
     }
 
     #[test]
@@ -664,7 +673,7 @@ mod tests {
                     id: "dead-login-sent".into(),
                     user: "user-a".into(),
                     system: "system-a".into(),
-                    plant: "ticker".into(),
+                    plant: "order".into(),
                     profile: "dead".into(),
                     pid: 999_998,
                     alive: "dead-owner-absent".into(),
@@ -835,9 +844,84 @@ mod tests {
         SessionKey {
             user: "user-a".into(),
             system: "system-a".into(),
-            plant: "ticker".into(),
+            plant: "order".into(),
             profile: profile.into(),
         }
+    }
+
+    #[test]
+    fn per_plant_cap_matrix_is_ticker_one_others_two() {
+        // RITHMIC_SESSION_PLAN.md:248: TICKER=1, ORDER=2; :252: PNL/HISTORY=2.
+        let expected = [("ticker", 1), ("order", 2), ("pnl", 2), ("history", 2)];
+        let witnessed: std::collections::BTreeSet<_> = expected
+            .iter()
+            .map(|(plant, cap)| {
+                let (_temp, registry, _) = fixture();
+                let mut reservations = Vec::new();
+                for index in 0..*cap {
+                    reservations.push(login(
+                        &registry,
+                        &key_for(&format!("{plant}-{index}"), plant),
+                    ));
+                }
+                assert_eq!(
+                    refusal(registry.reserve(&key_for("next", plant))),
+                    Refusal::PlantCapReached {
+                        live: *cap,
+                        residual: 0
+                    },
+                    "plant={plant}"
+                );
+                drop(reservations);
+                *plant
+            })
+            .collect();
+        assert_eq!(expected.len(), 4);
+        assert_eq!(witnessed, ["ticker", "order", "pnl", "history"].into());
+    }
+
+    #[test]
+    fn ticker_residual_holds_the_single_slot_until_window() {
+        let (_temp, registry, clock) = fixture();
+        let ended = NOW + 10;
+        let reservation = login(&registry, &key_for("first", "ticker"));
+        clock.store(ended, Ordering::SeqCst);
+        drop(reservation);
+        clock.store(ended + RESIDUAL_WINDOW_MS - 1, Ordering::SeqCst);
+        assert_eq!(
+            refusal(registry.reserve(&key_for("blocked", "ticker"))),
+            Refusal::PlantCapReached {
+                live: 0,
+                residual: 1
+            }
+        );
+        clock.store(ended + RESIDUAL_WINDOW_MS, Ordering::SeqCst);
+        assert!(registry.reserve(&key_for("allowed", "ticker")).is_ok());
+    }
+
+    #[test]
+    fn unknown_plant_is_refused_before_registry_io() {
+        let (_temp, registry, _) = fixture();
+        let path = registry.0.dir.join("sessions.json");
+        for label in ["", "TICKER", "Ticker", "md", "ticker "] {
+            let before = fs::read(&path).ok();
+            let result = registry.reserve(&key_for("unknown", label));
+            let message = match result {
+                Err(Refusal::RegistryUnavailable(message)) => message,
+                Ok(_) => panic!("expected unknown-plant refusal for {label:?}"),
+                Err(error) => panic!("unexpected refusal for {label:?}: {error:?}"),
+            };
+            assert!(message.contains(label), "{message:?} lacks {label:?}");
+            assert_eq!(fs::read(&path).ok(), before, "plant={label:?}");
+        }
+        assert!(registry.reserve(&key_for("legal", "ticker")).is_ok());
+
+        fs::write(&path, b"corrupt registry").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let result = registry.reserve(&key_for("unknown", "md"));
+        assert!(
+            matches!(result, Err(Refusal::RegistryUnavailable(message)) if message.contains("md"))
+        );
     }
 
     fn login(registry: &Registry, key: &SessionKey) -> Reservation {
@@ -883,12 +967,18 @@ mod tests {
                 let mut guards = Vec::new();
                 for i in 0..live_count {
                     let owner = open_at(registry.0.dir.clone(), &clock);
-                    guards.push(login(&owner, &key(&format!("held-{i}"))));
+                    guards.push(login(&owner, &key_for(&format!("held-{i}"), "order")));
                 }
-                seed_ended(&registry, &clock, &key("residual"), residual_count, NOW);
+                seed_ended(
+                    &registry,
+                    &clock,
+                    &key_for("residual", "order"),
+                    residual_count,
+                    NOW,
+                );
                 clock.store(NOW, Ordering::SeqCst);
                 let expected_allow = live_count + residual_count + 1 <= 2; // design lines 116-117, 126, 130-134
-                let result = registry.reserve(&key("candidate"));
+                let result = registry.reserve(&key_for("candidate", "order"));
                 if expected_allow {
                     assert!(
                         result.is_ok(),
@@ -956,10 +1046,10 @@ mod tests {
         let (_temp, registry, clock) = fixture();
         let owner1 = open_at(registry.0.dir.clone(), &clock);
         let owner2 = open_at(registry.0.dir.clone(), &clock);
-        let _first = login(&owner1, &key("one"));
-        let _second = login(&owner2, &key("two"));
+        let _first = login(&owner1, &key_for("one", "order"));
+        let _second = login(&owner2, &key_for("two", "order"));
         assert!(matches!(
-            registry.reserve(&key("three")),
+            registry.reserve(&key_for("three", "order")),
             Err(Refusal::PlantCapReached {
                 live: 2,
                 residual: 0
@@ -975,7 +1065,7 @@ mod tests {
         let _first = login(&owner1, &key("profile-one"));
         let _second = login(&owner2, &key("profile-two"));
         let mut other = key("profile");
-        other.plant = "order".into();
+        other.plant = "ticker".into();
         assert!(registry.reserve(&other).is_ok());
     }
 
@@ -1145,7 +1235,7 @@ mod tests {
                     id: "dead-reserved".into(),
                     user: "user-a".into(),
                     system: "system-a".into(),
-                    plant: "ticker".into(),
+                    plant: "order".into(),
                     profile: "reserved".into(),
                     pid: 999_999,
                     alive: missing_alive.into(),
@@ -1158,7 +1248,7 @@ mod tests {
                     id: "dead-login-sent".into(),
                     user: "user-a".into(),
                     system: "system-a".into(),
-                    plant: "ticker".into(),
+                    plant: "order".into(),
                     profile: "sent".into(),
                     pid: 999_998,
                     alive: "dead-owner-sent".into(),
@@ -1204,7 +1294,7 @@ mod tests {
                     id: "dead-login-sent-refusal".into(),
                     user: "user-a".into(),
                     system: "system-a".into(),
-                    plant: "ticker".into(),
+                    plant: "order".into(),
                     profile: "dead".into(),
                     pid: 999_997,
                     alive: "dead-owner-refusal-absent".into(),
@@ -1476,8 +1566,8 @@ mod tests {
     fn pending_sent_end_keeps_drop_time() {
         let (_temp, registry, clock) = fixture();
         let live_owner = open_at(registry.0.dir.clone(), &clock);
-        let _live = login(&live_owner, &key_for("live", "ticker"));
-        let sent = login(&registry, &key_for("sent", "ticker"));
+        let _live = login(&live_owner, &key_for("live", "order"));
+        let sent = login(&registry, &key_for("sent", "order"));
         let lock_path = registry.0.dir.join("registry.lock");
         let (locked_tx, locked_rx) = std::sync::mpsc::sync_channel(1);
         let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
@@ -1506,7 +1596,7 @@ mod tests {
         release_tx.send(()).unwrap();
         holder.join().unwrap();
         assert_eq!(
-            refusal(registry.reserve(&key_for("apply", "ticker"))),
+            refusal(registry.reserve(&key_for("apply", "order"))),
             Refusal::PlantCapReached {
                 live: 1,
                 residual: 1
@@ -1514,14 +1604,14 @@ mod tests {
         );
         clock.store(NOW + 15 * 60 * 1000 - 1, Ordering::SeqCst);
         assert_eq!(
-            refusal(registry.reserve(&key_for("z", "ticker"))),
+            refusal(registry.reserve(&key_for("z", "order"))),
             Refusal::PlantCapReached {
                 live: 1,
                 residual: 1
             }
         );
         clock.store(NOW + 15 * 60 * 1000, Ordering::SeqCst);
-        assert!(registry.reserve(&key_for("z", "ticker")).is_ok());
+        assert!(registry.reserve(&key_for("z", "order")).is_ok());
     }
 
     #[test]

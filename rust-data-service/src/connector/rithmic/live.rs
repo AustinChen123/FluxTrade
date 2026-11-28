@@ -914,7 +914,7 @@ mod tests {
                     "test-system".to_string(),
                     "FluxTrade".to_string(),
                     "0.1.0".to_string(),
-                    Plant::Ticker,
+                    Plant::Order,
                 )
                 .unwrap()
                 .with_session_registry(registry, profile),

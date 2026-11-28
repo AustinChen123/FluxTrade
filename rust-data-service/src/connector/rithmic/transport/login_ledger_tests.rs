@@ -121,7 +121,7 @@ async fn mark_wait_across_gate_close_sends_no_login_frame() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let profile = TestProfile::for_loopback(listener.local_addr().unwrap());
     let config =
-        super::super::config::load(&profile.profile, super::super::session::Plant::Ticker).unwrap();
+        super::super::config::load(&profile.profile, super::super::session::Plant::Order).unwrap();
     let (registry_dir, profile_name) = config.login.session_registry().unwrap();
     let registry_dir = registry_dir.to_path_buf();
     let registry = Registry::open(
@@ -363,7 +363,7 @@ async fn plant_cap_refuses_before_any_socket() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let (profile, ledger) = fake_config(&listener);
     let config =
-        super::super::config::load(&profile.profile, super::super::session::Plant::Ticker).unwrap();
+        super::super::config::load(&profile.profile, super::super::session::Plant::Order).unwrap();
     let (dir, profile_name) = config.login.session_registry().unwrap();
     let registry = Registry::open(
         dir,
@@ -426,7 +426,7 @@ async fn plant_cap_refuses_before_any_socket() {
 
     drop(first);
     let config =
-        super::super::config::load(&profile.profile, super::super::session::Plant::Ticker).unwrap();
+        super::super::config::load(&profile.profile, super::super::session::Plant::Order).unwrap();
     let result = super::connect(
         &format!("ws://{}", listener.local_addr().unwrap()),
         config.login,
@@ -1278,7 +1278,7 @@ async fn connection_holds_and_releases_reservation() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let profile = super::super::config::TestProfile::for_loopback(listener.local_addr().unwrap());
     let config =
-        super::super::config::load(&profile.profile, super::super::session::Plant::Ticker).unwrap();
+        super::super::config::load(&profile.profile, super::super::session::Plant::Order).unwrap();
     let registry_dir = config.login.session_registry().unwrap().0.to_owned();
     let key = SessionKey {
         user: config.login.user().into(),

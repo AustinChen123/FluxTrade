@@ -2283,7 +2283,7 @@ pub(crate) mod tests {
         let supervisor = tokio::spawn(async move {
             run_with_reconnect(
                 &url,
-                login(),
+                login_for(Plant::Order),
                 vec![startup_payload],
                 move |preparation| {
                     match preparation {
@@ -2322,6 +2322,66 @@ pub(crate) mod tests {
 
         supervisor.abort();
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ticker_reconnect_after_transport_failure_is_refused_within_residual() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let mut socket = serve_handshake(&listener, 30.0).await;
+            send_heartbeat_response(&mut socket).await;
+            assert_template(socket.next().await.unwrap().unwrap(), 100);
+            send_test_payload(&mut socket, 12).await;
+            drop(socket);
+            assert!(
+                timeout(Duration::from_millis(300), listener.accept())
+                    .await
+                    .is_err(),
+                "ticker residual must refuse a second connection"
+            );
+        });
+        let policy =
+            ReconnectPolicy::new(Duration::from_millis(1), Duration::from_millis(10)).unwrap();
+        let payloads = Arc::new(Mutex::new(Vec::new()));
+        let handler_payloads = Arc::clone(&payloads);
+        let startup_payload = codec::encode(&protocol::RequestMarketDataUpdate {
+            template_id: 100,
+            ..Default::default()
+        })
+        .unwrap();
+        let supervisor = tokio::spawn(async move {
+            run_with_reconnect(
+                &url,
+                login(),
+                vec![startup_payload],
+                |_| Ok(()),
+                move |payload| {
+                    handler_payloads.lock().unwrap().push(payload);
+                    Ok(PayloadOutcome::Handled)
+                },
+                ReconnectRuntimeConfig::new(Duration::from_secs(1), policy, outside_maintenance),
+            )
+            .await
+        });
+
+        timeout(Duration::from_secs(2), async {
+            while payloads.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+        server.await.unwrap();
+        supervisor.abort();
+
+        let templates: Vec<_> = payloads
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|payload| codec::template_id(payload).unwrap())
+            .collect();
+        assert_eq!(templates, [12]);
     }
 
     #[tokio::test]
@@ -2477,6 +2537,10 @@ pub(crate) mod tests {
     }
 
     pub(super) fn login() -> LoginParameters {
+        login_for(Plant::Ticker)
+    }
+
+    pub(super) fn login_for(plant: Plant) -> LoginParameters {
         let (registry, profile) = fresh_test_registry();
         LoginParameters::new(
             "test-user".to_string(),
@@ -2484,7 +2548,7 @@ pub(crate) mod tests {
             "test-system".to_string(),
             "FluxTrade".to_string(),
             "0.1.0".to_string(),
-            Plant::Ticker,
+            plant,
         )
         .unwrap()
         .with_session_registry(registry, profile)
