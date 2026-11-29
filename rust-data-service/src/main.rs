@@ -446,6 +446,7 @@ async fn run_live_mode(
 
     // --- Supervised task set (Task 1: task supervision) ---
     let mut join_set: JoinSet<(TaskId, anyhow::Result<()>)> = JoinSet::new();
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     // Spawn Watchdog task
     let watchdog_redis_url = redis_url.clone();
     let watchdog_environment = runtime_environment.clone();
@@ -489,6 +490,7 @@ async fn run_live_mode(
         candle_tx.clone(),
         user_tx.clone(),
         aggregation_source_tx.clone(),
+        stop_rx,
     );
 
     // Drop the extra sender clones so channels close properly when connectors exit
@@ -512,7 +514,7 @@ async fn run_live_mode(
     });
     info!("Supervised task spawned: event-loop");
 
-    if let Err(error) = supervise(join_set).await {
+    if let Err(error) = supervise(join_set, stop_tx).await {
         if let Some(cooldown) = terminal_policy.restart_cooldown(&error) {
             let reset_attempts = terminal_policy.restart_episode_was_stable(&error);
             return Err(mark_terminal_restart_cooldown(

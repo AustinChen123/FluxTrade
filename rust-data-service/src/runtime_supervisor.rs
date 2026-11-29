@@ -58,9 +58,15 @@ fn install_sanitized_panic_hook() {
     }));
 }
 
-pub(crate) async fn supervise(join_set: JoinSet<SupervisedTask>) -> anyhow::Result<()> {
-    supervise_until(join_set, shutdown_signal()?).await
+pub(crate) async fn supervise(
+    join_set: JoinSet<SupervisedTask>,
+    stop: tokio::sync::watch::Sender<bool>,
+) -> anyhow::Result<()> {
+    supervise_until(join_set, shutdown_signal()?, stop).await
 }
+
+// Rithmic LOGOUT_BUDGET (2 s) + 1 s margin; well under docker's 10 s grace
+const STOP_GRACE: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WaitOutcome {
@@ -170,6 +176,7 @@ fn shutdown_signal() -> anyhow::Result<impl Future<Output = ()>> {
 async fn supervise_until(
     mut join_set: JoinSet<SupervisedTask>,
     shutdown: impl Future<Output = ()>,
+    stop: tokio::sync::watch::Sender<bool>,
 ) -> anyhow::Result<()> {
     info!(
         "Supervisor active. Monitoring {} tasks. Waiting for a shutdown signal.",
@@ -178,7 +185,7 @@ async fn supervise_until(
     tokio::select! {
         _ = shutdown => {
             info!("Received shutdown signal, stopping all tasks...");
-            join_set.shutdown().await;
+            stop_and_shutdown(&mut join_set, &stop).await;
             Ok(())
         }
         result = join_set.join_next() => {
@@ -189,17 +196,26 @@ async fn supervise_until(
                 }
                 Some(Ok((task_id, task_result))) => {
                     let error = supervised_task_exit_error(&task_id, task_result);
-                    join_set.shutdown().await;
+                    stop_and_shutdown(&mut join_set, &stop).await;
                     Err(error)
                 }
                 Some(Err(join_error)) => {
                     let error = supervised_join_error(join_error);
-                    join_set.shutdown().await;
+                    stop_and_shutdown(&mut join_set, &stop).await;
                     Err(error)
                 }
             }
         }
     }
+}
+
+async fn stop_and_shutdown(
+    join_set: &mut JoinSet<SupervisedTask>,
+    stop: &tokio::sync::watch::Sender<bool>,
+) {
+    let _ = stop.send(true);
+    let _ = tokio::time::timeout(STOP_GRACE, stop.closed()).await;
+    join_set.shutdown().await;
 }
 
 fn supervised_task_exit_error(task_id: &TaskId, task_result: anyhow::Result<()>) -> anyhow::Error {
@@ -440,7 +456,10 @@ mod tests {
             Arc, Mutex,
         },
     };
-    use tokio::sync::{mpsc, oneshot};
+    use tokio::{
+        sync::{mpsc, oneshot},
+        time::timeout,
+    };
 
     struct DropSignal(Arc<AtomicBool>);
 
@@ -467,13 +486,182 @@ mod tests {
         assert!(stopped.load(Ordering::SeqCst));
     }
 
+    fn no_stop_receiver() -> tokio::sync::watch::Sender<bool> {
+        tokio::sync::watch::channel(false).0
+    }
+
+    #[tokio::test]
+    async fn shutdown_sends_stop_and_waits_for_stopping_task_before_abort() {
+        timeout(Duration::from_secs(15), async {
+            let started = tokio::time::Instant::now();
+            let (shutdown_tx, shutdown_rx) = oneshot::channel();
+            let (parked_tx, parked_rx) = oneshot::channel();
+            let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+            let mut join_set = JoinSet::new();
+            let done = Arc::new(AtomicBool::new(false));
+            let task_done = Arc::clone(&done);
+            join_set.spawn(async move {
+                let mut stop_rx = stop_rx;
+                let _ = parked_tx.send(());
+                stop_rx.wait_for(|stopped| *stopped).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                task_done.store(true, Ordering::SeqCst);
+                (TaskId::Connector("rithmic".into()), Ok(()))
+            });
+            parked_rx.await.unwrap();
+            let stopped = spawn_pending_sibling(&mut join_set).await;
+            shutdown_tx.send(()).unwrap();
+            assert!(
+                supervise_until(join_set, async { shutdown_rx.await.unwrap() }, stop_tx)
+                    .await
+                    .is_ok()
+            );
+            assert!(done.load(Ordering::SeqCst));
+            assert_sibling_stopped_before_return(&stopped);
+            assert!(started.elapsed() >= Duration::from_millis(300));
+            assert!(started.elapsed() < STOP_GRACE);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn task_exit_sends_stop_and_waits_before_abort_keeping_primary_error() {
+        timeout(Duration::from_secs(15), async {
+            let (parked_tx, parked_rx) = oneshot::channel();
+            let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+            let mut join_set = JoinSet::new();
+            let done = Arc::new(AtomicBool::new(false));
+            let task_done = Arc::clone(&done);
+            join_set.spawn(async move {
+                let mut stop_rx = stop_rx;
+                let _ = parked_tx.send(());
+                stop_rx.wait_for(|stopped| *stopped).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                task_done.store(true, Ordering::SeqCst);
+                (TaskId::Connector("rithmic".into()), Ok(()))
+            });
+            parked_rx.await.unwrap();
+            let stopped = spawn_pending_sibling(&mut join_set).await;
+            join_set.spawn(async {
+                tokio::task::yield_now().await;
+                (
+                    TaskId::EventLoop,
+                    Err(anyhow::anyhow!("provider sentinel").context("connector context")),
+                )
+            });
+            let error = supervise_until(join_set, pending(), stop_tx)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                error.chain().map(ToString::to_string).collect::<Vec<_>>(),
+                [
+                    "supervised task failed",
+                    "connector context",
+                    "provider sentinel"
+                ]
+            );
+            assert_eq!(terminal_diagnostic(&error).task, "event-loop");
+            assert!(done.load(Ordering::SeqCst));
+            assert_sibling_stopped_before_return(&stopped);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn stop_wait_is_bounded_then_aborts() {
+        timeout(Duration::from_secs(15), async {
+            let (shutdown_tx, shutdown_rx) = oneshot::channel();
+            let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+            let mut join_set = JoinSet::new();
+            let dropped = Arc::new(AtomicBool::new(false));
+            let task_dropped = Arc::clone(&dropped);
+            join_set.spawn(async move {
+                let _guard = DropSignal(task_dropped);
+                let _stop_rx = stop_rx;
+                pending::<SupervisedTask>().await
+            });
+            let started = tokio::time::Instant::now();
+            shutdown_tx.send(()).unwrap();
+            assert!(
+                supervise_until(join_set, async { shutdown_rx.await.unwrap() }, stop_tx)
+                    .await
+                    .is_ok()
+            );
+            assert!(started.elapsed() >= STOP_GRACE);
+            assert!(started.elapsed() < STOP_GRACE + Duration::from_millis(500));
+            assert!(dropped.load(Ordering::SeqCst));
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn no_stop_receiver_means_no_grace_wait() {
+        timeout(Duration::from_secs(15), async {
+            let (shutdown_tx, shutdown_rx) = oneshot::channel();
+            let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+            drop(stop_rx);
+            let mut join_set = JoinSet::new();
+            let stopped = spawn_pending_sibling(&mut join_set).await;
+            let started = tokio::time::Instant::now();
+            shutdown_tx.send(()).unwrap();
+            assert!(
+                supervise_until(join_set, async { shutdown_rx.await.unwrap() }, stop_tx)
+                    .await
+                    .is_ok()
+            );
+            assert!(started.elapsed() < Duration::from_millis(200));
+            assert_sibling_stopped_before_return(&stopped);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn join_error_sends_stop_and_waits_before_abort() {
+        timeout(Duration::from_secs(15), async {
+            let (parked_tx, parked_rx) = oneshot::channel();
+            let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+            let mut join_set = JoinSet::new();
+            let done = Arc::new(AtomicBool::new(false));
+            let task_done = Arc::clone(&done);
+            join_set.spawn(async move {
+                let mut stop_rx = stop_rx;
+                let _ = parked_tx.send(());
+                stop_rx.wait_for(|stopped| *stopped).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                task_done.store(true, Ordering::SeqCst);
+                (TaskId::Connector("rithmic".into()), Ok(()))
+            });
+            parked_rx.await.unwrap();
+            let stopped = spawn_pending_sibling(&mut join_set).await;
+            join_set.spawn(async { panic!("panic payload sentinel") });
+            let error = supervise_until(join_set, pending(), stop_tx)
+                .await
+                .unwrap_err();
+            assert_eq!(error.to_string(), "supervised task panicked");
+            assert_eq!(
+                terminal_diagnostic(&error).stable_error_code,
+                "supervised_task_panicked"
+            );
+            assert!(done.load(Ordering::SeqCst));
+            assert_sibling_stopped_before_return(&stopped);
+        })
+        .await
+        .unwrap();
+    }
+
     #[tokio::test]
     async fn clean_task_exit_is_fatal_and_cancels_pending_siblings() {
         let mut join_set = JoinSet::new();
         let stopped = spawn_pending_sibling(&mut join_set).await;
         join_set.spawn(async { (TaskId::EventLoop, Ok(())) });
 
-        let error = supervise_until(join_set, pending()).await.unwrap_err();
+        let error = supervise_until(join_set, pending(), no_stop_receiver())
+            .await
+            .unwrap_err();
 
         assert_eq!(terminal_diagnostic(&error).task, "event-loop");
         assert_eq!(
@@ -494,7 +682,9 @@ mod tests {
             )
         });
 
-        let error = supervise_until(join_set, pending()).await.unwrap_err();
+        let error = supervise_until(join_set, pending(), no_stop_receiver())
+            .await
+            .unwrap_err();
 
         assert_eq!(terminal_diagnostic(&error).task, "connector:synthetic");
         assert_eq!(
@@ -560,7 +750,9 @@ mod tests {
         let stopped = spawn_pending_sibling(&mut join_set).await;
         join_set.spawn(async { panic!("panic payload sentinel") });
 
-        let error = supervise_until(join_set, pending()).await.unwrap_err();
+        let error = supervise_until(join_set, pending(), no_stop_receiver())
+            .await
+            .unwrap_err();
 
         assert_eq!(
             terminal_diagnostic(&error).stable_error_code,
@@ -575,13 +767,19 @@ mod tests {
         let mut join_set = JoinSet::new();
         let stopped = spawn_pending_sibling(&mut join_set).await;
 
-        assert!(supervise_until(join_set, async {}).await.is_ok());
+        assert!(supervise_until(join_set, async {}, no_stop_receiver())
+            .await
+            .is_ok());
         assert_sibling_stopped_before_return(&stopped);
     }
 
     #[tokio::test]
     async fn empty_task_set_completes_cleanly() {
-        assert!(supervise_until(JoinSet::new(), pending()).await.is_ok());
+        assert!(
+            supervise_until(JoinSet::new(), pending(), no_stop_receiver())
+                .await
+                .is_ok()
+        );
     }
 
     #[tokio::test]
@@ -764,7 +962,7 @@ mod tests {
                         .expect("SIGTERM child should publish readiness");
                     pending::<SupervisedTask>().await
                 });
-                supervise(join_set)
+                supervise(join_set, no_stop_receiver())
                     .await
                     .expect("SIGTERM should stop the supervisor cleanly");
             });
@@ -1359,7 +1557,12 @@ mod tests {
         let main_product = product_source(include_str!("main.rs"));
         let owner_product = product_source(include_str!("runtime_supervisor.rs"));
 
-        assert_eq!(main_product.matches("supervise(join_set).await").count(), 1);
+        assert_eq!(
+            main_product
+                .matches("supervise(join_set, stop_tx).await")
+                .count(),
+            1
+        );
         assert_eq!(
             main_product
                 .matches("initialize_process_diagnostics();")
