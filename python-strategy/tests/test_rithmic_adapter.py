@@ -1,5 +1,7 @@
 import logging
 import threading
+from typing import Any
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal, InvalidOperation
 from types import SimpleNamespace
@@ -322,6 +324,32 @@ def test_close_waits_for_active_order_client_call(adapter, client):
 
     assert close_finished.is_set()
     assert adapter._client is None
+
+
+def test_close_releases_the_last_order_client_reference():
+    clients = []
+
+    class Client:
+        pass
+
+    def factory(profile: str, account_id: str | None) -> Any:
+        client = Client()
+        clients.append(weakref.ref(client))
+        return client
+
+    adapter = RithmicExchangeAdapter(
+        profile="test",
+        account_id="ACCOUNT",
+        instruments=INSTRUMENTS,
+        client_factory=factory,
+    )
+    adapter.start_order_event_stream()
+    assert clients[0]() is not None
+
+    adapter.close()
+
+    # CPython frees it here, which runs the Rust Drop -> Shutdown -> logout.
+    assert clients[0]() is None
 
 
 def test_limit_order_uses_native_contract_and_decimal_strings(adapter, client):

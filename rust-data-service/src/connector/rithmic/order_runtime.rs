@@ -43,6 +43,8 @@ use super::order_session::{
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(45);
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
+// LOGOUT_BUDGET (2 s) + 1 s.
+const DROP_JOIN_BOUND: Duration = Duration::from_secs(3);
 const RECONNECT_INITIAL: Duration = Duration::from_secs(1);
 const RECONNECT_MAX: Duration = Duration::from_secs(30);
 
@@ -55,6 +57,20 @@ pub(crate) struct OrderRuntimeHandle {
     // disconnect/reconnect flap the way a momentary `connected` bool would.
     generation: Arc<AtomicU64>,
     thread: Option<JoinHandle<()>>,
+    done: std_mpsc::Receiver<()>,
+}
+
+fn spawn_runtime_thread(
+    body: impl FnOnce() + Send + 'static,
+) -> std::io::Result<(JoinHandle<()>, std_mpsc::Receiver<()>)> {
+    let (done_tx, done_rx) = std_mpsc::channel::<()>();
+    let thread = thread::Builder::new()
+        .name("rithmic-order-runtime".to_string())
+        .spawn(move || {
+            let _done = done_tx;
+            body();
+        })?;
+    Ok((thread, done_rx))
 }
 
 impl OrderRuntimeHandle {
@@ -67,29 +83,27 @@ impl OrderRuntimeHandle {
         let thread_connected = Arc::clone(&connected);
         let generation = Arc::new(AtomicU64::new(0));
         let thread_generation = Arc::clone(&generation);
-        let thread = thread::Builder::new()
-            .name("rithmic-order-runtime".to_string())
-            .spawn(move || {
-                let runtime = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build();
-                match runtime {
-                    Ok(runtime) => runtime.block_on(run(
-                        profile,
-                        account_id,
-                        _lease,
-                        command_rx,
-                        event_tx,
-                        thread_connected,
-                        thread_generation,
-                        ready_tx,
-                    )),
-                    Err(error) => {
-                        let _ = ready_tx.send(Err(error.into()));
-                    }
+        let (thread, done) = spawn_runtime_thread(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build();
+            match runtime {
+                Ok(runtime) => runtime.block_on(run(
+                    profile,
+                    account_id,
+                    _lease,
+                    command_rx,
+                    event_tx,
+                    thread_connected,
+                    thread_generation,
+                    ready_tx,
+                )),
+                Err(error) => {
+                    let _ = ready_tx.send(Err(error.into()));
                 }
-            })
-            .context("failed to start Rithmic order runtime thread")?;
+            }
+        })
+        .context("failed to start Rithmic order runtime thread")?;
 
         match ready_rx.recv_timeout(STARTUP_TIMEOUT) {
             Ok(Ok(())) => {}
@@ -109,6 +123,7 @@ impl OrderRuntimeHandle {
             connected,
             generation,
             thread: Some(thread),
+            done,
         })
     }
 
@@ -202,9 +217,18 @@ impl OrderRuntimeHandle {
 
 impl Drop for OrderRuntimeHandle {
     fn drop(&mut self) {
-        let _ = self.commands.blocking_send(Command::Shutdown);
+        // Never block or panic while requesting shutdown from Drop.
+        let _ = self.commands.try_send(Command::Shutdown);
         if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+            match self.done.recv_timeout(DROP_JOIN_BOUND) {
+                Err(std_mpsc::RecvTimeoutError::Timeout) => warn!(
+                    bound = ?DROP_JOIN_BOUND,
+                    "Rithmic order runtime did not stop within the bound; detaching its thread (its session counts as residual if the process exits first)"
+                ),
+                _ => {
+                    let _ = thread.join();
+                }
+            }
         }
     }
 }
