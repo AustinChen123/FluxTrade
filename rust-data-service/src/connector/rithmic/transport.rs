@@ -611,6 +611,7 @@ pub(crate) struct ReconnectRuntimeConfig<N> {
     policy: ReconnectPolicy,
     maintenance_now: N,
     maintenance_poll_delay: Duration,
+    stop: Option<tokio::sync::watch::Receiver<bool>>,
 }
 
 impl<N> ReconnectRuntimeConfig<N> {
@@ -624,7 +625,13 @@ impl<N> ReconnectRuntimeConfig<N> {
             policy,
             maintenance_now,
             maintenance_poll_delay: MAINTENANCE_POLL_DELAY,
+            stop: None,
         }
+    }
+
+    pub(crate) fn with_stop(mut self, stop: tokio::sync::watch::Receiver<bool>) -> Self {
+        self.stop = Some(stop);
+        self
     }
 
     #[cfg(test)]
@@ -690,6 +697,7 @@ where
         policy,
         maintenance_now,
         maintenance_poll_delay,
+        mut stop,
     } = runtime;
     let maintenance_now = Arc::new(maintenance_now);
     let mut backoffs = ReconnectBackoffs::new(policy);
@@ -697,6 +705,9 @@ where
     let mut stable_connection_observed = false;
 
     loop {
+        if stop_requested(&stop) {
+            return Ok(());
+        }
         if maintenance_active(maintenance_now()) {
             maintenance_recovery.observe_maintenance();
             info!(
@@ -711,7 +722,9 @@ where
                 delay_seconds = delay.as_secs_f64(),
                 "Rithmic maintenance retry scheduled"
             );
-            tokio::time::sleep(delay).await;
+            if wait_for_stop(&mut stop, tokio::time::sleep(delay)).await {
+                return Ok(());
+            }
             continue;
         }
         let guard_clock = Arc::clone(&maintenance_now);
@@ -729,15 +742,22 @@ where
                     let mut startup_pending = true;
                     let mut heartbeat_confirmations = 0_u32;
                     Ok('connected: loop {
+                    if stop_requested(&stop) {
+                        break 'connected RetryCause::Transport;
+                    }
                     if maintenance_active(maintenance_now()) {
                         info!("Rithmic maintenance started; closing active provider session");
                         break 'connected RetryCause::Maintenance;
                     }
                     match connection
-                        .next_event_guarded(|| maintenance_active(maintenance_now()))
+                        .next_event_guarded_with_stop(
+                            || maintenance_active(maintenance_now()),
+                            &mut stop,
+                        )
                         .await
                     {
-                        Ok(ConnectionEvent::HeartbeatConfirmed) => {
+                        Ok(None) => break 'connected RetryCause::Transport,
+                        Ok(Some(ConnectionEvent::HeartbeatConfirmed)) => {
                             heartbeat_confirmations = heartbeat_confirmations.saturating_add(1);
                             if startup_pending {
                                 if maintenance_active(maintenance_now()) {
@@ -746,6 +766,9 @@ where
                                 prepare_connection(ConnectionPreparation::Startup)
                                     .context("Rithmic startup preparation failed")?;
                                 for payload in &startup_payloads {
+                                    if stop_requested(&stop) {
+                                        break 'connected RetryCause::Transport;
+                                    }
                                     if maintenance_active(maintenance_now()) {
                                         break 'connected RetryCause::Maintenance;
                                     }
@@ -769,7 +792,7 @@ where
                                 backoffs.connection_stable();
                             }
                         }
-                        Ok(ConnectionEvent::Payload(payload)) => {
+                        Ok(Some(ConnectionEvent::Payload(payload))) => {
                             match handle_payload_with_diagnostics(payload, &mut handle_payload) {
                                 Ok(outcome) => observe_payload_outcome(
                                     outcome,
@@ -808,7 +831,11 @@ where
                 }
                 .await;
                 connection.close(LOGOUT_BUDGET).await;
-                outcome?
+                let retry_cause = outcome?;
+                if stop_requested(&stop) {
+                    return Ok(());
+                }
+                retry_cause
             }
             Err(_error) if maintenance_active(maintenance_now()) => RetryCause::Maintenance,
             Err(error) => match classify_connection_error(
@@ -828,7 +855,6 @@ where
                 .context("Rithmic maintenance preparation failed")?;
             continue;
         }
-
         let delay = backoffs.next_delay(retry_cause);
         prepare_connection(ConnectionPreparation::Retry)
             .context("Rithmic retry preparation failed")?;
@@ -839,10 +865,14 @@ where
                 provider_io = "quiescent",
                 "Rithmic post-maintenance verification exhausted; provider I/O quiescent until service restart"
             );
-            std::future::pending::<()>().await;
+            if wait_for_stop(&mut stop, std::future::pending::<()>()).await {
+                return Ok(());
+            }
             unreachable!("pending maintenance recovery unexpectedly completed");
         }
-        tokio::time::sleep(delay).await;
+        if wait_for_stop(&mut stop, tokio::time::sleep(delay)).await {
+            return Ok(());
+        }
     }
 }
 
@@ -885,6 +915,36 @@ where
 enum RetryCause {
     Transport,
     Maintenance,
+}
+
+fn stop_requested(stop: &Option<tokio::sync::watch::Receiver<bool>>) -> bool {
+    stop.as_ref()
+        .is_some_and(|receiver| *receiver.borrow() || receiver.has_changed().is_err())
+}
+
+async fn wait_for_stop<F: std::future::Future>(
+    stop: &mut Option<tokio::sync::watch::Receiver<bool>>,
+    future: F,
+) -> bool {
+    let Some(receiver) = stop.as_mut() else {
+        future.await;
+        return false;
+    };
+    if *receiver.borrow() {
+        return true;
+    }
+    tokio::select! {
+        _ = future => false,
+        _ = receiver.wait_for(|stopped| *stopped) => true,
+    }
+}
+
+async fn stop_changed(stop: &mut Option<tokio::sync::watch::Receiver<bool>>) {
+    if let Some(receiver) = stop.as_mut() {
+        let _ = receiver.wait_for(|stopped| *stopped).await;
+    } else {
+        std::future::pending::<()>().await;
+    }
 }
 
 struct ReconnectBackoffs {
@@ -1259,6 +1319,19 @@ impl RithmicConnection {
             .await
     }
 
+    async fn next_event_guarded_with_stop<N>(
+        &mut self,
+        maintenance_active: N,
+        stop: &mut Option<tokio::sync::watch::Receiver<bool>>,
+    ) -> Result<Option<ConnectionEvent>>
+    where
+        N: Fn() -> bool,
+    {
+        let capture = self.capture.clone();
+        self.next_event_guarded_with_optional_stop(maintenance_active, &capture, Some(stop))
+            .await
+    }
+
     async fn next_event_guarded_with_capture<N>(
         &mut self,
         maintenance_active: N,
@@ -1267,11 +1340,33 @@ impl RithmicConnection {
     where
         N: Fn() -> bool,
     {
+        self.next_event_guarded_with_optional_stop(maintenance_active, capture, None)
+            .await
+            .map(|event| event.expect("no stop receiver on legacy read path"))
+    }
+
+    async fn next_event_guarded_with_optional_stop<N>(
+        &mut self,
+        maintenance_active: N,
+        capture: &super::capture::CaptureHandle,
+        mut stop: Option<&mut Option<tokio::sync::watch::Receiver<bool>>>,
+    ) -> Result<Option<ConnectionEvent>>
+    where
+        N: Fn() -> bool,
+    {
         loop {
             ensure_provider_io_allowed(&maintenance_active)?;
-            let message = tokio::select! {
-                message = self.socket.next() => Some(message),
-                () = sleep_until(self.heartbeat_deadline) => None,
+            let message = if let Some(stop) = stop.as_deref_mut() {
+                tokio::select! {
+                    message = self.socket.next() => Some(message),
+                    () = sleep_until(self.heartbeat_deadline) => None,
+                    () = stop_changed(stop) => return Ok(None),
+                }
+            } else {
+                tokio::select! {
+                    message = self.socket.next() => Some(message),
+                    () = sleep_until(self.heartbeat_deadline) => None,
+                }
             };
             ensure_provider_io_allowed(&maintenance_active)?;
 
@@ -1316,9 +1411,9 @@ impl RithmicConnection {
                             self.awaiting_heartbeat = false;
                             self.heartbeat_deadline =
                                 deadline_after(self.session.heartbeat_interval()?)?;
-                            return Ok(ConnectionEvent::HeartbeatConfirmed);
+                            return Ok(Some(ConnectionEvent::HeartbeatConfirmed));
                         }
-                        return Ok(ConnectionEvent::Payload(payload));
+                        return Ok(Some(ConnectionEvent::Payload(payload)));
                     }
                     IncomingMessage::ReplyPong(payload) => {
                         ensure!(
@@ -1496,6 +1591,9 @@ mod oneshot_logout_tests;
 #[cfg(test)]
 #[path = "transport/reconnect_logout_tests.rs"]
 mod reconnect_logout_tests;
+#[cfg(test)]
+#[path = "transport/stop_logout_tests.rs"]
+mod stop_logout_tests;
 
 #[cfg(test)]
 pub(crate) mod tests {
