@@ -3004,7 +3004,7 @@ pub(crate) mod tests {
         );
     }
 
-    pub(super) async fn serve_handshake(
+    pub(crate) async fn serve_handshake(
         listener: &TcpListener,
         heartbeat_interval: f64,
     ) -> WebSocketStream<TcpStream> {
@@ -3054,7 +3054,7 @@ pub(crate) mod tests {
         login
     }
 
-    pub(super) async fn send_heartbeat_response(socket: &mut WebSocketStream<TcpStream>) {
+    pub(crate) async fn send_heartbeat_response(socket: &mut WebSocketStream<TcpStream>) {
         socket
             .send(Message::Binary(
                 codec::encode(&protocol::ResponseHeartbeat {
@@ -3083,7 +3083,7 @@ pub(crate) mod tests {
             .unwrap();
     }
 
-    pub(super) fn assert_template(message: Message, expected: i32) {
+    pub(crate) fn assert_template(message: Message, expected: i32) {
         let Message::Binary(payload) = message else {
             panic!("expected binary Rithmic message");
         };

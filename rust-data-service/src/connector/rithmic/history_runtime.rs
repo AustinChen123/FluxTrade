@@ -6,7 +6,7 @@ use super::{
 };
 use crate::aggregator::CandleAggregator;
 use crate::model::{validate_product_id, Candlestick};
-use anyhow::{ensure, Context, Result};
+use anyhow::{anyhow, ensure, Context, Result};
 use chrono::Utc;
 use sqlx::{postgres::PgPoolOptions, Pool, Postgres, QueryBuilder};
 use std::{
@@ -57,6 +57,10 @@ pub(crate) async fn run(
     persist_exact(&candles).await
 }
 
+#[cfg(test)]
+#[path = "history_runtime/logout_tests.rs"]
+mod logout_tests;
+
 pub(crate) async fn export_csv(
     profile: &str,
     product_id: &str,
@@ -97,12 +101,15 @@ async fn load_closed(
     );
     let window = ClosedHistoryWindow::new(start_ms, end_ms, now_ms)?;
     let runtime = config::load(profile, Plant::History)?;
-    let bars = tokio::time::timeout(
+    let bars = download(
+        runtime,
+        product_id,
+        exchange,
+        symbol,
+        window,
         DOWNLOAD_TIMEOUT,
-        download(runtime, product_id, exchange, symbol, window),
     )
-    .await
-    .context("Rithmic history download timed out")??;
+    .await?;
     ClosedHistoryBatch::new(bars, product_id, window)
 }
 
@@ -112,62 +119,85 @@ async fn download(
     exchange: &str,
     symbol: &str,
     window: ClosedHistoryWindow,
+    wait: Duration,
 ) -> Result<Vec<Candlestick>> {
-    let mut connection = transport::connect(&runtime.url, runtime.login, RESPONSE_TIMEOUT).await?;
-    let mut decoder = HistoryPageDecoder::new(REQUEST_KEY, exchange, symbol, window.finish_index)?;
-    let mut next_start = Some(window.start_index);
-    let mut bars = Vec::new();
-    wait_for_heartbeat(&mut connection).await?;
-    info!("Rithmic history heartbeat confirmed");
+    let deadline = tokio::time::Instant::now() + wait;
+    let mut connection = tokio::time::timeout(
+        wait,
+        transport::connect(&runtime.url, runtime.login, RESPONSE_TIMEOUT),
+    )
+    .await
+    .context("Rithmic history download timed out")??;
+    let result = match tokio::time::timeout(
+        deadline.saturating_duration_since(tokio::time::Instant::now()),
+        async {
+            let mut decoder =
+                HistoryPageDecoder::new(REQUEST_KEY, exchange, symbol, window.finish_index)?;
+            let mut next_start = Some(window.start_index);
+            let mut bars = Vec::new();
+            wait_for_heartbeat(&mut connection).await?;
+            info!("Rithmic history heartbeat confirmed");
 
-    while let Some(page_start) = next_start {
-        info!(
-            page_start,
-            finish_index = window.finish_index,
-            "requesting Rithmic history page"
-        );
-        connection
-            .send_payload(history::minute_bar_replay_request(
-                REQUEST_KEY,
-                exchange,
-                symbol,
-                page_start,
-                window.finish_index,
-            )?)
-            .await?;
+            while let Some(page_start) = next_start {
+                info!(
+                    page_start,
+                    finish_index = window.finish_index,
+                    "requesting Rithmic history page"
+                );
+                connection
+                    .send_payload(history::minute_bar_replay_request(
+                        REQUEST_KEY,
+                        exchange,
+                        symbol,
+                        page_start,
+                        window.finish_index,
+                    )?)
+                    .await?;
 
-        let (page_bars, following) = tokio::time::timeout(PAGE_TIMEOUT, async {
-            let mut accumulator = HistoryPageAccumulator::new(product_id, window);
-            loop {
-                match connection.next_event().await? {
-                    ConnectionEvent::HeartbeatConfirmed => {}
-                    ConnectionEvent::Payload(payload) => {
-                        if let PageAccumulation::Complete(next_start) =
-                            accumulator.apply(decoder.decode(&payload)?)?
-                        {
-                            return Ok::<_, anyhow::Error>((accumulator.into_bars(), next_start));
+                let (page_bars, following) = tokio::time::timeout(PAGE_TIMEOUT, async {
+                    let mut accumulator = HistoryPageAccumulator::new(product_id, window);
+                    loop {
+                        match connection.next_event().await? {
+                            ConnectionEvent::HeartbeatConfirmed => {}
+                            ConnectionEvent::Payload(payload) => {
+                                if let PageAccumulation::Complete(next_start) =
+                                    accumulator.apply(decoder.decode(&payload)?)?
+                                {
+                                    return Ok::<_, anyhow::Error>((
+                                        accumulator.into_bars(),
+                                        next_start,
+                                    ));
+                                }
+                            }
                         }
                     }
-                }
+                })
+                .await
+                .context("Rithmic history page timed out")??;
+                ensure!(
+                    following.is_none_or(|next| next > page_start),
+                    "Rithmic history pagination did not advance"
+                );
+                info!(
+                    page_start,
+                    received_bars = page_bars.len(),
+                    next_start = following,
+                    "Rithmic history page completed"
+                );
+                bars.extend(page_bars);
+                next_start = following;
             }
-        })
-        .await
-        .context("Rithmic history page timed out")??;
-        ensure!(
-            following.is_none_or(|next| next > page_start),
-            "Rithmic history pagination did not advance"
-        );
-        info!(
-            page_start,
-            received_bars = page_bars.len(),
-            next_start = following,
-            "Rithmic history page completed"
-        );
-        bars.extend(page_bars);
-        next_start = following;
-    }
 
-    Ok(bars)
+            Ok(bars)
+        },
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => Err(anyhow!("Rithmic history download timed out")),
+    };
+    connection.close(transport::LOGOUT_BUDGET).await;
+    result
 }
 
 #[derive(Debug, PartialEq)]
