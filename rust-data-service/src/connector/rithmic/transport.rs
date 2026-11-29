@@ -725,9 +725,10 @@ where
         .await
         {
             Ok(mut connection) => {
-                let mut startup_pending = true;
-                let mut heartbeat_confirmations = 0_u32;
-                'connected: loop {
+                let outcome: Result<RetryCause> = async {
+                    let mut startup_pending = true;
+                    let mut heartbeat_confirmations = 0_u32;
+                    Ok('connected: loop {
                     if maintenance_active(maintenance_now()) {
                         info!("Rithmic maintenance started; closing active provider session");
                         break 'connected RetryCause::Maintenance;
@@ -803,7 +804,11 @@ where
                             }
                         }
                     }
+                    })
                 }
+                .await;
+                connection.close(LOGOUT_BUDGET).await;
+                outcome?
             }
             Err(_error) if maintenance_active(maintenance_now()) => RetryCause::Maintenance,
             Err(error) => match classify_connection_error(
@@ -1488,6 +1493,9 @@ mod logout_tests;
 #[cfg(test)]
 #[path = "transport/oneshot_logout_tests.rs"]
 mod oneshot_logout_tests;
+#[cfg(test)]
+#[path = "transport/reconnect_logout_tests.rs"]
+mod reconnect_logout_tests;
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -2165,6 +2173,57 @@ pub(crate) mod tests {
             let _ = connected_tx.send(());
             let _ = wake_rx.await;
             send_test_payload(&mut socket, 12).await;
+            if expect_disconnect {
+                let closed = timeout(Duration::from_secs(2), async {
+                    let request_message = tokio::select! {
+                        accepted = listener.accept() => {
+                            let (stream, _) = accepted.unwrap();
+                            panic!("{test_name}: unexpected reconnect: {stream:?}");
+                        }
+                        event = socket.next() => event,
+                    };
+                    let Message::Binary(payload) = request_message.unwrap().unwrap() else {
+                        panic!("{test_name}: expected RequestLogout")
+                    };
+                    let request: protocol::RequestLogout = codec::decode(&payload).unwrap();
+                    assert_eq!(request.template_id, 12);
+                    socket
+                        .send(Message::Binary(
+                            codec::encode(&protocol::ResponseLogout {
+                                template_id: 13,
+                                rp_code: vec!["0".to_string()],
+                                ..Default::default()
+                            })
+                            .unwrap()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                    let close_message = tokio::select! {
+                        accepted = listener.accept() => {
+                            let (stream, _) = accepted.unwrap();
+                            panic!("{test_name}: unexpected reconnect: {stream:?}");
+                        }
+                        event = socket.next() => event,
+                    };
+                    match close_message.unwrap().unwrap() {
+                        Message::Close(Some(frame)) => assert_eq!(u16::from(frame.code), 1000),
+                        other => panic!("{test_name}: expected Close 1000, got {other:?}"),
+                    }
+                })
+                .await
+                .is_ok();
+                if !closed {
+                    return false;
+                }
+                assert!(
+                    timeout(Duration::from_millis(20), listener.accept())
+                        .await
+                        .is_err(),
+                    "{test_name}: listener accepted a reconnect during two poll delays"
+                );
+                return true;
+            }
             let closed = timeout(Duration::from_secs(2), async {
                 loop {
                     tokio::select! {
