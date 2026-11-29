@@ -274,6 +274,18 @@ impl LoginGuard {
             write(self.plant, "login_ok", None, None, None, None, None, count);
         }
     }
+    pub(crate) fn logout(&self, event: &'static str, reason: Option<&str>) {
+        write(
+            self.plant,
+            event,
+            None,
+            None,
+            None,
+            reason,
+            None,
+            sessions(),
+        );
+    }
 }
 impl Drop for LoginGuard {
     fn drop(&mut self) {

@@ -1,0 +1,481 @@
+use super::super::{
+    codec, config, protocol,
+    session::{LoginParameters, Plant},
+    session_registry::{Refusal, Registry, SessionKey},
+};
+use super::tests::{assert_template, send_heartbeat_response, serve_handshake};
+use super::*;
+use futures_util::{SinkExt, StreamExt};
+use serde_json::Value;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+use tokio::net::TcpListener;
+use tokio::sync::oneshot;
+
+struct Fixture {
+    listener: TcpListener,
+    url: String,
+    login: LoginParameters,
+    key: SessionKey,
+    registry: Registry,
+    path: std::path::PathBuf,
+    _keep: (tempfile::TempDir, config::TestProfile),
+}
+
+async fn fixture() -> Fixture {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("logout-ledger.jsonl");
+    super::super::login_ledger::set_test_path(path.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let profile = config::TestProfile::for_loopback(listener.local_addr().unwrap());
+    let loaded = config::load(&profile.profile, Plant::Order).unwrap();
+    let (dir, profile_name) = loaded.login.session_registry().unwrap();
+    let key = SessionKey {
+        user: loaded.login.user().into(),
+        system: loaded.login.system_name().into(),
+        plant: loaded.login.plant_label().into(),
+        profile: profile_name.into(),
+    };
+    let registry = Registry::open(dir, Arc::new(|| chrono::Utc::now().timestamp_millis())).unwrap();
+    Fixture {
+        listener,
+        url: loaded.url,
+        login: loaded.login,
+        key,
+        registry,
+        path,
+        _keep: (temp, profile),
+    }
+}
+
+macro_rules! fixture_vars {
+    ($($field:ident),+ $(,)?) => {
+        let Fixture { $($field,)+ .. } = fixture().await;
+    };
+}
+
+fn profile_key(key: &SessionKey, profile: &str) -> SessionKey {
+    SessionKey {
+        profile: profile.into(),
+        ..key.clone()
+    }
+}
+
+async fn connect_fixture(url: &str, login: LoginParameters) -> RithmicConnection {
+    connect(url, login, Duration::from_secs(3)).await.unwrap()
+}
+
+async fn reply_logout(
+    socket: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+    codes: &[&str],
+) {
+    socket
+        .send(Message::Binary(
+            codec::encode(&protocol::ResponseLogout {
+                template_id: 13,
+                rp_code: codes.iter().map(|code| (*code).into()).collect(),
+                ..Default::default()
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+}
+
+fn rows(path: &std::path::Path) -> Vec<Value> {
+    std::fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+fn logout_events(path: &std::path::Path) -> Vec<Value> {
+    rows(path)
+        .into_iter()
+        .filter(|row| row["event"].as_str().unwrap_or("").starts_with("logout_"))
+        .collect()
+}
+
+fn assert_logout_events(path: &std::path::Path, expected: &[&str]) {
+    let actual: Vec<_> = logout_events(path)
+        .into_iter()
+        .map(|row| row["event"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(actual, expected);
+}
+
+fn assert_close(message: Message) {
+    match message {
+        Message::Close(Some(frame)) => assert_eq!(u16::from(frame.code), 1000),
+        other => panic!("expected normal WebSocket Close, got {other:?}"),
+    }
+}
+
+fn assert_residual(registry: &Registry, key: &SessionKey) {
+    let _live = registry.reserve(&profile_key(key, "live-profile")).unwrap();
+    assert!(matches!(
+        registry.reserve(&profile_key(key, "other-profile")),
+        Err(Refusal::PlantCapReached { residual: 1, .. })
+    ));
+}
+
+async fn bounded<F: std::future::Future>(future: F) -> F::Output {
+    tokio::time::timeout(Duration::from_secs(10), future)
+        .await
+        .expect("logout test exceeded 10 seconds")
+}
+
+#[tokio::test]
+async fn close_sends_logout_then_normal_close_and_frees_slot() {
+    bounded(async {
+        fixture_vars!(listener, url, login, key, registry, path, _keep);
+        let (close_seen_tx, close_seen_rx) = oneshot::channel();
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let server = tokio::spawn(async move {
+            let mut ws = serve_handshake(&listener, 30.0).await;
+            let Message::Binary(body) = ws.next().await.unwrap().unwrap() else {
+                panic!("expected logout request")
+            };
+            let request: protocol::RequestLogout = codec::decode(&body).unwrap();
+            assert_eq!(request.template_id, 12);
+            reply_logout(&mut ws, &["0"]).await;
+            assert_close(ws.next().await.unwrap().unwrap());
+            close_seen_tx.send(()).unwrap();
+            reply_rx.await.unwrap();
+            ws.flush().await.unwrap();
+        });
+        let connection = connect_fixture(&url, login).await;
+        let close_task = tokio::spawn(connection.close(LOGOUT_BUDGET));
+        close_seen_rx.await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!close_task.is_finished(), "close must wait for peer Close");
+        reply_tx.send(()).unwrap();
+        assert!(close_task.await.unwrap());
+        server.await.unwrap();
+        let all = rows(&path);
+        let events: Vec<_> = all.iter().filter_map(|row| row["event"].as_str()).collect();
+        let at = events
+            .iter()
+            .position(|event| *event == "logout_sent")
+            .unwrap();
+        assert_eq!(
+            &events[at..at + 3],
+            &["logout_sent", "logout_ok", "disconnect"]
+        );
+        assert!(all
+            .iter()
+            .filter(|row| row["event"] == "logout_sent" || row["event"] == "logout_ok")
+            .all(|row| row.get("reason").is_none()));
+        let _same = registry
+            .reserve(&key)
+            .expect("confirmed logout frees slot immediately");
+        assert!(!matches!(
+            registry.reserve(&profile_key(&key, "different-profile")),
+            Err(Refusal::PlantCapReached { residual: 1, .. })
+        ));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn close_without_logout_response_times_out_and_keeps_residual() {
+    bounded(async {
+        fixture_vars!(listener, url, login, key, registry, path, _keep);
+        let server = tokio::spawn(async move {
+            let mut ws = serve_handshake(&listener, 30.).await;
+            assert_template(ws.next().await.unwrap().unwrap(), 12);
+            assert_close(ws.next().await.unwrap().unwrap());
+        });
+        let connection = connect_fixture(&url, login).await;
+        let started = Instant::now();
+        assert!(!connection.close(Duration::from_millis(300)).await);
+        assert!(
+            started.elapsed() >= Duration::from_millis(300)
+                && started.elapsed() < Duration::from_secs(2)
+        );
+        server.await.unwrap();
+        assert_logout_events(&path, &["logout_sent", "logout_timeout"]);
+        assert_residual(&registry, &key);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn payload_flood_cannot_extend_close_budget() {
+    bounded(async {
+        fixture_vars!(listener, url, login, path, _keep);
+        let server = tokio::spawn(async move {
+            let mut ws = serve_handshake(&listener, 30.).await;
+            assert_template(ws.next().await.unwrap().unwrap(), 12);
+            let payload = Message::Binary(
+                codec::encode(&protocol::RequestLogout {
+                    template_id: 100,
+                    ..Default::default()
+                })
+                .unwrap()
+                .into(),
+            );
+            let (mut sink, mut stream) = ws.split();
+            let mut close_seen = false;
+            loop {
+                tokio::select! {
+                    incoming = stream.next() => match incoming {
+                        Some(Ok(message @ Message::Close(_))) => {
+                            assert_close(message);
+                            close_seen = true;
+                            let _ = sink.flush().await;
+                            break;
+                        }
+                        Some(Ok(_)) => {}
+                        Some(Err(_)) | None => break,
+                    },
+                    sent = sink.send(payload.clone()) => {
+                        if sent.is_err() { break; }
+                    }
+                }
+            }
+            if !close_seen {
+                while let Some(message) = stream.next().await {
+                    if let Ok(message @ Message::Close(_)) = message {
+                        assert_close(message);
+                        close_seen = true;
+                        let _ = sink.flush().await;
+                        break;
+                    }
+                }
+            }
+            close_seen
+        });
+        let connection = connect_fixture(&url, login).await;
+        let started = Instant::now();
+        assert!(!connection.close(Duration::from_millis(300)).await);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(server.await.unwrap(), "server must observe client Close");
+        assert_logout_events(&path, &["logout_sent", "logout_timeout"]);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn ping_flood_cannot_extend_close_budget() {
+    bounded(async {
+        fixture_vars!(listener, url, login, path, _keep);
+        let server = tokio::spawn(async move {
+            let mut ws = serve_handshake(&listener, 30.).await;
+            assert_template(ws.next().await.unwrap().unwrap(), 12);
+            let ping = Message::Ping(vec![0x5a; 16].into());
+            let (mut sink, mut stream) = ws.split();
+            let mut close_seen = false;
+            loop {
+                tokio::select! {
+                    incoming = stream.next() => match incoming {
+                        Some(Ok(message @ Message::Close(_))) => {
+                            assert_close(message);
+                            close_seen = true;
+                            let _ = sink.flush().await;
+                            break;
+                        }
+                        Some(Ok(_)) => {}
+                        Some(Err(_)) | None => break,
+                    },
+                    sent = sink.send(ping.clone()) => {
+                        if sent.is_err() { break; }
+                    }
+                }
+            }
+            if !close_seen {
+                while let Some(message) =
+                    tokio::time::timeout(Duration::from_secs(2), stream.next())
+                        .await
+                        .ok()
+                        .flatten()
+                {
+                    if let Ok(message @ Message::Close(_)) = message {
+                        assert_close(message);
+                        close_seen = true;
+                        let _ = sink.flush().await;
+                        break;
+                    }
+                }
+            }
+            close_seen
+        });
+        let connection = connect_fixture(&url, login).await;
+        let started = Instant::now();
+        assert!(!connection.close(Duration::from_millis(300)).await);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        let _server_saw_close = server.await.unwrap();
+        assert_logout_events(&path, &["logout_sent", "logout_timeout"]);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn oversized_budget_is_clamped_to_logout_budget() {
+    bounded(async {
+        fixture_vars!(listener, url, login, path, _keep);
+        let server = tokio::spawn(async move {
+            let mut ws = serve_handshake(&listener, 30.).await;
+            assert_template(ws.next().await.unwrap().unwrap(), 12);
+            assert_close(ws.next().await.unwrap().unwrap());
+        });
+        let connection = connect_fixture(&url, login).await;
+        let started = Instant::now();
+        assert!(!connection.close(Duration::MAX).await);
+        assert!(
+            started.elapsed() >= LOGOUT_BUDGET
+                && started.elapsed() < LOGOUT_BUDGET + Duration::from_secs(1)
+        );
+        server.await.unwrap();
+        assert_logout_events(&path, &["logout_sent", "logout_timeout"]);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn rejected_logout_keeps_residual() {
+    bounded(async {
+        fixture_vars!(listener, url, login, key, registry, path, _keep);
+        let server = tokio::spawn(async move {
+            let mut ws = serve_handshake(&listener, 30.).await;
+            assert_template(ws.next().await.unwrap().unwrap(), 12);
+            reply_logout(&mut ws, &["7", "denied"]).await;
+            assert_close(ws.next().await.unwrap().unwrap());
+        });
+        assert!(
+            !connect_fixture(&url, login)
+                .await
+                .close(LOGOUT_BUDGET)
+                .await
+        );
+        server.await.unwrap();
+        let events = logout_events(&path);
+        assert_eq!(events[0]["event"], "logout_sent");
+        assert_eq!(events[1]["event"], "logout_failed");
+        assert_eq!(events[1]["reason"], "rejected");
+        assert_residual(&registry, &key);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn frames_before_logout_response_are_discarded() {
+    bounded(async {
+        fixture_vars!(listener, url, login, path, _keep);
+        let server = tokio::spawn(async move {
+            let mut ws = serve_handshake(&listener, 30.).await;
+            assert_template(ws.next().await.unwrap().unwrap(), 12);
+            ws.send(Message::Binary(
+                codec::encode(&protocol::RequestLogout {
+                    template_id: 100,
+                    ..Default::default()
+                })
+                .unwrap()
+                .into(),
+            ))
+            .await
+            .unwrap();
+            send_heartbeat_response(&mut ws).await;
+            reply_logout(&mut ws, &["0"]).await;
+            assert_close(ws.next().await.unwrap().unwrap());
+        });
+        assert!(
+            connect_fixture(&url, login)
+                .await
+                .close(LOGOUT_BUDGET)
+                .await
+        );
+        server.await.unwrap();
+        assert_logout_events(&path, &["logout_sent", "logout_ok"]);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn peer_close_during_wait_is_receive_failed() {
+    bounded(async {
+        fixture_vars!(listener, url, login, key, registry, path, _keep);
+        let server = tokio::spawn(async move {
+            let mut ws = serve_handshake(&listener, 30.).await;
+            assert_template(ws.next().await.unwrap().unwrap(), 12);
+            ws.send(Message::Close(None)).await.unwrap();
+        });
+        assert!(
+            !connect_fixture(&url, login)
+                .await
+                .close(LOGOUT_BUDGET)
+                .await
+        );
+        server.await.unwrap();
+        let events = logout_events(&path);
+        assert_eq!(events[1]["event"], "logout_failed");
+        assert_eq!(events[1]["reason"], "receive_failed");
+        assert_residual(&registry, &key);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn non_active_connection_sends_no_logout() {
+    bounded(async {
+        fixture_vars!(listener, url, login, path, _keep);
+        let server = tokio::spawn(async move {
+            let mut ws = serve_handshake(&listener, 30.).await;
+            ws.send(Message::Binary(
+                codec::encode(&protocol::ForcedLogout { template_id: 77 })
+                    .unwrap()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            assert_close(ws.next().await.unwrap().unwrap());
+        });
+        let mut connection = connect_fixture(&url, login).await;
+        assert!(connection.next_event().await.is_err());
+        assert!(!connection.close(LOGOUT_BUDGET).await);
+        server.await.unwrap();
+        assert!(logout_events(&path).is_empty());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn close_is_not_maintenance_gated() {
+    bounded(async {
+        fixture_vars!(listener, url, login, path, _keep);
+        let active = Arc::new(AtomicBool::new(false));
+        let guard_state = active.clone();
+        let guard = test_maintenance_guard_from_bool(move || guard_state.load(Ordering::Acquire));
+        let server = tokio::spawn(async move {
+            let mut ws = serve_handshake(&listener, 30.).await;
+            assert_template(ws.next().await.unwrap().unwrap(), 12);
+            reply_logout(&mut ws, &["0"]).await;
+            assert_close(ws.next().await.unwrap().unwrap());
+        });
+        let mut connection =
+            connect_with_maintenance_guard(&url, login, Duration::from_secs(3), guard)
+                .await
+                .unwrap();
+        active.store(true, Ordering::Release);
+        assert!(connection
+            .send_payload(
+                codec::encode(&protocol::RequestLogout {
+                    template_id: 12,
+                    ..Default::default()
+                })
+                .unwrap()
+            )
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("maintenance"));
+        assert!(connection.close(LOGOUT_BUDGET).await);
+        server.await.unwrap();
+        assert_logout_events(&path, &["logout_sent", "logout_ok"]);
+    })
+    .await;
+}

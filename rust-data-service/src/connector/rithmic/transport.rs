@@ -23,6 +23,9 @@ use tokio_tungstenite::{
 };
 use tracing::{info, warn};
 
+// Owner 2026-11-29: measured 0.51 s logout+close round trip + 1.4 s for three TCP retransmits; under docker's 10 s stop grace.
+pub(crate) const LOGOUT_BUDGET: Duration = Duration::from_secs(2);
+
 type RithmicSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 #[cfg(test)]
 pub(crate) use super::capture::{
@@ -472,6 +475,107 @@ pub(crate) struct RithmicConnection {
     capture: super::capture::CaptureHandle,
     #[cfg(test)]
     fail_next_send: bool,
+}
+
+impl RithmicConnection {
+    #[allow(dead_code)] // R2b+ wire the callers
+    pub(crate) async fn close(mut self, budget: Duration) -> bool {
+        let budget = budget.min(LOGOUT_BUDGET);
+        let deadline = deadline_after(budget).unwrap_or_else(|_| Instant::now());
+        let remaining = || deadline.saturating_duration_since(Instant::now());
+        let mut logged_out = false;
+
+        if let Ok(frame) = self.session.begin_logout() {
+            match send_binary(&mut self.socket, frame, remaining()).await {
+                Ok(()) => {
+                    self.login_ledger.logout("logout_sent", None);
+                    loop {
+                        let wait = remaining();
+                        if wait.is_zero() {
+                            self.login_ledger.logout("logout_timeout", None);
+                            break;
+                        }
+                        match timeout(wait, self.socket.next()).await {
+                            Ok(Some(Ok(message))) => match classify_message(message) {
+                                Ok(IncomingMessage::Payload(payload))
+                                    if matches!(codec::template_id(&payload), Ok(13)) =>
+                                {
+                                    match self.session.accept_logout(&payload) {
+                                        Ok(()) => {
+                                            self.session_reservation.mark_logged_out();
+                                            self.login_ledger.logout("logout_ok", None);
+                                            logged_out = true;
+                                        }
+                                        Err(_) => {
+                                            self.login_ledger
+                                                .logout("logout_failed", Some("rejected"));
+                                        }
+                                    }
+                                    break;
+                                }
+                                Ok(IncomingMessage::Payload(_)) | Ok(IncomingMessage::Ignore) => {}
+                                Ok(IncomingMessage::ReplyPong(payload)) => {
+                                    if await_write(
+                                        self.socket.send(Message::Pong(payload.into())),
+                                        remaining(),
+                                        "Rithmic Pong write",
+                                    )
+                                    .await
+                                    .is_err()
+                                    {
+                                        self.login_ledger
+                                            .logout("logout_failed", Some("receive_failed"));
+                                        break;
+                                    }
+                                }
+                                Ok(IncomingMessage::Closed) | Err(_) => {
+                                    self.login_ledger
+                                        .logout("logout_failed", Some("receive_failed"));
+                                    break;
+                                }
+                            },
+                            Ok(None) | Ok(Some(Err(_))) => {
+                                self.login_ledger
+                                    .logout("logout_failed", Some("receive_failed"));
+                                break;
+                            }
+                            Err(_) => {
+                                self.login_ledger.logout("logout_timeout", None);
+                                break;
+                            }
+                        }
+                    }
+                }
+                Err(_) => self
+                    .login_ledger
+                    .logout("logout_failed", Some("write_failed")),
+            }
+        }
+
+        let wait = remaining();
+        let close_sent = await_write(
+            self.socket.send(Message::Close(Some(
+                tokio_tungstenite::tungstenite::protocol::CloseFrame {
+                    code:
+                        tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Normal,
+                    reason: "".into(),
+                },
+            ))),
+            wait,
+            "Rithmic close write",
+        )
+        .await
+        .is_ok();
+        if close_sent {
+            while !remaining().is_zero() {
+                match timeout(remaining(), self.socket.next()).await {
+                    Ok(Some(Ok(Message::Close(_)))) | Ok(None) | Ok(Some(Err(_))) | Err(_) => break,
+                    Ok(Some(Ok(_))) => continue,
+                }
+            }
+        }
+        logged_out
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -1379,6 +1483,9 @@ mod capture_sink_matrix;
 #[cfg(test)]
 #[path = "transport/login_ledger_tests.rs"]
 mod login_ledger_tests;
+#[cfg(test)]
+#[path = "transport/logout_tests.rs"]
+mod logout_tests;
 
 #[cfg(test)]
 pub(crate) mod tests {
