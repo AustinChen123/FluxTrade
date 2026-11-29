@@ -8,7 +8,7 @@ use super::{
     order_session::{connect_and_prepare, is_retryable_order_session_error},
     profile_lock::ProfileLease,
     transport::{
-        heartbeat_establishes_stability, is_retryable_connection_error, maintenance_active,
+        self, heartbeat_establishes_stability, is_retryable_connection_error, maintenance_active,
         maintenance_retry_delay, ConnectionEvent, MaintenanceRecoveryBudget, RithmicConnection,
     },
 };
@@ -305,6 +305,7 @@ async fn run_with_connector<C, F, N>(
                 )
                 .await;
                 connected.store(false, Ordering::Release);
+                connection.close(transport::LOGOUT_BUDGET).await;
                 match connected_exit {
                     ConnectedExit::Shutdown => {
                         return;
@@ -710,6 +711,28 @@ mod tests {
                 .unwrap();
             assert_template(request, 312);
             if expect_pause {
+                let logout = timeout(Duration::from_secs(3), socket.next())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                assert_template(logout, 12);
+                send(
+                    &mut socket,
+                    codec::encode(&protocol::ResponseLogout {
+                        template_id: 13,
+                        rp_code: vec!["0".to_string()],
+                        ..Default::default()
+                    })
+                    .unwrap(),
+                )
+                .await;
+                let close = timeout(Duration::from_secs(1), socket.next())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                assert_normal_close(close);
                 let closed = timeout(Duration::from_secs(1), async {
                     loop {
                         tokio::select! {
@@ -1032,10 +1055,35 @@ mod tests {
                 let mut socket = serve_order_startup(&listener).await;
                 if attempt == 0 {
                     drop(socket);
-                } else if let Ok(Some(Ok(Message::Binary(payload)))) =
-                    timeout(Duration::from_secs(2), socket.next()).await
-                {
-                    unexpected_template = Some(codec::template_id(&payload).unwrap());
+                } else {
+                    let logout = timeout(Duration::from_secs(2), socket.next())
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .unwrap();
+                    let Message::Binary(payload) = logout else {
+                        panic!("expected binary RequestLogout frame");
+                    };
+                    let template_id = codec::template_id(&payload).unwrap();
+                    unexpected_template = (template_id != 12).then_some(template_id);
+                    assert_eq!(template_id, 12);
+                    send(
+                        &mut socket,
+                        codec::encode(&protocol::ResponseLogout {
+                            template_id: 13,
+                            rp_code: vec!["0".to_string()],
+                            ..Default::default()
+                        })
+                        .unwrap(),
+                    )
+                    .await;
+                    assert_normal_close(
+                        timeout(Duration::from_secs(1), socket.next())
+                            .await
+                            .unwrap()
+                            .unwrap()
+                            .unwrap(),
+                    );
                 }
             }
             unexpected_template
@@ -1505,7 +1553,21 @@ mod tests {
     }
 
     async fn serve_order_startup(listener: &TcpListener) -> WebSocketStream<TcpStream> {
-        let mut socket = serve_handshake(listener).await;
+        let socket = serve_handshake(listener).await;
+        serve_order_startup_from_handshake(socket).await
+    }
+
+    async fn serve_order_startup_with_heartbeat(
+        listener: &TcpListener,
+        heartbeat_interval: f64,
+    ) -> WebSocketStream<TcpStream> {
+        let socket = serve_handshake_with_interval(listener, heartbeat_interval).await;
+        serve_order_startup_from_handshake(socket).await
+    }
+
+    async fn serve_order_startup_from_handshake(
+        mut socket: WebSocketStream<TcpStream>,
+    ) -> WebSocketStream<TcpStream> {
         send(&mut socket, heartbeat_response()).await;
 
         assert_template(socket.next().await.unwrap().unwrap(), 300);
@@ -1594,6 +1656,13 @@ mod tests {
     }
 
     async fn serve_handshake(listener: &TcpListener) -> WebSocketStream<TcpStream> {
+        serve_handshake_with_interval(listener, 30.0).await
+    }
+
+    async fn serve_handshake_with_interval(
+        listener: &TcpListener,
+        heartbeat_interval: f64,
+    ) -> WebSocketStream<TcpStream> {
         let (stream, _) = listener.accept().await.unwrap();
         let mut discovery = accept_async(stream).await.unwrap();
         assert_template(discovery.next().await.unwrap().unwrap(), 16);
@@ -1617,7 +1686,7 @@ mod tests {
             codec::encode(&protocol::ResponseLogin {
                 template_id: 11,
                 rp_code: vec!["0".to_string()],
-                heartbeat_interval: Some(30.0),
+                heartbeat_interval: Some(heartbeat_interval),
                 ..Default::default()
             })
             .unwrap(),
@@ -1646,6 +1715,15 @@ mod tests {
         };
         assert_eq!(codec::template_id(&payload).unwrap(), expected);
     }
+
+    fn assert_normal_close(message: Message) {
+        let Message::Close(Some(frame)) = message else {
+            panic!("expected explicit WebSocket close frame");
+        };
+        assert_eq!(u16::from(frame.code), 1000);
+    }
+
+    include!("order_runtime/logout_tests.rs");
 
     #[derive(Clone, Copy, Debug)]
     enum PendingActorFailure {
