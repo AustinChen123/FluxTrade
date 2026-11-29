@@ -68,6 +68,7 @@ async fn scripted_run(kind: Reply, wait: Duration) -> (Result<Vec<Candlestick>>,
             "NQU6",
             window,
             wait,
+            None,
         )
         .await;
         let elapsed = started.elapsed();
@@ -82,6 +83,106 @@ enum Reply {
     Success,
     Error,
     Timeout,
+}
+
+#[tokio::test]
+async fn history_stop_during_download_logs_out_then_closes() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let profile = config::TestProfile::for_loopback(listener.local_addr().unwrap());
+        let (requested_tx, requested_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let mut socket = serve_handshake(&listener, 60.0).await;
+            send_heartbeat_response(&mut socket).await;
+            assert_template(socket.next().await.unwrap().unwrap(), 202);
+            requested_tx.send(()).unwrap();
+            let logout = socket.next().await.unwrap().unwrap();
+            assert_template(logout.clone(), 12);
+            assert_logout_then_close(&mut socket, logout).await;
+        });
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let window = ClosedHistoryWindow::new(60_000, 120_000, 180_000).unwrap();
+        let task = tokio::spawn(async move {
+            download(
+                config::load(&profile.profile, Plant::History).unwrap(),
+                "RITHMIC:NQ-202609",
+                "CME",
+                "NQU6",
+                window,
+                Duration::from_secs(60),
+                Some(rx),
+            )
+            .await
+        });
+        requested_rx.await.unwrap();
+        let stopped_at = Instant::now();
+        tx.send(true).unwrap();
+        let error = task.await.unwrap().unwrap_err().to_string();
+        assert!(error.contains("interrupted by shutdown signal"));
+        assert!(stopped_at.elapsed() <= transport::LOGOUT_BUDGET + Duration::from_secs(1));
+        server.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn history_stop_set_before_connect_sends_no_request() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let profile = config::TestProfile::for_loopback(listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let mut socket = serve_handshake(&listener, 60.0).await;
+            let logout = socket.next().await.unwrap().unwrap();
+            assert_template(logout.clone(), 12);
+            assert_logout_then_close(&mut socket, logout).await;
+        });
+        let (tx, rx) = tokio::sync::watch::channel(true);
+        drop(tx);
+        let window = ClosedHistoryWindow::new(60_000, 120_000, 180_000).unwrap();
+        let error = download(
+            config::load(&profile.profile, Plant::History).unwrap(),
+            "RITHMIC:NQ-202609",
+            "CME",
+            "NQU6",
+            window,
+            Duration::from_secs(60),
+            Some(rx),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("interrupted by shutdown signal"));
+        server.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+async fn assert_logout_then_close(
+    socket: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+    logout_message: Message,
+) {
+    let Message::Binary(bytes) = logout_message else {
+        panic!("expected binary logout")
+    };
+    let logout: protocol::RequestLogout = codec::decode(&bytes).unwrap();
+    assert_eq!(logout.template_id, 12);
+    socket
+        .send(Message::Binary(
+            codec::encode(&protocol::ResponseLogout {
+                template_id: 13,
+                rp_code: vec!["0".into()],
+                ..Default::default()
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    match socket.next().await.unwrap().unwrap() {
+        Message::Close(frame) => assert_eq!(u16::from(frame.unwrap().code), 1000),
+        message => panic!("expected normal close, got {message:?}"),
+    }
 }
 
 fn bar_reply() -> Vec<u8> {

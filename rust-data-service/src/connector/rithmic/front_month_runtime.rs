@@ -15,6 +15,7 @@ pub(crate) async fn run(
     exchange: &str,
     exclusive_session: bool,
     wait: Duration,
+    mut stop: Option<tokio::sync::watch::Receiver<bool>>,
 ) -> Result<String> {
     ensure!(
         exclusive_session,
@@ -34,9 +35,12 @@ pub(crate) async fn run(
     )
     .await
     .context("Rithmic front-month request timed out")??;
-    let result = match tokio::time::timeout(
-        deadline.saturating_duration_since(tokio::time::Instant::now()),
-        async {
+    let result = tokio::select! {
+        biased;
+        () = transport::stop_changed(&mut stop) => Err(anyhow!("Rithmic one-shot interrupted by shutdown signal")),
+        outcome = tokio::time::timeout(
+            deadline.saturating_duration_since(tokio::time::Instant::now()),
+            async {
             let event = connection.next_event().await?;
             ensure!(
                 event == ConnectionEvent::HeartbeatConfirmed,
@@ -57,12 +61,11 @@ pub(crate) async fn run(
                     }
                 }
             }
+            },
+        ) => match outcome {
+            Ok(result) => result,
+            Err(_) => Err(anyhow!("Rithmic front-month request timed out")),
         },
-    )
-    .await
-    {
-        Ok(result) => result,
-        Err(_) => Err(anyhow!("Rithmic front-month request timed out")),
     };
     connection.close(transport::LOGOUT_BUDGET).await;
     result
@@ -75,10 +78,10 @@ mod tests {
     #[tokio::test]
     async fn preflight_rejects_unsafe_or_incomplete_requests_before_credentials() {
         for result in [
-            run("profile", "NQ", "CME", false, Duration::from_secs(1)).await,
-            run("profile", "NQ", "CME", true, Duration::ZERO).await,
-            run("profile", "", "CME", true, Duration::from_secs(1)).await,
-            run("profile", "NQ", "", true, Duration::from_secs(1)).await,
+            run("profile", "NQ", "CME", false, Duration::from_secs(1), None).await,
+            run("profile", "NQ", "CME", true, Duration::ZERO, None).await,
+            run("profile", "", "CME", true, Duration::from_secs(1), None).await,
+            run("profile", "NQ", "", true, Duration::from_secs(1), None).await,
         ] {
             assert!(result.is_err());
         }

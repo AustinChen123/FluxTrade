@@ -660,6 +660,7 @@ callpoint_pair!(
             1_767_225_600_000,
             1_767_226_200_000,
             None,
+            None,
         )
         .await
         .map(|_| ())
@@ -930,6 +931,7 @@ callpoint_pair!(
             "CME",
             true,
             std::time::Duration::from_secs(3),
+            None,
         )
         .await
         .map(|_| ())

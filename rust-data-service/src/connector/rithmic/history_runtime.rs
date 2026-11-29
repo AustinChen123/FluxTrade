@@ -28,6 +28,7 @@ const MAX_SOURCE_CONTRACT_CHARS: usize = 64;
 const MAX_HISTORY_RANGE_MS: i64 = 7 * 24 * 60 * MINUTE_MS;
 static PARTIAL_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run(
     profile: &str,
     product_id: &str,
@@ -36,6 +37,7 @@ pub(crate) async fn run(
     start_ms: i64,
     end_ms: i64,
     derive_timeframe: Option<&str>,
+    stop: Option<tokio::sync::watch::Receiver<bool>>,
 ) -> Result<usize> {
     if let Some(target_timeframe) = derive_timeframe {
         derived_target_millis(target_timeframe)?;
@@ -48,6 +50,7 @@ pub(crate) async fn run(
         start_ms,
         end_ms,
         Utc::now().timestamp_millis(),
+        stop,
     )
     .await?;
     let mut candles = batch.candles.clone();
@@ -61,6 +64,7 @@ pub(crate) async fn run(
 #[path = "history_runtime/logout_tests.rs"]
 mod logout_tests;
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn export_csv(
     profile: &str,
     product_id: &str,
@@ -69,6 +73,7 @@ pub(crate) async fn export_csv(
     start_ms: i64,
     end_ms: i64,
     output: &Path,
+    stop: Option<tokio::sync::watch::Receiver<bool>>,
 ) -> Result<usize> {
     preflight_csv_export(symbol, output)?;
     let candles = load_closed(
@@ -79,12 +84,14 @@ pub(crate) async fn export_csv(
         start_ms,
         end_ms,
         Utc::now().timestamp_millis(),
+        stop,
     )
     .await?;
     persist_csv_exact(&candles, symbol, output)?;
     Ok(candles.len())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn load_closed(
     profile: &str,
     product_id: &str,
@@ -93,6 +100,7 @@ async fn load_closed(
     start_ms: i64,
     end_ms: i64,
     now_ms: i64,
+    stop: Option<tokio::sync::watch::Receiver<bool>>,
 ) -> Result<ClosedHistoryBatch> {
     validate_product_id(product_id)?;
     ensure!(
@@ -108,6 +116,7 @@ async fn load_closed(
         symbol,
         window,
         DOWNLOAD_TIMEOUT,
+        stop,
     )
     .await?;
     ClosedHistoryBatch::new(bars, product_id, window)
@@ -120,6 +129,7 @@ async fn download(
     symbol: &str,
     window: ClosedHistoryWindow,
     wait: Duration,
+    mut stop: Option<tokio::sync::watch::Receiver<bool>>,
 ) -> Result<Vec<Candlestick>> {
     let deadline = tokio::time::Instant::now() + wait;
     let mut connection = tokio::time::timeout(
@@ -128,9 +138,12 @@ async fn download(
     )
     .await
     .context("Rithmic history download timed out")??;
-    let result = match tokio::time::timeout(
-        deadline.saturating_duration_since(tokio::time::Instant::now()),
-        async {
+    let result = tokio::select! {
+        biased;
+        () = transport::stop_changed(&mut stop) => Err(anyhow!("Rithmic one-shot interrupted by shutdown signal")),
+        outcome = tokio::time::timeout(
+            deadline.saturating_duration_since(tokio::time::Instant::now()),
+            async {
             let mut decoder =
                 HistoryPageDecoder::new(REQUEST_KEY, exchange, symbol, window.finish_index)?;
             let mut next_start = Some(window.start_index);
@@ -189,12 +202,11 @@ async fn download(
             }
 
             Ok(bars)
+            },
+        ) => match outcome {
+            Ok(result) => result,
+            Err(_) => Err(anyhow!("Rithmic history download timed out")),
         },
-    )
-    .await
-    {
-        Ok(result) => result,
-        Err(_) => Err(anyhow!("Rithmic history download timed out")),
     };
     connection.close(transport::LOGOUT_BUDGET).await;
     result
@@ -818,6 +830,7 @@ mod tests {
             0,
             60_000,
             Some("2m"),
+            None,
         )
         .await
         .unwrap_err();
@@ -967,9 +980,18 @@ mod tests {
         let output = directory.join("history.csv");
         fs::write(&output, b"existing").unwrap();
 
-        let error = export_csv("", "RITHMIC:NQ-202609", "CME", "NQU6", 0, 60_000, &output)
-            .await
-            .unwrap_err();
+        let error = export_csv(
+            "",
+            "RITHMIC:NQ-202609",
+            "CME",
+            "NQU6",
+            0,
+            60_000,
+            &output,
+            None,
+        )
+        .await
+        .unwrap_err();
         assert!(error.to_string().contains("output already exists"));
 
         fs::remove_file(output).unwrap();

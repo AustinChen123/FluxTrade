@@ -939,7 +939,7 @@ async fn wait_for_stop<F: std::future::Future>(
     }
 }
 
-async fn stop_changed(stop: &mut Option<tokio::sync::watch::Receiver<bool>>) {
+pub(super) async fn stop_changed(stop: &mut Option<tokio::sync::watch::Receiver<bool>>) {
     if let Some(receiver) = stop.as_mut() {
         let _ = receiver.wait_for(|stopped| *stopped).await;
     } else {

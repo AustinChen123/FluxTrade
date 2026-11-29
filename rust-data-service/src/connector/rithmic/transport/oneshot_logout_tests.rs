@@ -60,12 +60,17 @@ async fn scripted_run(
         });
         let started = Instant::now();
         let result = match tool {
-            Tool::FrontMonth => {
-                super::super::front_month_runtime::run(&profile.profile, "NQ", "CME", true, wait)
-                    .await
-                    .map(ResultKind::Front)
-                    .map_err(|error| error.to_string())
-            }
+            Tool::FrontMonth => super::super::front_month_runtime::run(
+                &profile.profile,
+                "NQ",
+                "CME",
+                true,
+                wait,
+                None,
+            )
+            .await
+            .map(ResultKind::Front)
+            .map_err(|error| error.to_string()),
             Tool::LastTrade => {
                 super::super::last_trade_snapshot::run(&profile.profile, "CME", "NQU6", wait)
                     .await
@@ -79,6 +84,101 @@ async fn scripted_run(
     })
     .await
     .unwrap()
+}
+
+#[tokio::test]
+async fn front_month_stop_while_waiting_logs_out_then_closes() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let profile = config::TestProfile::for_loopback(listener.local_addr().unwrap());
+        let (requested_tx, requested_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let mut socket = serve_handshake(&listener, 60.0).await;
+            send_heartbeat_response(&mut socket).await;
+            assert_template(socket.next().await.unwrap().unwrap(), 113);
+            requested_tx.send(()).unwrap();
+            finish_logout(&mut socket).await;
+        });
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(async move {
+            super::super::front_month_runtime::run(
+                &profile.profile,
+                "NQ",
+                "CME",
+                true,
+                Duration::from_secs(60),
+                Some(rx),
+            )
+            .await
+        });
+        requested_rx.await.unwrap();
+        let stopped_at = Instant::now();
+        tx.send(true).unwrap();
+        assert!(task
+            .await
+            .unwrap()
+            .unwrap_err()
+            .to_string()
+            .contains("interrupted by shutdown signal"));
+        assert!(stopped_at.elapsed() <= super::LOGOUT_BUDGET + Duration::from_secs(1));
+        server.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn front_month_stop_set_before_connect_sends_no_request() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let profile = config::TestProfile::for_loopback(listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let mut socket = serve_handshake(&listener, 60.0).await;
+            finish_logout(&mut socket).await;
+        });
+        let (tx, rx) = tokio::sync::watch::channel(true);
+        drop(tx);
+        let error = super::super::front_month_runtime::run(
+            &profile.profile,
+            "NQ",
+            "CME",
+            true,
+            Duration::from_secs(60),
+            Some(rx),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("interrupted by shutdown signal"));
+        server.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+async fn finish_logout(socket: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>) {
+    let message = socket.next().await.unwrap().unwrap();
+    assert_template(message.clone(), 12);
+    let Message::Binary(bytes) = message else {
+        panic!("expected logout request")
+    };
+    let logout: protocol::RequestLogout = codec::decode(&bytes).unwrap();
+    assert_eq!(logout.template_id, 12);
+    socket
+        .send(Message::Binary(
+            codec::encode(&protocol::ResponseLogout {
+                template_id: 13,
+                rp_code: vec!["0".into()],
+                ..Default::default()
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    match socket.next().await.unwrap().unwrap() {
+        Message::Close(frame) => assert_eq!(u16::from(frame.unwrap().code), 1000),
+        message => panic!("expected normal close, got {message:?}"),
+    }
 }
 
 enum ResultKind {
