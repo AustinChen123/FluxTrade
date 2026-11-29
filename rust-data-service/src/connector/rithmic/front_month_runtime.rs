@@ -3,7 +3,7 @@ use super::{
     session::Plant,
     transport::{self, ConnectionEvent},
 };
-use anyhow::{ensure, Context, Result};
+use anyhow::{anyhow, ensure, Context, Result};
 use std::time::Duration;
 
 const REQUEST_KEY: &str = "front-month";
@@ -27,32 +27,45 @@ pub(crate) async fn run(
     let request = front_month::request(REQUEST_KEY, root_symbol, exchange)?;
     let runtime = config::load(profile, Plant::Ticker)?;
 
-    tokio::time::timeout(wait, async {
-        let mut connection =
-            transport::connect(&runtime.url, runtime.login, RESPONSE_TIMEOUT).await?;
-        let event = connection.next_event().await?;
-        ensure!(
-            event == ConnectionEvent::HeartbeatConfirmed,
-            "Rithmic TICKER payload arrived before heartbeat confirmation"
-        );
-        connection.send_payload(request).await?;
+    let deadline = tokio::time::Instant::now() + wait;
+    let mut connection = tokio::time::timeout(
+        wait,
+        transport::connect(&runtime.url, runtime.login, RESPONSE_TIMEOUT),
+    )
+    .await
+    .context("Rithmic front-month request timed out")??;
+    let result = match tokio::time::timeout(
+        deadline.saturating_duration_since(tokio::time::Instant::now()),
+        async {
+            let event = connection.next_event().await?;
+            ensure!(
+                event == ConnectionEvent::HeartbeatConfirmed,
+                "Rithmic TICKER payload arrived before heartbeat confirmation"
+            );
+            connection.send_payload(request).await?;
 
-        loop {
-            match connection.next_event().await? {
-                ConnectionEvent::HeartbeatConfirmed => {}
-                ConnectionEvent::Payload(payload) => {
-                    return front_month::decode_response(
-                        &payload,
-                        REQUEST_KEY,
-                        root_symbol,
-                        exchange,
-                    );
+            loop {
+                match connection.next_event().await? {
+                    ConnectionEvent::HeartbeatConfirmed => {}
+                    ConnectionEvent::Payload(payload) => {
+                        return front_month::decode_response(
+                            &payload,
+                            REQUEST_KEY,
+                            root_symbol,
+                            exchange,
+                        );
+                    }
                 }
             }
-        }
-    })
+        },
+    )
     .await
-    .context("Rithmic front-month request timed out")?
+    {
+        Ok(result) => result,
+        Err(_) => Err(anyhow!("Rithmic front-month request timed out")),
+    };
+    connection.close(transport::LOGOUT_BUDGET).await;
+    result
 }
 
 #[cfg(test)]

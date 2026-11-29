@@ -4,7 +4,7 @@ use super::{
     session::Plant,
     transport::{self, ConnectionEvent},
 };
-use anyhow::{ensure, Context, Result};
+use anyhow::{anyhow, ensure, Context, Result};
 use std::time::Duration;
 
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -22,29 +22,42 @@ pub(crate) async fn run(
     let request = market::last_trade_request(exchange, symbol, SubscriptionAction::Subscribe)?;
     let runtime = config::load(profile, Plant::Ticker)?;
 
-    tokio::time::timeout(wait, async {
-        let mut connection =
-            transport::connect(&runtime.url, runtime.login, RESPONSE_TIMEOUT).await?;
-        wait_for_heartbeat(&mut connection).await?;
-        connection.send_payload(request).await?;
+    let deadline = tokio::time::Instant::now() + wait;
+    let mut connection = tokio::time::timeout(
+        wait,
+        transport::connect(&runtime.url, runtime.login, RESPONSE_TIMEOUT),
+    )
+    .await
+    .context("Rithmic LastTrade snapshot timed out")??;
+    let result = match tokio::time::timeout(
+        deadline.saturating_duration_since(tokio::time::Instant::now()),
+        async {
+            wait_for_heartbeat(&mut connection).await?;
+            connection.send_payload(request).await?;
 
-        loop {
-            match connection.next_event().await? {
-                ConnectionEvent::HeartbeatConfirmed => {}
-                ConnectionEvent::Payload(payload) => {
-                    if let Some(trade) = accept_event(
-                        market::decode_market_data_event(&payload)?,
-                        exchange,
-                        symbol,
-                    )? {
-                        return Ok(trade);
+            loop {
+                match connection.next_event().await? {
+                    ConnectionEvent::HeartbeatConfirmed => {}
+                    ConnectionEvent::Payload(payload) => {
+                        if let Some(trade) = accept_event(
+                            market::decode_market_data_event(&payload)?,
+                            exchange,
+                            symbol,
+                        )? {
+                            return Ok(trade);
+                        }
                     }
                 }
             }
-        }
-    })
+        },
+    )
     .await
-    .context("Rithmic LastTrade snapshot timed out")?
+    {
+        Ok(result) => result,
+        Err(_) => Err(anyhow!("Rithmic LastTrade snapshot timed out")),
+    };
+    connection.close(transport::LOGOUT_BUDGET).await;
+    result
 }
 
 async fn wait_for_heartbeat(connection: &mut transport::RithmicConnection) -> Result<()> {

@@ -478,7 +478,6 @@ pub(crate) struct RithmicConnection {
 }
 
 impl RithmicConnection {
-    #[allow(dead_code)] // R2b+ wire the callers
     pub(crate) async fn close(mut self, budget: Duration) -> bool {
         let budget = budget.min(LOGOUT_BUDGET);
         let deadline = deadline_after(budget).unwrap_or_else(|_| Instant::now());
@@ -1486,6 +1485,9 @@ mod login_ledger_tests;
 #[cfg(test)]
 #[path = "transport/logout_tests.rs"]
 mod logout_tests;
+#[cfg(test)]
+#[path = "transport/oneshot_logout_tests.rs"]
+mod oneshot_logout_tests;
 
 #[cfg(test)]
 pub(crate) mod tests {
