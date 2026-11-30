@@ -1,11 +1,12 @@
 //! Cross-process admission registry for Rithmic sessions.
 use rustix::fs::{flock, FlockOperation};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 impl std::fmt::Display for Refusal {
@@ -41,6 +42,8 @@ fn plant_cap(plant: &str) -> Option<usize> {
 /// RITHMIC_SESSION_PLAN.md:117, 130-134: conservative ended-session holdoff.
 const RESIDUAL_WINDOW_MS: i64 = 15 * 60 * 1000;
 const DROP_LOCK_BUDGET: std::time::Duration = std::time::Duration::from_millis(100);
+const LOCK_BUSY: &str = "registry lock busy";
+static SHARED: LazyLock<Mutex<HashMap<PathBuf, Registry>>> = LazyLock::new(Default::default);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct SessionKey {
@@ -84,6 +87,7 @@ struct Inner {
     next_id: Mutex<u64>,
     pending: Mutex<Vec<PendingEnd>>,
     clock: Arc<dyn Fn() -> i64 + Send + Sync>,
+    retry_pending: bool,
 }
 
 impl Drop for Inner {
@@ -115,11 +119,39 @@ struct PendingEnd {
 }
 
 impl Registry {
+    /// One Registry per directory per process, so pending ends and the alive file outlive each connection.
+    pub(crate) fn shared(dir: impl AsRef<Path>) -> Result<Self, Refusal> {
+        // Build the finisher here so Reservation::drop on a close path never builds or waits for it.
+        let _ = super::logout_finisher::global();
+        let dir = dir.as_ref();
+        let mut shared = SHARED
+            .lock()
+            .map_err(|_| unavailable("shared registries are unavailable"))?;
+        shared.retain(|_, registry| registry.alive_path().exists());
+        if let Some(registry) = shared.get(dir) {
+            return Ok(registry.clone());
+        }
+        let registry = Self::open_with(
+            dir,
+            Arc::new(|| chrono::Utc::now().timestamp_millis()),
+            true,
+        )?;
+        shared.insert(dir.to_owned(), registry.clone());
+        Ok(registry)
+    }
+
     pub(crate) fn open(
         dir: impl AsRef<Path>,
         clock: Arc<dyn Fn() -> i64 + Send + Sync>,
     ) -> Result<Self, Refusal> {
-        let dir = dir.as_ref();
+        Self::open_with(dir.as_ref(), clock, false)
+    }
+
+    fn open_with(
+        dir: &Path,
+        clock: Arc<dyn Fn() -> i64 + Send + Sync>,
+        retry_pending: bool,
+    ) -> Result<Self, Refusal> {
         if !dir.is_absolute() {
             return Err(unavailable("registry path is not absolute"));
         }
@@ -147,6 +179,7 @@ impl Registry {
             next_id: Mutex::new(0),
             pending: Mutex::new(Vec::new()),
             clock,
+            retry_pending,
         }));
         registry.with_state(|_, _| Ok(()))?;
         Ok(registry)
@@ -304,6 +337,83 @@ impl Drop for Reservation {
                 ended_ms,
             });
         }
+        if self.registry.0.retry_pending {
+            spawn_pending_retry(self.registry.clone());
+        }
+    }
+}
+
+impl Registry {
+    fn alive_path(&self) -> PathBuf {
+        self.0
+            .dir
+            .join("alive")
+            .join(format!("{}.lock", self.0.owner_name))
+    }
+}
+
+/// Retry every DROP_LOCK_BUDGET on the logout finisher so other processes stop counting the entry as live.
+fn spawn_pending_retry(registry: Registry) {
+    let Some(finisher) = super::logout_finisher::global() else {
+        return; // pending then waits for this registry's next operation
+    };
+    finisher.spawn_tracked(async move {
+        loop {
+            tokio::time::sleep(DROP_LOCK_BUDGET).await;
+            if !retry_once(&registry) {
+                return;
+            }
+        }
+    });
+}
+
+/// One attempt; false = stop. A busy lock never stops it: its holder may have taken pending and may restore it.
+/// Unavailable registry or alive file gone: stop, pending waits for this registry's next operation.
+fn retry_once(registry: &Registry) -> bool {
+    if !registry.alive_path().exists() {
+        return false;
+    }
+    match apply_pending_now(registry) {
+        Ok(()) => registry
+            .0
+            .pending
+            .lock()
+            .map(|pending| !pending.is_empty())
+            .unwrap_or(false),
+        Err(error) => error == unavailable(LOCK_BUSY),
+    }
+}
+
+fn apply_pending_now(registry: &Registry) -> Result<(), Refusal> {
+    let _lock = try_lock_registry(registry)?;
+    let mut state = read_state(&registry.0.dir)?;
+    let pending = apply_pending(&registry.0, &mut state)?;
+    if let Err(error) = persist(&registry.0.dir, &state) {
+        restore_pending(&registry.0, pending)?;
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn try_lock_registry(registry: &Registry) -> Result<File, Refusal> {
+    let lock_path = registry.0.dir.join("registry.lock");
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .map_err(|_| unavailable("cannot open registry lock"))?;
+    check_private(&registry.0.dir)?;
+    check_private(&lock_path)?;
+    flock(&lock, FlockOperation::NonBlockingLockExclusive).map_err(lock_refusal)?;
+    Ok(lock)
+}
+
+/// Only contention is "busy"; any other flock failure stops the retry with pending kept.
+fn lock_refusal(error: rustix::io::Errno) -> Refusal {
+    if error == rustix::io::Errno::AGAIN {
+        unavailable(LOCK_BUSY)
+    } else {
+        unavailable("cannot lock registry")
     }
 }
 
@@ -313,16 +423,7 @@ fn finish_reservation(
     residual: bool,
     ended_ms: i64,
 ) -> Result<(), Refusal> {
-    let lock_path = registry.0.dir.join("registry.lock");
-    let lock = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&lock_path)
-        .map_err(|_| unavailable("cannot open registry lock"))?;
-    check_private(&registry.0.dir)?;
-    check_private(&lock_path)?;
-    flock(&lock, FlockOperation::NonBlockingLockExclusive)
-        .map_err(|_| unavailable("registry lock busy"))?;
+    let _lock = try_lock_registry(registry)?;
     let mut state = read_state(&registry.0.dir)?;
     if residual {
         if let Some(entry) = state
@@ -572,6 +673,216 @@ mod tests {
             plant: plant.into(),
             profile: profile.into(),
         }
+    }
+
+    #[test]
+    fn shared_returns_one_registry_per_directory() {
+        let temp = directory();
+        let dir = temp.path().join("registry");
+        let a = Registry::shared(&dir).unwrap();
+        let b = Registry::shared(&dir).unwrap();
+        assert!(Arc::ptr_eq(&a.0, &b.0));
+        assert_eq!(fs::read_dir(dir.join("alive")).unwrap().count(), 1);
+        let c = Registry::shared(temp.path().join("other")).unwrap();
+        assert!(!Arc::ptr_eq(&a.0, &c.0));
+    }
+
+    #[test]
+    fn shared_reopens_when_its_alive_file_is_gone() {
+        let temp = directory();
+        let dir = temp.path().join("registry");
+        let a = Registry::shared(&dir).unwrap();
+        fs::remove_file(a.alive_path()).unwrap();
+        let b = Registry::shared(&dir).unwrap();
+        assert!(!Arc::ptr_eq(&a.0, &b.0));
+        assert_ne!(b.0.owner_name, a.0.owner_name);
+        assert!(b.alive_path().exists());
+    }
+
+    #[test]
+    fn shared_pending_end_applies_without_another_operation() {
+        for logged_out in [true, false] {
+            let temp = directory();
+            let dir = temp.path().join("registry");
+            let registry = Registry::shared(&dir).unwrap();
+            let mut reservation = registry.reserve(&key_for("gb", "order")).unwrap();
+            reservation.mark_login_sent().unwrap();
+            if logged_out {
+                reservation.mark_logged_out();
+            }
+            drop(registry);
+            let lock_path = dir.join("registry.lock");
+            let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+            let (dropped_tx, dropped_rx) = std::sync::mpsc::channel();
+            let holder = std::thread::spawn(move || {
+                let lock = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(lock_path)
+                    .unwrap();
+                flock(&lock, FlockOperation::LockExclusive).unwrap();
+                locked_tx.send(()).unwrap();
+                dropped_rx
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(350));
+                flock(&lock, FlockOperation::Unlock).unwrap();
+            });
+            locked_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            let before = chrono::Utc::now().timestamp_millis();
+            let started = Instant::now();
+            drop(reservation);
+            assert!(started.elapsed() < std::time::Duration::from_millis(200));
+            let after = chrono::Utc::now().timestamp_millis();
+            let initial = read_state(&dir).unwrap();
+            assert!(initial
+                .entries
+                .iter()
+                .any(|e| e.profile == "gb" && e.state == "login_sent"));
+            dropped_tx.send(()).unwrap();
+            let deadline = Instant::now() + std::time::Duration::from_secs(3);
+            let mut applied = false;
+            while Instant::now() < deadline {
+                let state = read_state(&dir).unwrap();
+                applied = if logged_out {
+                    !state.entries.iter().any(|e| e.profile == "gb")
+                } else {
+                    state.entries.iter().any(|e| {
+                        e.profile == "gb"
+                            && e.state == "ended"
+                            && e.ended_ms.is_some_and(|t| before <= t && t <= after)
+                    })
+                };
+                if applied {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            assert!(
+                applied,
+                "pending end was not retried without a Registry operation"
+            );
+            holder.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn retry_once_keeps_retrying_while_an_operation_holds_taken_pending() {
+        let (_temp, registry, _) = fixture();
+        let mut reservation = registry.reserve(&key_for("r1", "order")).unwrap();
+        reservation.mark_login_sent().unwrap();
+        let end = PendingEnd {
+            id: reservation.id.clone(),
+            residual: false,
+            ended_ms: NOW,
+        };
+        std::mem::forget(reservation);
+
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(registry.0.dir.join("registry.lock"))
+            .unwrap();
+        flock(&lock, FlockOperation::LockExclusive).unwrap();
+        assert!(retry_once(&registry));
+        registry.0.pending.lock().unwrap().push(end.clone());
+        flock(&lock, FlockOperation::Unlock).unwrap();
+
+        assert!(!retry_once(&registry));
+        assert!(registry.0.pending.lock().unwrap().is_empty());
+        assert!(!read_state(&registry.0.dir)
+            .unwrap()
+            .entries
+            .iter()
+            .any(|entry| entry.id == end.id));
+    }
+
+    #[test]
+    fn retry_once_stops_on_an_unavailable_registry_and_keeps_pending() {
+        let (_temp, registry, _) = fixture();
+        registry.0.pending.lock().unwrap().push(PendingEnd {
+            id: "x".into(),
+            residual: false,
+            ended_ms: NOW,
+        });
+        fs::write(registry.0.dir.join("sessions.json"), b"{").unwrap();
+
+        assert!(!retry_once(&registry));
+        assert_eq!(registry.0.pending.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn retry_once_stops_when_its_alive_file_is_gone() {
+        let (_temp, registry, _) = fixture();
+        registry.0.pending.lock().unwrap().push(PendingEnd {
+            id: "x".into(),
+            residual: false,
+            ended_ms: NOW,
+        });
+        fs::remove_file(registry.alive_path()).unwrap();
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(registry.0.dir.join("registry.lock"))
+            .unwrap();
+        flock(&lock, FlockOperation::LockExclusive).unwrap();
+
+        assert!(!retry_once(&registry));
+        assert_eq!(registry.0.pending.lock().unwrap().len(), 1);
+        flock(&lock, FlockOperation::Unlock).unwrap();
+    }
+
+    #[test]
+    fn lock_refusal_marks_only_contention_as_busy() {
+        assert_eq!(
+            lock_refusal(rustix::io::Errno::AGAIN),
+            unavailable(LOCK_BUSY)
+        );
+        assert_eq!(
+            lock_refusal(rustix::io::Errno::NOLCK),
+            unavailable("cannot lock registry")
+        );
+    }
+
+    #[test]
+    fn opened_registry_does_not_retry_pending_ends() {
+        let (temp, registry, _) = fixture();
+        let dir = temp.path().join("registry");
+        let mut reservation = registry.reserve(&key_for("no-retry", "order")).unwrap();
+        reservation.mark_login_sent().unwrap();
+        reservation.mark_logged_out();
+        let lock_path = dir.join("registry.lock");
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let lock = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(lock_path)
+                .unwrap();
+            flock(&lock, FlockOperation::LockExclusive).unwrap();
+            locked_tx.send(()).unwrap();
+            release_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            flock(&lock, FlockOperation::Unlock).unwrap();
+        });
+        locked_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        drop(reservation);
+        assert_eq!(registry.0.pending.lock().unwrap().len(), 1);
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        assert_eq!(registry.0.pending.lock().unwrap().len(), 1);
+        assert!(read_state(&dir)
+            .unwrap()
+            .entries
+            .iter()
+            .any(|e| e.profile == "no-retry" && e.state == "login_sent"));
     }
 
     fn refusal(result: Result<Reservation, Refusal>) -> Refusal {

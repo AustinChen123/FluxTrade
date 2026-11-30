@@ -1212,13 +1212,12 @@ fn session_reservation_target(
             ConnectPhase::DiscoveryWebsocket,
         ));
     };
-    let registry =
-        Registry::open(dir, Arc::new(|| Utc::now().timestamp_millis())).map_err(|refusal| {
-            mark_connect_phase(
-                anyhow::Error::new(refusal),
-                ConnectPhase::DiscoveryWebsocket,
-            )
-        })?;
+    let registry = Registry::shared(dir).map_err(|refusal| {
+        mark_connect_phase(
+            anyhow::Error::new(refusal),
+            ConnectPhase::DiscoveryWebsocket,
+        )
+    })?;
     registry.reserve(&key).map_err(|refusal| {
         mark_connect_phase(
             anyhow::Error::new(refusal),

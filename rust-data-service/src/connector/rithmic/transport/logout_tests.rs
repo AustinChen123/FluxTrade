@@ -188,6 +188,68 @@ async fn close_sends_logout_then_normal_close_and_frees_slot() {
 }
 
 #[tokio::test]
+async fn confirmed_logout_end_survives_the_connection_and_registry_under_lock_contention() {
+    bounded(async {
+        fixture_vars!(listener, url, login, key, registry, _keep);
+        let dir = login.session_registry().unwrap().0.to_path_buf();
+        let server = tokio::spawn(async move {
+            let mut ws = serve_handshake(&listener, 30.0).await;
+            assert_template(ws.next().await.unwrap().unwrap(), 12);
+            reply_logout(&mut ws, &["0"]).await;
+            assert_close(ws.next().await.unwrap().unwrap());
+        });
+        let connection = connect_fixture(&url, login).await;
+        let lock_path = dir.join("registry.lock");
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (dropped_tx, dropped_rx) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let lock = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(lock_path)
+                .unwrap();
+            rustix::fs::flock(&lock, rustix::fs::FlockOperation::LockExclusive).unwrap();
+            locked_tx.send(()).unwrap();
+            dropped_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            std::thread::sleep(Duration::from_millis(350));
+            rustix::fs::flock(&lock, rustix::fs::FlockOperation::Unlock).unwrap();
+        });
+        locked_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(connection.close(LOGOUT_BUDGET).await);
+        let sessions: Value =
+            serde_json::from_slice(&std::fs::read(dir.join("sessions.json")).unwrap()).unwrap();
+        assert!(sessions["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["profile"] == key.profile));
+        dropped_tx.send(()).unwrap();
+        server.await.unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let sessions: Value =
+                serde_json::from_slice(&std::fs::read(dir.join("sessions.json")).unwrap()).unwrap();
+            if !sessions["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| entry["profile"] == key.profile)
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "confirmed logout pending end was not applied"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        holder.join().unwrap();
+        let _same = registry.reserve(&key).unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn close_without_logout_response_times_out_and_keeps_residual() {
     bounded(async {
         fixture_vars!(listener, url, login, key, registry, path, _keep);
