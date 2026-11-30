@@ -1,5 +1,6 @@
 use super::{
     ledger::{AccountIdentity, OrderSnapshot, UserType},
+    logout_finisher,
     order::{self, TradeRoute},
     order_command::{BracketOrder, ExitPosition, NewOrder, OrderAck, ProtectionModification},
     order_dispatch::{begin_command, reject_command, Command, Reply},
@@ -84,11 +85,9 @@ impl OrderRuntimeHandle {
         let generation = Arc::new(AtomicU64::new(0));
         let thread_generation = Arc::clone(&generation);
         let (thread, done) = spawn_runtime_thread(move || {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build();
-            match runtime {
-                Ok(runtime) => runtime.block_on(run(
+            let build_error = ready_tx.clone();
+            let task = |finisher| {
+                run(
                     profile,
                     account_id,
                     _lease,
@@ -97,9 +96,21 @@ impl OrderRuntimeHandle {
                     thread_connected,
                     thread_generation,
                     ready_tx,
-                )),
+                    finisher,
+                )
+            };
+            // Sockets bind to the runtime that creates them, so a handed-off logout can finish there.
+            if let Some(finisher) = logout_finisher::global() {
+                finisher.handle().block_on(task(Some(finisher)));
+                return;
+            }
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build();
+            match runtime {
+                Ok(runtime) => runtime.block_on(task(None)),
                 Err(error) => {
-                    let _ = ready_tx.send(Err(error.into()));
+                    let _ = build_error.send(Err(error.into()));
                 }
             }
         })
@@ -243,6 +254,7 @@ async fn run(
     connected: Arc<AtomicBool>,
     generation: Arc<AtomicU64>,
     ready: Reply<()>,
+    finisher: Option<&'static logout_finisher::Finisher>,
 ) {
     run_with_connector(
         _lease,
@@ -251,6 +263,7 @@ async fn run(
         connected,
         generation,
         ready,
+        finisher,
         move || {
             let profile = profile.clone();
             let account_id = account_id.clone();
@@ -269,6 +282,7 @@ async fn run_with_connector<C, F, N>(
     connected: Arc<AtomicBool>,
     generation: Arc<AtomicU64>,
     ready: Reply<()>,
+    finisher: Option<&'static logout_finisher::Finisher>,
     mut connect: C,
     maintenance_now: N,
 ) where
@@ -329,6 +343,18 @@ async fn run_with_connector<C, F, N>(
                 )
                 .await;
                 connected.store(false, Ordering::Release);
+                if matches!(connected_exit, ConnectedExit::Shutdown) {
+                    // G-1: the finisher waits for ResponseLogout, so the lease is released now.
+                    let logging_out = connection.send_logout(transport::LOGOUT_BUDGET).await;
+                    if let Some(finisher) = finisher {
+                        finisher.spawn_tracked(async move {
+                            logging_out.finish().await;
+                        });
+                    } else {
+                        logging_out.finish().await;
+                    }
+                    return;
+                }
                 connection.close(transport::LOGOUT_BUDGET).await;
                 match connected_exit {
                     ConnectedExit::Shutdown => {
@@ -684,6 +710,7 @@ mod tests {
             Arc::clone(&connected),
             Arc::clone(&generation),
             ready_tx,
+            None,
             move || {
                 runtime_calls.fetch_add(1, Ordering::SeqCst);
                 async {
@@ -822,6 +849,7 @@ mod tests {
             Arc::clone(&connected),
             generation,
             ready_tx,
+            None,
             {
                 let url = url.clone();
                 let login = login.clone();
@@ -918,6 +946,7 @@ mod tests {
             Arc::clone(&connected),
             Arc::clone(&generation),
             ready_tx,
+            None,
             move || {
                 runtime_calls.fetch_add(1, Ordering::SeqCst);
                 async {
@@ -970,6 +999,7 @@ mod tests {
             Arc::clone(&connected),
             Arc::clone(&generation),
             ready_tx,
+            None,
             move || {
                 runtime_calls.fetch_add(1, Ordering::SeqCst);
                 async {
@@ -1041,6 +1071,7 @@ mod tests {
             Arc::clone(&connected),
             Arc::clone(&generation),
             ready_tx,
+            None,
             move || {
                 let runtime = RuntimeConfig {
                     url: url.clone(),
@@ -1138,6 +1169,7 @@ mod tests {
             Arc::clone(&connected),
             runtime_generation,
             ready_tx,
+            None,
             move || {
                 let runtime = RuntimeConfig {
                     url: url.clone(),
@@ -1245,6 +1277,7 @@ mod tests {
             Arc::clone(&connected),
             runtime_generation,
             ready_tx,
+            None,
             move || {
                 let runtime = RuntimeConfig {
                     url: url.clone(),
@@ -1841,6 +1874,7 @@ mod tests {
             Arc::clone(&connected),
             runtime_generation,
             ready_tx,
+            None,
             move || {
                 let capture_for_attempt = capture_for_connect.clone();
                 let runtime = RuntimeConfig {

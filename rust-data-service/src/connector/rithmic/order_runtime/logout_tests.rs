@@ -55,6 +55,7 @@ fn start_runtime(
         Arc::clone(&connected),
         generation,
         ready_tx,
+        None,
         move || {
             let runtime = RuntimeConfig {
                 url: url.clone(),
@@ -168,6 +169,7 @@ async fn order_runtime_drop_in_async_context_logs_out_within_bound() {
                 thread_connected,
                 thread_generation,
                 ready_tx,
+                None,
                 move || {
                     let runtime = RuntimeConfig {
                         url: url.clone(),
@@ -329,6 +331,81 @@ async fn order_runtime_forced_logout_closes_without_logout_request() {
             .await
             .unwrap()
             .unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_hands_the_logout_to_the_finisher_and_frees_the_lease_first() {
+    timeout(Duration::from_secs(15), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let (got12_tx, got12_rx) = tokio::sync::oneshot::channel();
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let mut socket = serve_order_startup(&listener).await;
+            assert_logout_request(
+                timeout(Duration::from_secs(2), socket.next())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap(),
+            );
+            got12_tx.send(()).unwrap();
+            reply_rx.await.unwrap();
+            reply_logout(&mut socket).await;
+            assert_normal_close(
+                timeout(Duration::from_secs(2), socket.next())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap(),
+            );
+        });
+        let finisher = logout_finisher::global().unwrap();
+        let (command_tx, command_rx) = mpsc::channel(1);
+        let (event_tx, _event_rx) = std_mpsc::channel();
+        let (ready_tx, ready_rx) = std_mpsc::sync_channel(1);
+        let (done_tx, done_rx) = std_mpsc::channel();
+        let lease = ProfileLease::acquire("order-logout-handoff-loopback").unwrap();
+        let login = login_parameters();
+        let thread = std::thread::spawn(move || {
+            finisher.handle().block_on(run_with_connector(
+                lease,
+                command_rx,
+                event_tx,
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(AtomicU64::new(0)),
+                ready_tx,
+                Some(finisher),
+                move || {
+                    let runtime = RuntimeConfig {
+                        url: url.clone(),
+                        login: login.clone(),
+                    };
+                    async move { connect_and_prepare_runtime(runtime, Some("ACCOUNT")).await }
+                },
+                outside_maintenance,
+            ));
+            done_tx.send(()).unwrap();
+        });
+        ready_rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .unwrap();
+        command_tx.send(Command::Shutdown).await.unwrap();
+        got12_rx.await.unwrap();
+        done_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("the runtime returns before ResponseLogout");
+        drop(
+            ProfileLease::acquire("order-logout-handoff-loopback")
+                .expect("the lease is released before ResponseLogout"),
+        );
+        reply_tx.send(()).unwrap();
+        server.await.unwrap();
+        thread.join().unwrap();
     })
     .await
     .unwrap();
