@@ -56,6 +56,9 @@ pub(crate) mod order_runtime;
 
 mod profile_lock;
 
+#[allow(dead_code)] // first production caller: R2g2
+pub(crate) mod logout_finisher;
+
 pub(crate) mod live;
 
 #[allow(dead_code)]

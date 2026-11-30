@@ -80,6 +80,10 @@ pub(crate) mod market;
 #[path = "connector/rithmic/profile_lock.rs"]
 pub(crate) mod profile_lock;
 
+#[path = "connector/rithmic/logout_finisher.rs"]
+#[allow(dead_code)]
+pub(crate) mod logout_finisher;
+
 #[allow(dead_code, clippy::enum_variant_names, clippy::tabs_in_doc_comments)]
 pub(crate) mod protocol {
     include!(concat!(env!("OUT_DIR"), "/rti.rs"));
