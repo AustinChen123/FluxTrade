@@ -257,6 +257,16 @@ async fn mark_wait_across_gate_close_sends_no_login_frame() {
         ..key.clone()
     })
     .unwrap();
+    let cap3_filler = Registry::open(
+        &registry_dir,
+        Arc::new(|| chrono::Utc::now().timestamp_millis()),
+    )
+    .unwrap()
+    .reserve(&SessionKey {
+        profile: "cap3-filler-mark-wait".into(),
+        ..key.clone()
+    })
+    .unwrap();
     assert!(matches!(
         Registry::open(
             &registry_dir,
@@ -268,10 +278,11 @@ async fn mark_wait_across_gate_close_sends_no_login_frame() {
             ..key
         }),
         Err(Refusal::PlantCapReached {
-            live: 1,
+            live: 2,
             residual: 1
         })
     ));
+    drop(cap3_filler);
     drop(first);
 }
 
@@ -390,6 +401,13 @@ async fn plant_cap_refuses_before_any_socket() {
         })
         .unwrap();
     second.mark_login_sent().unwrap();
+    let mut cap3_filler = registry
+        .reserve(&SessionKey {
+            profile: "cap3-filler-plant-cap".into(),
+            ..key.clone()
+        })
+        .unwrap();
+    cap3_filler.mark_login_sent().unwrap();
 
     let refusal = |error: &anyhow::Error| {
         error
@@ -410,7 +428,7 @@ async fn plant_cap_refuses_before_any_socket() {
     assert_eq!(
         refusal(&error),
         Some(Refusal::PlantCapReached {
-            live: 2,
+            live: 3,
             residual: 0
         })
     );
@@ -440,7 +458,7 @@ async fn plant_cap_refuses_before_any_socket() {
     assert_eq!(
         refusal(&error),
         Some(Refusal::PlantCapReached {
-            live: 1,
+            live: 2,
             residual: 1
         })
     );
@@ -1477,6 +1495,12 @@ async fn connection_holds_and_releases_reservation() {
     let held = registry
         .reserve(&key)
         .expect("dropped connection releases live reservation");
+    let _cap3_filler = registry
+        .reserve(&SessionKey {
+            profile: "cap3-filler-connection-held".into(),
+            ..key.clone()
+        })
+        .unwrap();
     let other = SessionKey {
         profile: "q".into(),
         ..key
@@ -1484,7 +1508,7 @@ async fn connection_holds_and_releases_reservation() {
     assert!(matches!(
         registry.reserve(&other),
         Err(Refusal::PlantCapReached {
-            live: 1,
+            live: 2,
             residual: 1
         })
     ));

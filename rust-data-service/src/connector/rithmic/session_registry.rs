@@ -29,11 +29,12 @@ impl std::fmt::Display for Refusal {
 
 impl std::error::Error for Refusal {}
 
-/// RITHMIC_SESSION_PLAN.md:248, 252 (owner 2026-11-28): maximum sessions per plant.
+/// RITHMIC_SESSION_PLAN.md:248, 252 (owner 2026-11-28); ORDER 3: :318-319 (owner 2026-11-29, G-A).
 fn plant_cap(plant: &str) -> Option<usize> {
     match plant {
         "ticker" => Some(1),
-        "order" | "pnl" | "history" => Some(2),
+        "order" => Some(3),
+        "pnl" | "history" => Some(2),
         _ => None,
     }
 }
@@ -644,10 +645,11 @@ mod tests {
         let b_path = dir.join("alive").join(format!("{}.lock", b.0.owner_name));
         assert!(b_path.exists());
         let b_reservation = login(&b, &key_for("b", "order"));
+        let _cap3_filler = login(&b, &key_for("cap3-filler-owner-file", "order"));
         assert_eq!(
             refusal(b.reserve(&key_for("c", "order"))),
             Refusal::PlantCapReached {
-                live: 1,
+                live: 2,
                 residual: 1
             }
         );
@@ -737,11 +739,12 @@ mod tests {
             clock_rx.recv_timeout(std::time::Duration::from_secs(1)),
             Ok(t1)
         );
+        let _cap3_filler = login(&registry, &key("cap3-filler-clock"));
         clock.store(t1 + 15 * 60 * 1000 - 1, Ordering::SeqCst);
         assert_eq!(
             refusal(registry.reserve(&key("b"))),
             Refusal::PlantCapReached {
-                live: 1,
+                live: 2,
                 residual: 1
             }
         );
@@ -859,9 +862,9 @@ mod tests {
     }
 
     #[test]
-    fn per_plant_cap_matrix_is_ticker_one_others_two() {
-        // RITHMIC_SESSION_PLAN.md:248: TICKER=1, ORDER=2; :252: PNL/HISTORY=2.
-        let expected = [("ticker", 1), ("order", 2), ("pnl", 2), ("history", 2)];
+    fn per_plant_cap_matrix_is_ticker_one_order_three_others_two() {
+        // RITHMIC_SESSION_PLAN.md:248, 252 (owner 2026-11-28); ORDER 3: :318-319 (owner 2026-11-29, G-A).
+        let expected = [("ticker", 1), ("order", 3), ("pnl", 2), ("history", 2)];
         let witnessed: std::collections::BTreeSet<_> = expected
             .iter()
             .map(|(plant, cap)| {
@@ -970,8 +973,8 @@ mod tests {
 
     #[test]
     fn closed_live_residual_matrix_matches_cap_formula() {
-        for live_count in 0..=2 {
-            for residual_count in 0..=2 {
+        for live_count in 0..=3 {
+            for residual_count in 0..=3 {
                 let (_temp, registry, clock) = fixture();
                 let mut guards = Vec::new();
                 for i in 0..live_count {
@@ -986,7 +989,7 @@ mod tests {
                     NOW,
                 );
                 clock.store(NOW, Ordering::SeqCst);
-                let expected_allow = live_count + residual_count + 1 <= 2; // design lines 116-117, 126, 130-134
+                let expected_allow = live_count + residual_count + 1 <= 3; // design lines 116-117, 126, 130-134, G-A :318-319
                 let result = registry.reserve(&key_for("candidate", "order"));
                 if expected_allow {
                     assert!(
@@ -1019,7 +1022,7 @@ mod tests {
             (15 * 60 * 1000 + 1, false),
         ] {
             let (_temp, registry, clock) = fixture();
-            seed_ended(&registry, &clock, &key("seed"), 2, NOW - age);
+            seed_ended(&registry, &clock, &key("seed"), 3, NOW - age);
             clock.store(NOW, Ordering::SeqCst);
             // Restore NOW after seeding without running a cleanup operation at that time.
             let result = registry.reserve(&key("new"));
@@ -1031,7 +1034,7 @@ mod tests {
                     },
                     Refusal::PlantCapReached {
                         live: 0,
-                        residual: 2,
+                        residual: 3,
                     }
                 );
             } else {
@@ -1057,10 +1060,14 @@ mod tests {
         let owner2 = open_at(registry.0.dir.clone(), &clock);
         let _first = login(&owner1, &key_for("one", "order"));
         let _second = login(&owner2, &key_for("two", "order"));
+        let _cap3_filler = login(
+            &registry,
+            &key_for("cap3-filler-different-profile", "order"),
+        );
         assert!(matches!(
             registry.reserve(&key_for("three", "order")),
             Err(Refusal::PlantCapReached {
-                live: 2,
+                live: 3,
                 residual: 0
             })
         ));
@@ -1271,10 +1278,11 @@ mod tests {
             .unwrap();
         let live_owner = open_at(registry.0.dir.clone(), &clock);
         let _live = login(&live_owner, &key("existing-live"));
+        let _cap3_filler = login(&registry, &key("cap3-filler-reservation-drop"));
         assert!(matches!(
             registry.reserve(&key("fourth")),
             Err(Refusal::PlantCapReached {
-                live: 1,
+                live: 2,
                 residual: 1
             })
         ));
@@ -1400,10 +1408,14 @@ mod tests {
             .unwrap();
         assert_eq!(dead.ended_ms, Some(NOW + 10));
         std::mem::forget(first);
+        let _cap3_filler = login(&registry, &key("cap3-filler-dead-reserved"));
         clock.store(NOW + 20, Ordering::SeqCst);
         assert!(matches!(
             registry.reserve(&key("blocked")),
-            Err(Refusal::PlantCapReached { residual: 1, .. })
+            Err(Refusal::PlantCapReached {
+                live: 2,
+                residual: 1
+            })
         ));
     }
 
@@ -1412,6 +1424,24 @@ mod tests {
         let (_temp, registry, clock) = fixture();
         let owner = open_at(registry.0.dir.clone(), &clock);
         let _live = login(&owner, &key("live"));
+        registry
+            .with_state(|state, _| {
+                state.entries.push(Entry {
+                    id: "dead-login-sent-refusal-cap3-filler".into(),
+                    user: "user-a".into(),
+                    system: "system-a".into(),
+                    plant: "order".into(),
+                    profile: "dead-cap3-filler".into(),
+                    pid: 999_996,
+                    alive: "dead-owner-refusal-cap3-filler-absent".into(),
+                    state: "login_sent".into(),
+                    reserved_ms: NOW,
+                    login_sent_ms: Some(NOW),
+                    ended_ms: None,
+                });
+                Ok(())
+            })
+            .unwrap();
         registry
             .with_state(|state, _| {
                 state.entries.push(Entry {
@@ -1439,7 +1469,7 @@ mod tests {
             },
             Refusal::PlantCapReached {
                 live: 1,
-                residual: 1
+                residual: 2
             }
         );
         clock.store(at + 15 * 60 * 1000 - 1, Ordering::SeqCst);
@@ -1450,7 +1480,7 @@ mod tests {
             },
             Refusal::PlantCapReached {
                 live: 1,
-                residual: 1
+                residual: 2
             }
         );
         clock.store(at + 15 * 60 * 1000, Ordering::SeqCst);
@@ -1489,16 +1519,19 @@ mod tests {
 
         let bad_owner = open_at(registry.0.dir.clone(), &clock);
         let _bad_live = login(&bad_owner, &key("unavailable"));
+        let _cap3_filler = login(&bad_owner, &key("cap3-filler-pending-end"));
         let bad_alive = registry
             .0
             .dir
             .join("alive")
             .join(format!("{}.lock", bad_owner.0.owner_name));
         fs::set_permissions(&bad_alive, fs::Permissions::from_mode(0o660)).unwrap();
+        assert_eq!(registry.0.pending.lock().unwrap().len(), 1);
         assert!(matches!(
             registry.reserve(&key("unavailable-candidate")),
             Err(Refusal::RegistryUnavailable(_))
         ));
+        assert_eq!(registry.0.pending.lock().unwrap().len(), 1);
         fs::set_permissions(&bad_alive, fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(
             match registry.reserve(&key("dropped-candidate")) {
@@ -1506,7 +1539,7 @@ mod tests {
                 Ok(_) => panic!("expected cap refusal"),
             },
             Refusal::PlantCapReached {
-                live: 1,
+                live: 2,
                 residual: 1
             }
         );
@@ -1543,13 +1576,14 @@ mod tests {
         release_tx.send(()).unwrap();
         holder.join().unwrap();
         let second = owner.reserve(&key("second")).unwrap();
+        let _cap3_filler = login(&owner, &key("cap3-filler-drop-contention"));
         assert_eq!(
             match owner.reserve(&key("third")) {
                 Err(error) => error,
                 Ok(_) => panic!("expected cap refusal"),
             },
             Refusal::PlantCapReached {
-                live: 1,
+                live: 2,
                 residual: 1
             }
         );
@@ -1619,10 +1653,13 @@ mod tests {
             Refusal::SameProfilePlantLive
         );
         let q = registry.reserve(&key_for("q", "order")).unwrap();
+        let _cap3_filler = registry
+            .reserve(&key_for("cap3-filler-cross-process", "order"))
+            .unwrap();
         assert_eq!(
             refusal(registry.reserve(&key_for("r", "order"))),
             Refusal::PlantCapReached {
-                live: 2,
+                live: 3,
                 residual: 0
             }
         );
@@ -1634,7 +1671,7 @@ mod tests {
         assert_eq!(
             refusal(registry.reserve(&key_for("b", "order"))),
             Refusal::PlantCapReached {
-                live: 1,
+                live: 2,
                 residual: 1
             }
         );
@@ -1647,7 +1684,7 @@ mod tests {
         assert_eq!(
             refusal(registry.reserve(&key_for("before-two", "order"))),
             Refusal::PlantCapReached {
-                live: 1,
+                live: 2,
                 residual: 1
             }
         );
@@ -1658,7 +1695,7 @@ mod tests {
         assert_eq!(
             refusal(registry.reserve(&key_for("after-three", "order"))),
             Refusal::PlantCapReached {
-                live: 2,
+                live: 3,
                 residual: 0
             }
         );
@@ -1692,6 +1729,7 @@ mod tests {
         let live_owner = open_at(registry.0.dir.clone(), &clock);
         let _live = login(&live_owner, &key_for("live", "order"));
         let sent = login(&registry, &key_for("sent", "order"));
+        let _cap3_filler = login(&registry, &key_for("cap3-filler-pending-sent", "order"));
         let lock_path = registry.0.dir.join("registry.lock");
         let (locked_tx, locked_rx) = std::sync::mpsc::sync_channel(1);
         let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
@@ -1722,7 +1760,7 @@ mod tests {
         assert_eq!(
             refusal(registry.reserve(&key_for("apply", "order"))),
             Refusal::PlantCapReached {
-                live: 1,
+                live: 2,
                 residual: 1
             }
         );
@@ -1730,7 +1768,7 @@ mod tests {
         assert_eq!(
             refusal(registry.reserve(&key_for("z", "order"))),
             Refusal::PlantCapReached {
-                live: 1,
+                live: 2,
                 residual: 1
             }
         );
@@ -1744,13 +1782,14 @@ mod tests {
         let live_owner = open_at(registry.0.dir.clone(), &clock);
         let _live = login(&live_owner, &key("live"));
         let sent = login(&registry, &key("sent"));
+        let _cap3_filler = login(&registry, &key("cap3-filler-sent-drop"));
         clock.store(NOW + 10 * 60 * 1000, Ordering::SeqCst);
         drop(sent);
         clock.store(NOW + 25 * 60 * 1000 - 1, Ordering::SeqCst);
         assert_eq!(
             refusal(registry.reserve(&key("before-expiry"))),
             Refusal::PlantCapReached {
-                live: 1,
+                live: 2,
                 residual: 1
             }
         );

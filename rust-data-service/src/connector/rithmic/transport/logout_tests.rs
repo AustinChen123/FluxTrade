@@ -117,9 +117,15 @@ fn assert_close(message: Message) {
 
 fn assert_residual(registry: &Registry, key: &SessionKey) {
     let _live = registry.reserve(&profile_key(key, "live-profile")).unwrap();
+    let _cap3_filler = registry
+        .reserve(&profile_key(key, "cap3-filler-assert-residual"))
+        .unwrap();
     assert!(matches!(
         registry.reserve(&profile_key(key, "other-profile")),
-        Err(Refusal::PlantCapReached { residual: 1, .. })
+        Err(Refusal::PlantCapReached {
+            live: 2,
+            residual: 1
+        })
     ));
 }
 
