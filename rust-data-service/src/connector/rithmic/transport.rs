@@ -477,83 +477,116 @@ pub(crate) struct RithmicConnection {
     fail_next_send: bool,
 }
 
+/// A connection whose RequestLogout write was attempted; `finish` waits for ResponseLogout and closes.
+pub(crate) struct LoggingOut {
+    connection: RithmicConnection,
+    deadline: Instant,
+    sent: bool,
+}
+
 impl RithmicConnection {
-    pub(crate) async fn close(mut self, budget: Duration) -> bool {
+    pub(crate) async fn close(self, budget: Duration) -> bool {
+        self.send_logout(budget).await.finish().await
+    }
+
+    /// Q2=B: once RequestLogout is written the registry entry ends at once (residual until ResponseLogout).
+    pub(crate) async fn send_logout(mut self, budget: Duration) -> LoggingOut {
         let budget = budget.min(LOGOUT_BUDGET);
         let deadline = deadline_after(budget).unwrap_or_else(|_| Instant::now());
-        let remaining = || deadline.saturating_duration_since(Instant::now());
-        let mut logged_out = false;
-
+        let mut sent = false;
         if let Ok(frame) = self.session.begin_logout() {
-            match send_binary(&mut self.socket, frame, remaining()).await {
+            let wait = deadline.saturating_duration_since(Instant::now());
+            match send_binary(&mut self.socket, frame, wait).await {
                 Ok(()) => {
                     self.login_ledger.logout("logout_sent", None);
-                    loop {
-                        let wait = remaining();
-                        if wait.is_zero() {
-                            self.login_ledger.logout("logout_timeout", None);
-                            break;
-                        }
-                        match timeout(wait, self.socket.next()).await {
-                            Ok(Some(Ok(message))) => match classify_message(message) {
-                                Ok(IncomingMessage::Payload(payload))
-                                    if matches!(codec::template_id(&payload), Ok(13)) =>
-                                {
-                                    match self.session.accept_logout(&payload) {
-                                        Ok(()) => {
-                                            self.session_reservation.mark_logged_out();
-                                            self.login_ledger.logout("logout_ok", None);
-                                            logged_out = true;
-                                        }
-                                        Err(_) => {
-                                            self.login_ledger
-                                                .logout("logout_failed", Some("rejected"));
-                                        }
-                                    }
-                                    break;
-                                }
-                                Ok(IncomingMessage::Payload(_)) | Ok(IncomingMessage::Ignore) => {}
-                                Ok(IncomingMessage::ReplyPong(payload)) => {
-                                    if await_write(
-                                        self.socket.send(Message::Pong(payload.into())),
-                                        remaining(),
-                                        "Rithmic Pong write",
-                                    )
-                                    .await
-                                    .is_err()
-                                    {
-                                        self.login_ledger
-                                            .logout("logout_failed", Some("receive_failed"));
-                                        break;
-                                    }
-                                }
-                                Ok(IncomingMessage::Closed) | Err(_) => {
-                                    self.login_ledger
-                                        .logout("logout_failed", Some("receive_failed"));
-                                    break;
-                                }
-                            },
-                            Ok(None) | Ok(Some(Err(_))) => {
-                                self.login_ledger
-                                    .logout("logout_failed", Some("receive_failed"));
-                                break;
-                            }
-                            Err(_) => {
-                                self.login_ledger.logout("logout_timeout", None);
-                                break;
-                            }
-                        }
-                    }
+                    self.session_reservation.end_provisionally();
+                    sent = true;
                 }
                 Err(_) => self
                     .login_ledger
                     .logout("logout_failed", Some("write_failed")),
             }
         }
+        LoggingOut {
+            connection: self,
+            deadline,
+            sent,
+        }
+    }
+}
+
+impl LoggingOut {
+    pub(crate) async fn finish(self) -> bool {
+        let LoggingOut {
+            connection: mut this,
+            deadline,
+            sent,
+        } = self;
+        let remaining = || deadline.saturating_duration_since(Instant::now());
+        let mut logged_out = false;
+
+        if sent {
+            loop {
+                let wait = remaining();
+                if wait.is_zero() {
+                    this.login_ledger.logout("logout_timeout", None);
+                    break;
+                }
+                match timeout(wait, this.socket.next()).await {
+                    Ok(Some(Ok(message))) => match classify_message(message) {
+                        Ok(IncomingMessage::Payload(payload))
+                            if matches!(codec::template_id(&payload), Ok(13)) =>
+                        {
+                            match this.session.accept_logout(&payload) {
+                                Ok(()) => {
+                                    this.session_reservation.mark_logged_out();
+                                    this.session_reservation.end_now();
+                                    this.login_ledger.logout("logout_ok", None);
+                                    logged_out = true;
+                                }
+                                Err(_) => {
+                                    this.login_ledger.logout("logout_failed", Some("rejected"));
+                                }
+                            }
+                            break;
+                        }
+                        Ok(IncomingMessage::Payload(_)) | Ok(IncomingMessage::Ignore) => {}
+                        Ok(IncomingMessage::ReplyPong(payload)) => {
+                            if await_write(
+                                this.socket.send(Message::Pong(payload.into())),
+                                remaining(),
+                                "Rithmic Pong write",
+                            )
+                            .await
+                            .is_err()
+                            {
+                                this.login_ledger
+                                    .logout("logout_failed", Some("receive_failed"));
+                                break;
+                            }
+                        }
+                        Ok(IncomingMessage::Closed) | Err(_) => {
+                            this.login_ledger
+                                .logout("logout_failed", Some("receive_failed"));
+                            break;
+                        }
+                    },
+                    Ok(None) | Ok(Some(Err(_))) => {
+                        this.login_ledger
+                            .logout("logout_failed", Some("receive_failed"));
+                        break;
+                    }
+                    Err(_) => {
+                        this.login_ledger.logout("logout_timeout", None);
+                        break;
+                    }
+                }
+            }
+        }
 
         let wait = remaining();
         let close_sent = await_write(
-            self.socket.send(Message::Close(Some(
+            this.socket.send(Message::Close(Some(
                 tokio_tungstenite::tungstenite::protocol::CloseFrame {
                     code:
                         tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Normal,
@@ -567,7 +600,7 @@ impl RithmicConnection {
         .is_ok();
         if close_sent {
             while !remaining().is_zero() {
-                match timeout(remaining(), self.socket.next()).await {
+                match timeout(remaining(), this.socket.next()).await {
                     Ok(Some(Ok(Message::Close(_)))) | Ok(None) | Ok(Some(Err(_))) | Err(_) => break,
                     Ok(Some(Ok(_))) => continue,
                 }

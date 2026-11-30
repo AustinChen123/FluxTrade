@@ -109,6 +109,7 @@ pub(crate) struct Reservation {
     id: String,
     sent: bool,
     logged_out: bool,
+    ended: bool,
 }
 
 #[derive(Clone)]
@@ -249,6 +250,7 @@ impl Registry {
             id,
             sent: false,
             logged_out: false,
+            ended: false,
         })
     }
 
@@ -311,10 +313,46 @@ impl Reservation {
     pub(crate) fn mark_logged_out(&mut self) {
         self.logged_out = true;
     }
+
+    /// Q2=B: call once RequestLogout is written; the entry ends now, residual until end_now.
+    pub(crate) fn end_provisionally(&mut self) {
+        self.end_without_waiting();
+    }
+
+    /// Call after mark_logged_out: the entry is removed now.
+    pub(crate) fn end_now(&mut self) {
+        self.end_without_waiting();
+    }
+
+    /// One non-blocking attempt; any failure (busy lock included) goes to pending, never spins.
+    fn end_without_waiting(&mut self) {
+        self.ended = true;
+        let ended_ms = (self.registry.0.clock)();
+        let residual = self.sent && !self.logged_out;
+        if finish_reservation(&self.registry, &self.id, residual, ended_ms).is_err() {
+            self.push_pending(residual, ended_ms);
+        }
+    }
+
+    fn push_pending(&self, residual: bool, ended_ms: i64) {
+        if let Ok(mut pending) = self.registry.0.pending.lock() {
+            pending.push(PendingEnd {
+                id: self.id.clone(),
+                residual,
+                ended_ms,
+            });
+        }
+        if self.registry.0.retry_pending {
+            spawn_pending_retry(self.registry.clone());
+        }
+    }
 }
 
 impl Drop for Reservation {
     fn drop(&mut self) {
+        if self.ended {
+            return;
+        }
         let ended_ms = (self.registry.0.clock)();
         let residual = self.sent && !self.logged_out;
         let started = Instant::now();
@@ -330,16 +368,7 @@ impl Drop for Reservation {
             }
             std::thread::yield_now();
         }
-        if let Ok(mut pending) = self.registry.0.pending.lock() {
-            pending.push(PendingEnd {
-                id: self.id.clone(),
-                residual,
-                ended_ms,
-            });
-        }
-        if self.registry.0.retry_pending {
-            spawn_pending_retry(self.registry.clone());
-        }
+        self.push_pending(residual, ended_ms);
     }
 }
 
@@ -673,6 +702,84 @@ mod tests {
             plant: plant.into(),
             profile: profile.into(),
         }
+    }
+
+    #[test]
+    fn end_provisionally_ends_the_entry_at_call_time() {
+        let (_temp, registry, clock) = fixture();
+        let mut reservation = registry.reserve(&key_for("provisional", "order")).unwrap();
+        reservation.mark_login_sent().unwrap();
+        clock.store(NOW + 7, Ordering::SeqCst);
+        reservation.end_provisionally();
+        let id = reservation.id.clone();
+        let state = read_state(&registry.0.dir).unwrap();
+        let entry = state.entries.iter().find(|entry| entry.id == id).unwrap();
+        assert_eq!(entry.state, "ended");
+        assert_eq!(entry.ended_ms, Some(NOW + 7));
+        assert!(registry.0.pending.lock().unwrap().is_empty());
+
+        clock.store(NOW + 9, Ordering::SeqCst);
+        drop(reservation);
+        let state = read_state(&registry.0.dir).unwrap();
+        let entry = state.entries.iter().find(|entry| entry.id == id).unwrap();
+        assert_eq!(entry.state, "ended");
+        assert_eq!(entry.ended_ms, Some(NOW + 7));
+    }
+
+    #[test]
+    fn end_now_after_confirmed_logout_removes_the_entry() {
+        let (_temp, registry, _) = fixture();
+        let mut reservation = registry.reserve(&key_for("confirmed", "order")).unwrap();
+        reservation.mark_login_sent().unwrap();
+        reservation.end_provisionally();
+        reservation.mark_logged_out();
+        reservation.end_now();
+        let id = reservation.id.clone();
+        assert!(!read_state(&registry.0.dir)
+            .unwrap()
+            .entries
+            .iter()
+            .any(|entry| entry.id == id));
+        assert!(registry.0.pending.lock().unwrap().is_empty());
+        drop(reservation);
+        assert!(!read_state(&registry.0.dir)
+            .unwrap()
+            .entries
+            .iter()
+            .any(|entry| entry.id == id));
+    }
+
+    #[test]
+    fn busy_lock_end_goes_pending_once_and_drop_adds_nothing() {
+        let (_temp, registry, clock) = fixture();
+        let mut reservation = registry.reserve(&key_for("busy", "order")).unwrap();
+        reservation.mark_login_sent().unwrap();
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(registry.0.dir.join("registry.lock"))
+            .unwrap();
+        flock(&lock, FlockOperation::LockExclusive).unwrap();
+        clock.store(NOW + 7, Ordering::SeqCst);
+        reservation.end_provisionally();
+        let id = reservation.id.clone();
+        {
+            let pending = registry.0.pending.lock().unwrap();
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0].id, id);
+            assert!(pending[0].residual);
+            assert_eq!(pending[0].ended_ms, NOW + 7);
+        }
+        clock.store(NOW + 9, Ordering::SeqCst);
+        drop(reservation);
+        assert_eq!(registry.0.pending.lock().unwrap().len(), 1);
+        flock(&lock, FlockOperation::Unlock).unwrap();
+        let _other = registry.reserve(&key_for("other", "order")).unwrap();
+        let state = read_state(&registry.0.dir).unwrap();
+        let entry = state.entries.iter().find(|entry| entry.id == id).unwrap();
+        assert_eq!(entry.state, "ended");
+        assert_eq!(entry.ended_ms, Some(NOW + 7));
+        assert!(registry.0.pending.lock().unwrap().is_empty());
     }
 
     #[test]

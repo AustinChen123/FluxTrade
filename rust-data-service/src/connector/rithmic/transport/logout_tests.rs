@@ -188,6 +188,58 @@ async fn close_sends_logout_then_normal_close_and_frees_slot() {
 }
 
 #[tokio::test]
+async fn send_logout_ends_the_entry_before_the_logout_response() {
+    bounded(async {
+        fixture_vars!(listener, url, login, key, registry, path, _keep);
+        let dir = login.session_registry().unwrap().0.to_path_buf();
+        let (got12_tx, got12_rx) = oneshot::channel();
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let server = tokio::spawn(async move {
+            let mut ws = serve_handshake(&listener, 30.0).await;
+            let next = ws.next().await.unwrap().unwrap();
+            assert_template(next, 12);
+            got12_tx.send(()).unwrap();
+            reply_rx.await.unwrap();
+            reply_logout(&mut ws, &["0"]).await;
+            assert_close(ws.next().await.unwrap().unwrap());
+        });
+        let connection = connect_fixture(&url, login).await;
+        let before = chrono::Utc::now().timestamp_millis();
+        let logging_out = connection.send_logout(LOGOUT_BUDGET).await;
+        let after = chrono::Utc::now().timestamp_millis();
+        got12_rx.await.unwrap();
+        let sessions: Value =
+            serde_json::from_slice(&std::fs::read(dir.join("sessions.json")).unwrap()).unwrap();
+        let entries = sessions["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 1);
+        let entry = entries
+            .iter()
+            .find(|entry| entry["profile"] == key.profile)
+            .unwrap();
+        assert_eq!(entry["state"], "ended");
+        let ended_ms = entry["ended_ms"].as_i64().unwrap();
+        assert!(before <= ended_ms && ended_ms <= after);
+        {
+            let _same = registry
+                .reserve(&key)
+                .expect("same profile reserves while ResponseLogout is outstanding");
+        }
+        reply_tx.send(()).unwrap();
+        assert!(logging_out.finish().await);
+        server.await.unwrap();
+        let sessions: Value =
+            serde_json::from_slice(&std::fs::read(dir.join("sessions.json")).unwrap()).unwrap();
+        assert!(!sessions["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["profile"] == key.profile));
+        assert_logout_events(&path, &["logout_sent", "logout_ok"]);
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn confirmed_logout_end_survives_the_connection_and_registry_under_lock_contention() {
     bounded(async {
         fixture_vars!(listener, url, login, key, registry, _keep);
