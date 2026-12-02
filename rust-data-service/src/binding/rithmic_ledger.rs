@@ -213,23 +213,31 @@ pub fn rithmic_ledger_snapshot(
     let _ = rustls::crypto::ring::default_provider().install_default();
     let result = py.allow_threads(|| -> anyhow::Result<PyLedgerSnapshot> {
         let _lease = ProfileLease::acquire(profile).context(PROFILE_LEASE_FAILURE)?;
+        let snapshot = async move {
+            match recovery {
+                Some(recovery) => {
+                    crate::rithmic_ledger::ledger_runtime::run_with_recovery(
+                        profile,
+                        account_id,
+                        Some(recovery),
+                    )
+                    .await
+                }
+                None => crate::rithmic_ledger::ledger_runtime::run(profile, account_id).await,
+            }
+        };
+        // G-2: sockets bind to the finisher's I/O driver; a handed-off logout outlives this.
+        if let Some(finisher) = crate::rithmic_ledger::logout_finisher::global() {
+            return finisher
+                .handle()
+                .block_on(snapshot)
+                .map(PyLedgerSnapshot::from);
+        }
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .context(RUNTIME_INITIALIZATION_FAILURE)?;
-        match recovery {
-            Some(recovery) => {
-                runtime.block_on(crate::rithmic_ledger::ledger_runtime::run_with_recovery(
-                    profile,
-                    account_id,
-                    Some(recovery),
-                ))
-            }
-            None => runtime.block_on(crate::rithmic_ledger::ledger_runtime::run(
-                profile, account_id,
-            )),
-        }
-        .map(PyLedgerSnapshot::from)
+        runtime.block_on(snapshot).map(PyLedgerSnapshot::from)
     });
     result.map_err(|error| runtime_error(py, error))
 }
