@@ -407,23 +407,9 @@ async fn run_with_recovery_guarded(
     )
     .await
     .context(LedgerSnapshotFailure::PNL_CONNECT)?;
-    wait_for_heartbeat(&mut pnl_connection, "PNL")
-        .await
-        .context(LedgerSnapshotFailure::PNL_HEARTBEAT)?;
-    pnl_connection
-        .send_payload(
-            ledger::pnl_position_snapshot_request(PNL_SNAPSHOT_KEY, &account.identity)
-                .context(LedgerSnapshotFailure::PNL_REQUEST)?,
-        )
-        .await
-        .context(LedgerSnapshotFailure::PNL_REQUEST)?;
-    let (positions, account_summary) = tokio::time::timeout(
-        SNAPSHOT_TIMEOUT,
-        collect_pnl(&mut pnl_connection, &account.identity),
-    )
-    .await
-    .flatten_timeout("Rithmic PnL snapshot timed out")
-    .context(LedgerSnapshotFailure::PNL_SNAPSHOT)?;
+    let pnl_stage = pnl_stage(&mut pnl_connection, &account.identity).await;
+    hand_off_logout(pnl_connection).await;
+    let (positions, account_summary) = pnl_stage?;
 
     Ok(RemoteLedgerSnapshot {
         account,
@@ -435,7 +421,30 @@ async fn run_with_recovery_guarded(
     })
 }
 
-/// G-2, Q2=B: every exit after the ORDER connect writes RequestLogout and hands the
+async fn pnl_stage(
+    pnl_connection: &mut RithmicConnection,
+    account: &AccountIdentity,
+) -> Result<(
+    Vec<InstrumentPositionSnapshot>,
+    Option<AccountSummarySnapshot>,
+)> {
+    wait_for_heartbeat(pnl_connection, "PNL")
+        .await
+        .context(LedgerSnapshotFailure::PNL_HEARTBEAT)?;
+    pnl_connection
+        .send_payload(
+            ledger::pnl_position_snapshot_request(PNL_SNAPSHOT_KEY, account)
+                .context(LedgerSnapshotFailure::PNL_REQUEST)?,
+        )
+        .await
+        .context(LedgerSnapshotFailure::PNL_REQUEST)?;
+    tokio::time::timeout(SNAPSHOT_TIMEOUT, collect_pnl(pnl_connection, account))
+        .await
+        .flatten_timeout("Rithmic PnL snapshot timed out")
+        .context(LedgerSnapshotFailure::PNL_SNAPSHOT)
+}
+
+/// G-2, Q2=B: every exit after the ORDER or PNL connect writes RequestLogout and hands the
 /// ResponseLogout wait to the logout finisher; without a finisher the entry stays residual.
 /// Never waits for ResponseLogout here.
 async fn hand_off_logout(connection: RithmicConnection) {

@@ -2238,7 +2238,14 @@ async fn ledger_disabled_and_unwritable_have_identical_connect_result() {
 }
 
 fn ledger_order_entries(profile: &str) -> Vec<serde_json::Value> {
-    let loaded = super::super::config::load(profile, super::super::session::Plant::Order).unwrap();
+    ledger_plant_entries(profile, super::super::session::Plant::Order)
+}
+
+fn ledger_plant_entries(
+    profile: &str,
+    plant: super::super::session::Plant,
+) -> Vec<serde_json::Value> {
+    let loaded = super::super::config::load(profile, plant).unwrap();
     let (dir, registry_profile) = loaded.login.session_registry().unwrap();
     let sessions: serde_json::Value =
         serde_json::from_slice(&std::fs::read(dir.join("sessions.json")).unwrap()).unwrap();
@@ -2302,17 +2309,34 @@ async fn assert_ledger_logout_handed_off(
     got12: tokio::sync::oneshot::Receiver<()>,
     reply: tokio::sync::oneshot::Sender<()>,
 ) {
+    assert_ledger_plant_logout_handed_off(
+        profile,
+        super::super::session::Plant::Order,
+        server,
+        got12,
+        reply,
+    )
+    .await;
+}
+
+async fn assert_ledger_plant_logout_handed_off(
+    profile: &str,
+    plant: super::super::session::Plant,
+    server: tokio::task::JoinHandle<()>,
+    got12: tokio::sync::oneshot::Receiver<()>,
+    reply: tokio::sync::oneshot::Sender<()>,
+) {
     got12.await.unwrap();
-    let entries = ledger_order_entries(profile);
+    let entries = ledger_plant_entries(profile, plant);
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0]["state"], "ended");
     reply.send(()).unwrap();
     server.await.unwrap();
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
-    while !ledger_order_entries(profile).is_empty() {
+    while !ledger_plant_entries(profile, plant).is_empty() {
         assert!(
             tokio::time::Instant::now() < deadline,
-            "confirmed ledger logout did not delete the ORDER entry"
+            "confirmed ledger logout did not delete the ledger entry"
         );
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
@@ -2402,4 +2426,131 @@ async fn ledger_order_stage_failure_still_hands_the_logout_to_the_finisher() {
     })
     .await
     .expect("ledger ORDER failure logout hand-off test exceeded 15 s");
+}
+
+/// PNL plant after login: heartbeat, then the snapshot request answered with `rp_code`.
+async fn script_pnl_stage(
+    listener: TcpListener,
+    rp_code: Vec<String>,
+) -> tokio_tungstenite::WebSocketStream<tokio::net::TcpStream> {
+    use futures_util::SinkExt;
+    let mut socket = serve_handshake(&listener, 30.0).await;
+    super::tests::send_heartbeat_response(&mut socket).await;
+    next_binary(&mut socket).await; // PNL snapshot request
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Binary(
+            codec::encode(&protocol::ResponsePnLPositionSnapshot {
+                template_id: 403,
+                user_msg: vec!["fluxtrade-ledger-pnl".into()],
+                rp_code,
+                ..Default::default()
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    socket
+}
+
+/// ORDER stage succeeds and its logout is confirmed at once, then the PNL plant answers
+/// the snapshot request with `rp_code`; returns the run result and both servers' handles.
+async fn run_ledger_through_pnl_stage(
+    rp_code: Vec<String>,
+) -> (
+    std::sync::Arc<super::super::config::TestProfile>,
+    Result<super::super::ledger_runtime::RemoteLedgerSnapshot>,
+    tokio::task::JoinHandle<()>,
+    tokio::sync::oneshot::Receiver<()>,
+    tokio::sync::oneshot::Sender<()>,
+) {
+    let order_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let pnl_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let profile = std::sync::Arc::new(super::super::config::TestProfile::for_loopback(
+        order_listener.local_addr().unwrap(),
+    ));
+    set_open_clock();
+    let (order12_tx, order12_rx) = tokio::sync::oneshot::channel();
+    let (order_reply_tx, order_reply_rx) = tokio::sync::oneshot::channel();
+    order_reply_tx.send(()).unwrap();
+    let order_server = tokio::spawn(script_order_stage_then_switch_profile(
+        order_listener,
+        std::sync::Arc::clone(&profile),
+        pnl_listener.local_addr().unwrap(),
+        "2026-09-21T16:00:00Z",
+        None,
+    ));
+    let order_server = tokio::spawn(async move {
+        confirm_ledger_logout(order_server.await.unwrap(), order12_tx, order_reply_rx).await;
+    });
+    let (got12_tx, got12_rx) = tokio::sync::oneshot::channel();
+    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+    let pnl_server = tokio::spawn(async move {
+        confirm_ledger_logout(
+            script_pnl_stage(pnl_listener, rp_code).await,
+            got12_tx,
+            reply_rx,
+        )
+        .await;
+    });
+    let result = super::super::ledger_runtime::run_with_recovery_guarded_for_test(
+        &profile.profile,
+        None,
+        None,
+        pnl_test_guard(None),
+    )
+    .await;
+    order12_rx.await.unwrap();
+    order_server.await.unwrap();
+    (profile, result, pnl_server, got12_rx, reply_tx)
+}
+
+#[tokio::test]
+async fn ledger_pnl_stage_hands_the_logout_to_the_finisher() {
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        let ledger_dir = tempfile::tempdir().unwrap();
+        super::super::login_ledger::set_test_path(ledger_dir.path().join("login.jsonl"));
+        let (profile, result, server, got12_rx, reply_tx) =
+            run_ledger_through_pnl_stage(vec!["0".into()]).await;
+        let snapshot = result.expect("the PNL stage completes the snapshot");
+        assert!(snapshot.positions.is_empty());
+        assert!(snapshot.account_summary.is_none());
+        assert_ledger_plant_logout_handed_off(
+            &profile.profile,
+            super::super::session::Plant::Pnl,
+            server,
+            got12_rx,
+            reply_tx,
+        )
+        .await;
+        super::super::login_ledger::disable_for_test();
+    })
+    .await
+    .expect("ledger PNL logout hand-off test exceeded 15 s");
+}
+
+#[tokio::test]
+async fn ledger_pnl_stage_failure_still_hands_the_logout_to_the_finisher() {
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        let ledger_dir = tempfile::tempdir().unwrap();
+        super::super::login_ledger::set_test_path(ledger_dir.path().join("login.jsonl"));
+        let (profile, result, server, got12_rx, reply_tx) =
+            run_ledger_through_pnl_stage(vec!["1".into(), "denied".into()]).await;
+        let error = result.expect_err("a rejected PNL snapshot fails the PNL stage");
+        assert_eq!(
+            error.downcast_ref::<super::super::ledger_runtime::LedgerSnapshotFailure>(),
+            Some(&super::super::ledger_runtime::LedgerSnapshotFailure::PNL_SNAPSHOT)
+        );
+        assert_ledger_plant_logout_handed_off(
+            &profile.profile,
+            super::super::session::Plant::Pnl,
+            server,
+            got12_rx,
+            reply_tx,
+        )
+        .await;
+        super::super::login_ledger::disable_for_test();
+    })
+    .await
+    .expect("ledger PNL failure logout hand-off test exceeded 15 s");
 }
