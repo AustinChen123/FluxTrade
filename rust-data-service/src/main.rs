@@ -177,6 +177,13 @@ async fn main() -> ExitCode {
         .install_default()
         .expect("Failed to install crypto provider");
 
+    let code = run_until_exit().await;
+    #[cfg(feature = "rithmic")]
+    let _ = tokio::task::spawn_blocking(connector::rithmic::logout_finisher::drain_at_exit).await;
+    code
+}
+
+async fn run_until_exit() -> ExitCode {
     let mut provider_restart_attempts = 0_u8;
     loop {
         match run_application().await {
@@ -564,6 +571,22 @@ fn normalized_optional_value(value: Option<String>) -> Option<String> {
 mod tests {
     #[cfg(feature = "rithmic")]
     use super::*;
+
+    #[cfg(feature = "rithmic")]
+    #[test]
+    fn main_drains_the_logout_finisher_before_the_process_exits() {
+        let main_fn = include_str!("main.rs")
+            .split_once("async fn main() -> ExitCode {")
+            .unwrap()
+            .1
+            .split_once("\nasync fn run_until_exit()")
+            .unwrap()
+            .0;
+        let drain = "let _ = tokio::task::spawn_blocking(connector::rithmic::logout_finisher::drain_at_exit).await;";
+        assert!(main_fn.ends_with(&format!(
+            "    let code = run_until_exit().await;\n    #[cfg(feature = \"rithmic\")]\n    {drain}\n    code\n}}\n"
+        )));
+    }
 
     #[cfg(all(feature = "rithmic", unix))]
     const ONE_SHOT_CHILD_ENV: &str = "FLUXTRADE_ONE_SHOT_SIGTERM_CHILD";

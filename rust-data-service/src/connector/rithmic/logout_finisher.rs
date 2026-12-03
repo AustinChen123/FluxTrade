@@ -63,8 +63,9 @@ impl Drop for InFlightGuard {
     }
 }
 
+static GLOBAL: OnceLock<Option<Finisher>> = OnceLock::new();
+
 pub(crate) fn global() -> Option<&'static Finisher> {
-    static GLOBAL: OnceLock<Option<Finisher>> = OnceLock::new();
     GLOBAL
         .get_or_init(|| match Finisher::new() {
             Ok(finisher) => Some(finisher),
@@ -74,6 +75,13 @@ pub(crate) fn global() -> Option<&'static Finisher> {
             }
         })
         .as_ref()
+}
+
+/// Process exit (plan :406): waits at most LOGOUT_BUDGET for handed-off logouts and never
+/// builds the finisher. Call it only outside any runtime (spawn_blocking or a plain thread).
+pub(crate) fn drain_at_exit() -> bool {
+    let started = GLOBAL.get().and_then(Option::as_ref);
+    started.is_none_or(|finisher| finisher.drain(super::transport::LOGOUT_BUDGET))
 }
 
 #[cfg(test)]
@@ -191,5 +199,68 @@ mod tests {
     fn global_is_one_instance() {
         assert!(global().is_some());
         assert!(std::ptr::eq(global().unwrap(), global().unwrap()));
+    }
+
+    const EXIT_CHILD_ENV: &str = "FLUXTRADE_DRAIN_AT_EXIT_CHILD";
+
+    #[test]
+    fn drain_at_exit_child() {
+        if std::env::var(EXIT_CHILD_ENV).as_deref() != Ok("1") {
+            return;
+        }
+        assert!(super::GLOBAL.get().is_none());
+        assert!(super::drain_at_exit());
+        assert!(
+            super::GLOBAL.get().is_none(),
+            "drain_at_exit built the finisher"
+        );
+    }
+
+    #[test]
+    fn drain_at_exit_never_builds_the_finisher() {
+        let module = module_path!().split_once("::").unwrap().1;
+        let stdout = tempfile::NamedTempFile::new().unwrap();
+        let stderr = tempfile::NamedTempFile::new().unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([&format!("{module}::drain_at_exit_child"), "--exact"])
+            .env(EXIT_CHILD_ENV, "1")
+            .stdout(stdout.reopen().unwrap())
+            .stderr(stderr.reopen().unwrap())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("drain_at_exit child did not exit within 30 s");
+            }
+            thread::sleep(Duration::from_millis(20));
+        };
+        let output = std::fs::read_to_string(stdout.path()).unwrap()
+            + &std::fs::read_to_string(stderr.path()).unwrap();
+        assert!(status.success(), "child failed: {output}");
+        assert!(output.contains("1 passed"), "child did not run: {output}");
+    }
+
+    #[test]
+    fn drain_at_exit_waits_for_handed_off_work() {
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let task_done = std::sync::Arc::clone(&done);
+        let start = Instant::now();
+        global().unwrap().spawn_tracked(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            task_done.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        let (sender, receiver) = mpsc::channel();
+        thread::spawn(move || sender.send(super::drain_at_exit()).unwrap());
+        receiver
+            .recv_timeout(Duration::from_secs(5))
+            .expect("drain_at_exit returns within 5 s");
+        assert!(start.elapsed() >= Duration::from_millis(300));
+        assert!(done.load(std::sync::atomic::Ordering::SeqCst));
     }
 }

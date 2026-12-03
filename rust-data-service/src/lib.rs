@@ -17,8 +17,11 @@ fn fluxtrade_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     #[cfg(feature = "rithmic")]
     {
         m.add_function(wrap_pyfunction!(shutdown_rithmic_capture, m)?)?;
+        m.add_function(wrap_pyfunction!(drain_rithmic_logouts, m)?)?;
         let atexit = m.py().import("atexit")?;
         atexit.call_method1("register", (m.getattr("shutdown_rithmic_capture")?,))?;
+        // atexit runs last-registered first: handed-off logouts drain before capture shutdown.
+        atexit.call_method1("register", (m.getattr("drain_rithmic_logouts")?,))?;
     }
     // Data Models
     m.add_class::<binding::models::Candlestick>()?;
@@ -72,6 +75,12 @@ fn shutdown_rithmic_capture() {
     crate::rithmic_ledger::shutdown_capture_owner();
 }
 
+#[cfg(feature = "rithmic")]
+#[pyfunction]
+fn drain_rithmic_logouts(py: Python<'_>) -> bool {
+    py.allow_threads(crate::rithmic_ledger::logout_finisher::drain_at_exit)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -112,6 +121,35 @@ mod tests {
                     "missing Python export: {name}"
                 );
             }
+        });
+    }
+
+    #[cfg(feature = "rithmic")]
+    #[test]
+    fn rithmic_logout_drain_is_registered_at_exit() {
+        Python::with_gil(|py| {
+            let modules = py.import("sys").unwrap().getattr("modules").unwrap();
+            let real = py.import("atexit").unwrap();
+            let registered = pyo3::types::PyList::empty(py);
+            let fake = PyModule::new(py, "atexit").unwrap();
+            fake.setattr("register", registered.getattr("append").unwrap())
+                .unwrap();
+            modules.set_item("atexit", &fake).unwrap();
+            let module = PyModule::new(py, "fluxtrade_core").unwrap();
+            let built = fluxtrade_core(&module);
+            modules.set_item("atexit", real).unwrap();
+            built.unwrap();
+            let position = |name: &str| {
+                let callback = module.getattr(name).unwrap();
+                registered
+                    .iter()
+                    .position(|item| item.is(&callback))
+                    .unwrap_or_else(|| panic!("{name} is not registered with atexit"))
+            };
+            // atexit runs last-registered first: the logout drain precedes capture shutdown.
+            assert!(position("drain_rithmic_logouts") > position("shutdown_rithmic_capture"));
+            let drain = module.getattr("drain_rithmic_logouts").unwrap();
+            assert!(drain.call0().unwrap().extract::<bool>().is_ok());
         });
     }
 }
