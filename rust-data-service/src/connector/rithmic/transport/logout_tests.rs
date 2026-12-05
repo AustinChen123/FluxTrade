@@ -599,3 +599,97 @@ async fn close_is_not_maintenance_gated() {
     })
     .await;
 }
+
+fn residual_cleared(registry: &Registry, key: &SessionKey) -> bool {
+    let held: Vec<_> = ["cleared-a", "cleared-b", "cleared-c"]
+        .iter()
+        .map(|profile| registry.reserve(&profile_key(key, profile)))
+        .collect();
+    held.iter().all(Result::is_ok)
+}
+
+#[tokio::test]
+async fn drop_logs_out_on_the_finisher_then_closes_and_frees_slot() {
+    bounded(async {
+        fixture_vars!(listener, url, login, key, registry, _keep);
+        let server = tokio::spawn(async move {
+            let mut ws = serve_handshake(&listener, 30.0).await;
+            assert_template(ws.next().await.unwrap().unwrap(), 12);
+            reply_logout(&mut ws, &["0"]).await;
+            assert_close(ws.next().await.unwrap().unwrap());
+        });
+        let connection = connect_fixture(&url, login).await;
+        drop(connection);
+        server.await.unwrap();
+        // ResponseLogout removes the residual on the finisher (end_now); the ledger rows are on its threads.
+        let deadline = tokio::time::Instant::now() + LOGOUT_BUDGET;
+        while !residual_cleared(&registry, &key) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "confirmed logout must clear the residual"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn drop_ends_the_entry_before_it_returns() {
+    bounded(async {
+        fixture_vars!(listener, url, login, key, registry, _keep);
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let mut ws = serve_handshake(&listener, 30.0).await;
+            ws.send(Message::Binary(
+                codec::encode(&protocol::ForcedLogout { template_id: 77 })
+                    .unwrap()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            // A forced-out session sends no RequestLogout; the background close only sends Close.
+            assert_close(ws.next().await.unwrap().unwrap());
+            // Hold the peer Close so the background close keeps the connection core alive.
+            release_rx.await.unwrap();
+        });
+        let mut connection = connect_fixture(&url, login).await;
+        assert!(connection.next_event().await.is_err());
+        drop(connection);
+        let same = registry.reserve(&key);
+        assert!(
+            same.is_ok(),
+            "drop must end the entry before it returns: {:?}",
+            same.as_ref().err()
+        );
+        drop(same);
+        release_tx.send(()).unwrap();
+        server.await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn drop_during_panic_sends_no_logout_and_keeps_residual() {
+    bounded(async {
+        fixture_vars!(listener, url, login, key, registry, path, _keep);
+        let server = tokio::spawn(async move {
+            let mut ws = serve_handshake(&listener, 30.0).await;
+            match tokio::time::timeout(Duration::from_secs(1), ws.next()).await {
+                Ok(Some(Ok(Message::Binary(_)))) => panic!("unexpected logout during panic"),
+                Ok(Some(Err(_))) | Ok(None) | Ok(Some(Ok(Message::Close(_)))) | Err(_) => {}
+                Ok(Some(Ok(message))) => panic!("unexpected client message: {message:?}"),
+            }
+        });
+        let connection = connect_fixture(&url, login).await;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _held = connection;
+            panic!("planted panic while holding a Rithmic connection");
+        }));
+        assert!(result.is_err());
+        server.await.unwrap();
+        assert!(logout_events(&path).is_empty());
+        assert_residual(&registry, &key);
+    })
+    .await;
+}

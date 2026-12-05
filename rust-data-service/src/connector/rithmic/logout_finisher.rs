@@ -1,5 +1,6 @@
 use std::future::Future;
 use std::io;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::runtime::{Handle, Runtime};
@@ -7,7 +8,15 @@ use tracing::warn;
 
 pub(crate) struct Finisher {
     runtime: Runtime,
-    in_flight: Arc<(Mutex<usize>, Condvar)>,
+    in_flight: Arc<InFlight>,
+}
+
+/// R2f2: spawn_tracked runs inside RithmicConnection::drop, so submitting never takes a lock;
+/// only drain and the finishing guard use `idle` (lock-then-notify, so no wakeup is lost).
+struct InFlight {
+    count: AtomicUsize,
+    idle: Mutex<()>,
+    changed: Condvar,
 }
 
 impl Finisher {
@@ -19,7 +28,11 @@ impl Finisher {
             .build()?;
         Ok(Self {
             runtime,
-            in_flight: Arc::new((Mutex::new(0), Condvar::new())),
+            in_flight: Arc::new(InFlight {
+                count: AtomicUsize::new(0),
+                idle: Mutex::new(()),
+                changed: Condvar::new(),
+            }),
         })
     }
 
@@ -31,8 +44,7 @@ impl Finisher {
     where
         F: Future<Output = ()> + Send + 'static,
     {
-        let (count, _) = &*self.in_flight;
-        *count.lock().unwrap_or_else(|error| error.into_inner()) += 1;
+        self.in_flight.count.fetch_add(1, Ordering::SeqCst);
         let guard = InFlightGuard(Arc::clone(&self.in_flight));
         self.runtime.spawn(async move {
             let _guard = guard;
@@ -41,25 +53,33 @@ impl Finisher {
     }
 
     pub(crate) fn drain(&self, budget: Duration) -> bool {
-        let (count, changed) = &*self.in_flight;
-        let count = count.lock().unwrap_or_else(|error| error.into_inner());
-        let (count, _) = changed
-            .wait_timeout_while(count, budget.min(super::transport::LOGOUT_BUDGET), |n| {
-                *n > 0
+        let in_flight = &*self.in_flight;
+        let idle = in_flight
+            .idle
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let _idle = in_flight
+            .changed
+            .wait_timeout_while(idle, budget.min(super::transport::LOGOUT_BUDGET), |_| {
+                in_flight.count.load(Ordering::SeqCst) > 0
             })
             .unwrap_or_else(|error| error.into_inner());
-        *count == 0
+        in_flight.count.load(Ordering::SeqCst) == 0
     }
 }
 
-struct InFlightGuard(Arc<(Mutex<usize>, Condvar)>);
+struct InFlightGuard(Arc<InFlight>);
 
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
-        let (count, changed) = &*self.0;
-        let mut count = count.lock().unwrap_or_else(|error| error.into_inner());
-        *count = count.saturating_sub(1);
-        changed.notify_all();
+        self.0.count.fetch_sub(1, Ordering::SeqCst);
+        drop(
+            self.0
+                .idle
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()),
+        );
+        self.0.changed.notify_all();
     }
 }
 
@@ -77,11 +97,15 @@ pub(crate) fn global() -> Option<&'static Finisher> {
         .as_ref()
 }
 
+/// The finisher if it is already built; never builds it (close paths and exit).
+pub(crate) fn started() -> Option<&'static Finisher> {
+    GLOBAL.get().and_then(Option::as_ref)
+}
+
 /// Process exit (plan :406): waits at most LOGOUT_BUDGET for handed-off logouts and never
 /// builds the finisher. Call it only outside any runtime (spawn_blocking or a plain thread).
 pub(crate) fn drain_at_exit() -> bool {
-    let started = GLOBAL.get().and_then(Option::as_ref);
-    started.is_none_or(|finisher| finisher.drain(super::transport::LOGOUT_BUDGET))
+    started().is_none_or(|finisher| finisher.drain(super::transport::LOGOUT_BUDGET))
 }
 
 #[cfg(test)]
@@ -159,6 +183,30 @@ mod tests {
         let elapsed = start.elapsed();
         assert!(!drained);
         assert!((Duration::from_secs(2)..=Duration::from_millis(2500)).contains(&elapsed));
+    }
+
+    #[test]
+    fn spawn_tracked_does_not_wait_for_the_drain_lock() {
+        let finisher = std::sync::Arc::new(Finisher::new().unwrap());
+        let held = finisher.in_flight.idle.lock().unwrap();
+        let (done_tx, done_rx) = mpsc::channel();
+        let submitter = {
+            let finisher = std::sync::Arc::clone(&finisher);
+            thread::spawn(move || {
+                finisher.spawn_tracked(async {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                });
+                done_tx.send(()).unwrap();
+            })
+        };
+        let returned = done_rx.recv_timeout(Duration::from_secs(1));
+        drop(held);
+        submitter.join().unwrap();
+        assert!(returned.is_ok(), "spawn_tracked waited for the drain lock");
+        assert!(
+            finisher.drain(Duration::from_secs(2)),
+            "submitted work is still drained"
+        );
     }
 
     #[test]

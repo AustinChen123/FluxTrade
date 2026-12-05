@@ -462,7 +462,7 @@ enum IncomingMessage {
     Closed,
 }
 
-pub(crate) struct RithmicConnection {
+pub(crate) struct ConnectionCore {
     socket: RithmicSocket,
     session: RithmicSession,
     login_ledger: super::login_ledger::LoginGuard,
@@ -479,9 +479,50 @@ pub(crate) struct RithmicConnection {
 
 /// A connection whose RequestLogout write was attempted; `finish` waits for ResponseLogout and closes.
 pub(crate) struct LoggingOut {
-    connection: RithmicConnection,
+    connection: ConnectionCore,
     deadline: Instant,
     sent: bool,
+}
+
+/// Only `send_logout` and `Drop` take the core out, and both consume the wrapper.
+pub(crate) struct RithmicConnection(Option<ConnectionCore>);
+
+impl std::ops::Deref for RithmicConnection {
+    type Target = ConnectionCore;
+    fn deref(&self) -> &ConnectionCore {
+        self.0
+            .as_ref()
+            .expect("Rithmic connection core is present until consumed")
+    }
+}
+
+impl std::ops::DerefMut for RithmicConnection {
+    fn deref_mut(&mut self) -> &mut ConnectionCore {
+        self.0
+            .as_mut()
+            .expect("Rithmic connection core is present until consumed")
+    }
+}
+
+/// Plan :407 (R2f): dropping a live connection decides the logout. The entry ends now, so the same
+/// profile can reconnect at once; RequestLogout and Close run on the finisher. Panicking, or no
+/// finisher built: nothing is sent and Reservation::drop keeps the residual.
+impl Drop for RithmicConnection {
+    fn drop(&mut self) {
+        let Some(mut core) = self.0.take() else {
+            return;
+        };
+        if std::thread::panicking() {
+            return;
+        }
+        let Some(finisher) = super::logout_finisher::started() else {
+            return;
+        };
+        core.session_reservation.end_provisionally();
+        finisher.spawn_tracked(async move {
+            core.send_logout(LOGOUT_BUDGET).await.finish().await;
+        });
+    }
 }
 
 impl RithmicConnection {
@@ -489,8 +530,18 @@ impl RithmicConnection {
         self.send_logout(budget).await.finish().await
     }
 
-    /// Q2=B: once RequestLogout is written the registry entry ends at once (residual until ResponseLogout).
     pub(crate) async fn send_logout(mut self, budget: Duration) -> LoggingOut {
+        let core = self
+            .0
+            .take()
+            .expect("Rithmic connection core is present until consumed");
+        core.send_logout(budget).await
+    }
+}
+
+impl ConnectionCore {
+    /// Q2=B: once RequestLogout is written the registry entry ends at once (residual until ResponseLogout).
+    async fn send_logout(mut self, budget: Duration) -> LoggingOut {
         let budget = budget.min(LOGOUT_BUDGET);
         let deadline = deadline_after(budget).unwrap_or_else(|_| Instant::now());
         let mut sent = false;
@@ -1216,7 +1267,7 @@ pub(super) async fn connect_with_maintenance_guard_and_capture(
         }
     };
 
-    Ok(RithmicConnection {
+    Ok(RithmicConnection(Some(ConnectionCore {
         socket,
         session,
         login_ledger,
@@ -1229,7 +1280,7 @@ pub(super) async fn connect_with_maintenance_guard_and_capture(
         capture,
         #[cfg(test)]
         fail_next_send: false,
-    })
+    })))
 }
 
 fn session_reservation_target(
@@ -1269,7 +1320,7 @@ where
     Ok(())
 }
 
-impl RithmicConnection {
+impl ConnectionCore {
     #[cfg(test)]
     pub(crate) fn fail_next_send_for_test(&mut self) {
         self.fail_next_send = true;

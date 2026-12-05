@@ -1210,7 +1210,10 @@ async fn successful_connections_write_login_and_disconnect_events() {
         );
     }
     assert_eq!(observed, [1, 2, 3]);
-    drop(connections);
+    // R2f: a dropped connection logs out on the finisher, whose threads do not see this test's ledger path.
+    for connection in connections {
+        connection.close(LOGOUT_BUDGET).await;
+    }
     assert_eq!(server.await.unwrap(), 3);
     let lines: Vec<serde_json::Value> = std::fs::read_to_string(&path)
         .unwrap()
