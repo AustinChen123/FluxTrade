@@ -56,10 +56,7 @@ impl Command {
     pub(super) fn is_submission(&self) -> bool {
         matches!(
             self,
-            Self::Submit { .. }
-                | Self::SubmitBracket { .. }
-                | Self::Modify { .. }
-                | Self::ExitPosition { .. }
+            Self::Submit { .. } | Self::SubmitBracket { .. } | Self::Modify { .. }
         )
     }
 }

@@ -624,7 +624,9 @@ mod tests {
     };
     use super::*;
     use futures_util::{SinkExt, StreamExt};
+    use prost::Message as _;
     use rust_decimal_macros::dec;
+    use std::pin::Pin;
     use tokio::net::{TcpListener, TcpStream};
     use tokio::time::timeout;
     use tokio_tungstenite::{accept_async, tungstenite::protocol::Message, WebSocketStream};
@@ -980,6 +982,189 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn exit_after_failed_first_connect_reaches_provider() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let mut socket = serve_order_startup(&listener).await;
+            let request = timeout(Duration::from_secs(2), socket.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let Message::Binary(payload) = request else {
+                panic!("expected binary RequestExitPosition frame");
+            };
+            assert_eq!(codec::template_id(&payload).unwrap(), 3504);
+            let decoded = protocol::RequestExitPosition::decode(payload.as_ref()).unwrap();
+            send(
+                &mut socket,
+                codec::encode(&protocol::ResponseExitPosition {
+                    template_id: 3505,
+                    user_msg: decoded.user_msg.clone(),
+                    rq_handler_rp_code: vec!["0".to_string()],
+                    ..Default::default()
+                })
+                .unwrap(),
+            )
+            .await;
+            send(
+                &mut socket,
+                codec::encode(&protocol::ResponseExitPosition {
+                    template_id: 3505,
+                    user_msg: decoded.user_msg,
+                    rp_code: vec!["0".to_string()],
+                    ..Default::default()
+                })
+                .unwrap(),
+            )
+            .await;
+            let logout = timeout(Duration::from_secs(2), socket.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let Message::Binary(payload) = logout else {
+                panic!("expected binary RequestLogout frame");
+            };
+            assert_eq!(codec::template_id(&payload).unwrap(), 12);
+            send(
+                &mut socket,
+                codec::encode(&protocol::ResponseLogout {
+                    template_id: 13,
+                    rp_code: vec!["0".to_string()],
+                    ..Default::default()
+                })
+                .unwrap(),
+            )
+            .await;
+            assert_normal_close(
+                timeout(Duration::from_secs(1), socket.next())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap(),
+            );
+            (decoded.exchange.unwrap(), decoded.symbol.unwrap())
+        });
+
+        let (registry, profile) = super::super::transport::tests::fresh_test_registry();
+        let login = LoginParameters::new(
+            "test-user".to_string(),
+            "test-password".to_string(),
+            "test-system".to_string(),
+            "FluxTrade".to_string(),
+            "0.1.0".to_string(),
+            Plant::Order,
+        )
+        .unwrap()
+        .with_session_registry(registry, profile);
+        let (command_tx, command_rx) = mpsc::channel(1);
+        let (event_tx, _event_rx) = std_mpsc::channel();
+        let connected = Arc::new(AtomicBool::new(false));
+        let generation = Arc::new(AtomicU64::new(0));
+        let (ready_tx, ready_rx) = std_mpsc::sync_channel(1);
+        let connect_calls = Arc::new(AtomicU64::new(0));
+        let runtime_calls = Arc::clone(&connect_calls);
+        let runtime_generation = Arc::clone(&generation);
+        let runtime_url = url.clone();
+        let runtime_login = login.clone();
+        let lease = ProfileLease::acquire("exit-after-failed-first-connect-loopback").unwrap();
+        type ConnectOutput = Result<(
+            RithmicConnection,
+            AccountIdentity,
+            UserType,
+            Vec<TradeRoute>,
+        )>;
+        let runtime = tokio::spawn(run_with_connector(
+            lease,
+            command_rx,
+            event_tx,
+            Arc::clone(&connected),
+            runtime_generation,
+            ready_tx,
+            None,
+            move || -> Pin<Box<dyn Future<Output = ConnectOutput> + Send>> {
+                let attempt = runtime_calls.fetch_add(1, Ordering::SeqCst);
+                if attempt == 0 {
+                    return Box::pin(async {
+                        Err(retryable_order_session_failure(anyhow::anyhow!(
+                            "provider unavailable"
+                        )))
+                    });
+                }
+                let runtime = RuntimeConfig {
+                    url: runtime_url.clone(),
+                    login: runtime_login.clone(),
+                };
+                Box::pin(async move { connect_and_prepare_runtime(runtime, Some("ACCOUNT")).await })
+            },
+            outside_maintenance,
+        ));
+
+        ready_rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .unwrap();
+        timeout(Duration::from_secs(5), async {
+            while generation.load(Ordering::Acquire) != 1 || !connected.load(Ordering::Acquire) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let (submit_tx, submit_rx) = std_mpsc::sync_channel(1);
+        command_tx
+            .send(Command::Submit {
+                order: NewOrder {
+                    client_order_id: "blocked-after-failed-first-connect".to_string(),
+                    ..test_order()
+                },
+                deadline: Instant::now() + COMMAND_TIMEOUT,
+                reply: submit_tx,
+            })
+            .await
+            .unwrap();
+        let error = submit_rx
+            .recv_timeout(Duration::from_secs(1))
+            .unwrap()
+            .unwrap_err();
+        assert!(error.to_string().contains("blocked until reconciliation"));
+
+        let (exit_tx, exit_rx) = std_mpsc::sync_channel(1);
+        command_tx
+            .send(Command::ExitPosition {
+                position: ExitPosition {
+                    exchange: "CME".to_string(),
+                    symbol: "NQU6".to_string(),
+                    window_name: None,
+                },
+                deadline: Instant::now() + COMMAND_TIMEOUT,
+                reply: exit_tx,
+            })
+            .await
+            .unwrap();
+        exit_rx
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap();
+
+        command_tx.send(Command::Shutdown).await.unwrap();
+        timeout(Duration::from_secs(3), runtime)
+            .await
+            .unwrap()
+            .unwrap();
+        let (exchange, symbol) = timeout(Duration::from_secs(3), server)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(exchange, "CME");
+        assert_eq!(symbol, "NQU6");
+        assert_eq!(connect_calls.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1605,7 +1790,7 @@ mod tests {
 
         assert_eq!(
             commands.map(|command| command.is_submission()),
-            [true, true, true, false, true, false, false]
+            [true, true, true, false, false, false, false]
         );
     }
 
