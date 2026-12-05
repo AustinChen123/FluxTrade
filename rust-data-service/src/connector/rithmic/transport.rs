@@ -540,6 +540,16 @@ impl RithmicConnection {
 }
 
 impl ConnectionCore {
+    /// R2h: sent from the live connection, so a failure or cancel after login_ok drops it into the Drop logout.
+    async fn send_initial_heartbeat(&mut self, frame: Vec<u8>) -> Result<()> {
+        ensure_provider_io_allowed(self.maintenance_active.as_ref())?;
+        #[cfg(test)]
+        super::login_ledger::wait_before_heartbeat_for_test().await;
+        send_binary(&mut self.socket, frame, self.response_timeout).await?;
+        self.heartbeat_deadline = deadline_after(self.response_timeout)?;
+        Ok(())
+    }
+
     /// Q2=B: once RequestLogout is written the registry entry ends at once (residual until ResponseLogout).
     async fn send_logout(mut self, budget: Duration) -> LoggingOut {
         let budget = budget.min(LOGOUT_BUDGET);
@@ -1252,35 +1262,26 @@ pub(super) async fn connect_with_maintenance_guard_and_capture(
         }
     };
 
-    let heartbeat_deadline = async {
-        ensure_provider_io_allowed(maintenance_active.as_ref())?;
-        #[cfg(test)]
-        super::login_ledger::wait_before_heartbeat_for_test().await;
-        send_binary(&mut socket, login_exchange, response_timeout).await?;
-        deadline_after(response_timeout)
-    }
-    .await;
-    let heartbeat_deadline = match heartbeat_deadline {
-        Ok(deadline) => deadline,
-        Err(error) => {
-            return Err(mark_connect_phase(error, ConnectPhase::InitialHeartbeat));
-        }
-    };
-
-    Ok(RithmicConnection(Some(ConnectionCore {
+    // The deadline is a stale placeholder until the heartbeat is sent; next_event never runs before then.
+    let mut connection = RithmicConnection(Some(ConnectionCore {
         socket,
         session,
         login_ledger,
         session_reservation,
         response_timeout,
-        heartbeat_deadline,
+        heartbeat_deadline: Instant::now(),
         awaiting_heartbeat: true,
         maintenance_active,
         capture_connection_id: super::capture::next_connection_id(),
         capture,
         #[cfg(test)]
         fail_next_send: false,
-    })))
+    }));
+    connection
+        .send_initial_heartbeat(login_exchange)
+        .await
+        .map_err(|error| mark_connect_phase(error, ConnectPhase::InitialHeartbeat))?;
+    Ok(connection)
 }
 
 fn session_reservation_target(
@@ -3248,6 +3249,16 @@ pub(crate) mod tests {
         listener: &TcpListener,
         heartbeat_interval: f64,
     ) -> WebSocketStream<TcpStream> {
+        let mut login = serve_login_reply(listener, heartbeat_interval).await;
+        assert_template(login.next().await.unwrap().unwrap(), 18);
+        login
+    }
+
+    /// Serves discovery and the login reply, and leaves the initial heartbeat unread.
+    pub(crate) async fn serve_login_reply(
+        listener: &TcpListener,
+        heartbeat_interval: f64,
+    ) -> WebSocketStream<TcpStream> {
         let (stream, _) = listener.accept().await.unwrap();
         let mut discovery = accept_async(stream).await.unwrap();
         assert_template(discovery.next().await.unwrap().unwrap(), 16);
@@ -3290,7 +3301,6 @@ pub(crate) mod tests {
             ))
             .await
             .unwrap();
-        assert_template(login.next().await.unwrap().unwrap(), 18);
         login
     }
 

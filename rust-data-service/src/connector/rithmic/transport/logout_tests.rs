@@ -3,7 +3,7 @@ use super::super::{
     session::{LoginParameters, Plant},
     session_registry::{Refusal, Registry, SessionKey},
 };
-use super::tests::{assert_template, send_heartbeat_response, serve_handshake};
+use super::tests::{assert_template, send_heartbeat_response, serve_handshake, serve_login_reply};
 use super::*;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
@@ -690,6 +690,107 @@ async fn drop_during_panic_sends_no_logout_and_keeps_residual() {
         server.await.unwrap();
         assert!(logout_events(&path).is_empty());
         assert_residual(&registry, &key);
+    })
+    .await;
+}
+
+/// Polls like `drop_logs_out_on_the_finisher_then_closes_and_frees_slot`: the finisher clears the residual.
+async fn assert_residual_clears(registry: &Registry, key: &SessionKey) {
+    let deadline = tokio::time::Instant::now() + LOGOUT_BUDGET;
+    while !residual_cleared(registry, key) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "confirmed logout must clear the residual"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Dropping the connection ends its entry before the drop returns, so the same profile can reconnect at once.
+fn assert_entry_ended(registry: &Registry, key: &SessionKey) {
+    let same = registry.reserve(key);
+    assert!(
+        same.is_ok(),
+        "a dropped connection must end its entry at once: {:?}",
+        same.as_ref().err()
+    );
+}
+
+/// Plan R2h: a connect that fails after login_ok but before the initial heartbeat still logs out.
+#[tokio::test]
+async fn initial_heartbeat_deadline_failure_logs_out_on_the_finisher() {
+    bounded(async {
+        fixture_vars!(listener, url, login, key, registry, _keep);
+        let server = tokio::spawn(async move {
+            let mut ws = serve_handshake(&listener, 30.0).await;
+            assert_template(ws.next().await.unwrap().unwrap(), 12);
+            reply_logout(&mut ws, &["0"]).await;
+            assert_close(ws.next().await.unwrap().unwrap());
+        });
+        let error = match connect(&url, login, Duration::MAX).await {
+            Ok(_) => panic!("out-of-range initial heartbeat deadline must fail"),
+            Err(error) => error,
+        };
+        assert_eq!(connect_phase(&error), "initial_heartbeat");
+        assert_eq!(connect_failure_kind(&error), "unclassified");
+        assert_entry_ended(&registry, &key);
+        server.await.unwrap();
+        assert_residual_clears(&registry, &key).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn cancel_after_login_ok_before_initial_heartbeat_logs_out() {
+    bounded(async {
+        fixture_vars!(listener, url, login, key, registry, _keep);
+        let server = tokio::spawn(async move {
+            let mut ws = serve_login_reply(&listener, 30.0).await;
+            assert_template(ws.next().await.unwrap().unwrap(), 12);
+            reply_logout(&mut ws, &["0"]).await;
+            assert_close(ws.next().await.unwrap().unwrap());
+        });
+        let reached = Arc::new(tokio::sync::Notify::new());
+        super::super::login_ledger::pause_before_heartbeat_for_test(Some(reached.clone()));
+        tokio::select! {
+            result = connect(&url, login, Duration::from_secs(3)) => {
+                panic!("connect must stall before the initial heartbeat, ok={}", result.is_ok())
+            }
+            () = reached.notified() => {}
+        }
+        super::super::login_ledger::pause_before_heartbeat_for_test(None);
+        assert_entry_ended(&registry, &key);
+        server.await.unwrap();
+        assert_residual_clears(&registry, &key).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn maintenance_between_login_ok_and_initial_heartbeat_logs_out() {
+    bounded(async {
+        fixture_vars!(listener, url, login, key, registry, path, _keep);
+        let server = tokio::spawn(async move {
+            let mut ws = serve_login_reply(&listener, 30.0).await;
+            assert_template(ws.next().await.unwrap().unwrap(), 12);
+            reply_logout(&mut ws, &["0"]).await;
+            assert_close(ws.next().await.unwrap().unwrap());
+        });
+        // login_ok is written synchronously, so this first turns true at the heartbeat gate.
+        let guard = test_maintenance_guard_from_bool(move || {
+            std::fs::read_to_string(&path)
+                .is_ok_and(|ledger| ledger.contains("\"event\":\"login_ok\""))
+        });
+        let error = match connect_with_maintenance_guard(&url, login, Duration::from_secs(3), guard)
+            .await
+        {
+            Ok(_) => panic!("maintenance after login_ok must fail the connect"),
+            Err(error) => error,
+        };
+        assert_eq!(connect_phase(&error), "initial_heartbeat");
+        assert_eq!(connect_failure_kind(&error), "maintenance");
+        server.await.unwrap();
+        assert_residual_clears(&registry, &key).await;
     })
     .await;
 }

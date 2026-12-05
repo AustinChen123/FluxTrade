@@ -1,5 +1,5 @@
 use super::super::{codec, protocol};
-use super::tests::{assert_template, login, serve_handshake};
+use super::tests::{assert_template, login, serve_handshake, serve_login_reply};
 use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::net::TcpListener;
@@ -1661,14 +1661,21 @@ async fn post_login_heartbeat_deadline_failure_settles_counted_guard_once() {
     let (_temp, path) = ledger_path();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ws://{}", listener.local_addr().unwrap());
-    let server = tokio::spawn(async move { serve_handshake(&listener, 30.0).await });
+    let server = tokio::spawn(async move {
+        let mut socket = serve_handshake(&listener, 30.0).await;
+        assert_template(socket.next().await.unwrap().unwrap(), 12);
+    });
     let result = connect(&url, login(), Duration::MAX).await;
     assert!(result.is_err());
-    drop(server.await.unwrap());
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap();
+    // The guard settles with the connection on the finisher thread (R2h), whose ledger path is not this one.
     let content = std::fs::read_to_string(&path).unwrap();
     assert_eq!(content.matches("\"event\":\"login_ok\"").count(), 1);
-    assert_eq!(content.matches("\"event\":\"disconnect\"").count(), 1);
-    assert_disconnect_sessions(&path, &[0]);
+    assert_eq!(content.matches("\"event\":\"disconnect\"").count(), 0);
+    assert_disconnect_sessions(&path, &[]);
 }
 
 #[tokio::test]
@@ -1676,7 +1683,10 @@ async fn initial_heartbeat_timeout_cancellation_after_login_ok_settles_guard_onc
     let (_temp, path) = ledger_path();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ws://{}", listener.local_addr().unwrap());
-    let server = tokio::spawn(async move { serve_handshake(&listener, 30.0).await });
+    let server = tokio::spawn(async move {
+        let mut socket = serve_login_reply(&listener, 30.0).await;
+        assert_template(socket.next().await.unwrap().unwrap(), 12);
+    });
     let reached_login_ok = std::sync::Arc::new(tokio::sync::Notify::new());
     super::super::login_ledger::pause_before_heartbeat_for_test(Some(reached_login_ok.clone()));
     let task = tokio::spawn(async move {
@@ -1691,11 +1701,16 @@ async fn initial_heartbeat_timeout_cancellation_after_login_ok_settles_guard_onc
         .unwrap();
     assert!(task.await.unwrap().is_err());
     super::super::login_ledger::pause_before_heartbeat_for_test(None);
-    server.abort();
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap();
+    // The cancelled connect logs out on the finisher (R2h); its guard settles on that thread's ledger path.
     let content = std::fs::read_to_string(&path).unwrap();
     assert_eq!(content.matches("\"event\":\"login_ok\"").count(), 1);
-    assert_eq!(content.matches("\"event\":\"disconnect\"").count(), 1);
-    assert_disconnect_sessions(&path, &[0]);
+    assert_eq!(content.matches("\"event\":\"login_sent\"").count(), 1);
+    assert_eq!(content.matches("\"event\":\"disconnect\"").count(), 0);
+    assert_disconnect_sessions(&path, &[]);
 }
 
 #[tokio::test]
