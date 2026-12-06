@@ -66,18 +66,29 @@ services:
       POSTGRES_DB: ${POSTGRES_DB:-fluxtrade}
     command: ["alembic", "-c", "/app/database/alembic.ini", "upgrade", "head"]
 
+  rithmic-registry-init:
+    image: ${RUST_DATA_IMAGE:-fluxtrade-rust-data:local}
+    restart: "no"
+    user: "0:0"
+    entrypoint: ["install", "-d", "-o", "1000", "-g", "1000", "-m", "0700", "/var/lib/fluxtrade/rithmic-sessions"]
+    volumes:
+      - rithmic_session_registry:/var/lib/fluxtrade
+
   rust-data:
     image: ${RUST_DATA_IMAGE:-fluxtrade-rust-data:local}
     build:
       context: ./rust-data-service
       dockerfile: Dockerfile
     restart: unless-stopped
+    user: "1000:1000"
     depends_on:
       redis:
         condition: service_healthy
       db:
         condition: service_healthy
       migrate:
+        condition: service_completed_successfully
+      rithmic-registry-init:
         condition: service_completed_successfully
     environment:
       FLUXTRADE_ENVIRONMENT: ${FLUXTRADE_ENVIRONMENT:?FLUXTRADE_ENVIRONMENT is required}
@@ -104,9 +115,11 @@ services:
       RITHMIC_EXCHANGE: ${RITHMIC_EXCHANGE:-}
       RITHMIC_SYMBOL: ${RITHMIC_SYMBOL:-}
       FLUXTRADE_CREDENTIALS_PATH: /run/secrets/fluxtrade/credentials.toml
+      RITHMIC_SESSION_REGISTRY_DIR: /var/lib/fluxtrade/rithmic-sessions
     command: ["live"]
     volumes:
       - ${FLUXTRADE_SECRETS_DIR:?FLUXTRADE_SECRETS_DIR is required}:/run/secrets/fluxtrade:ro
+      - rithmic_session_registry:/var/lib/fluxtrade
     deploy:
       resources:
         limits:
@@ -124,6 +137,7 @@ services:
       context: .
       dockerfile: python-strategy/Dockerfile
     restart: unless-stopped
+    pid: "service:rust-data"
     depends_on:
       redis:
         condition: service_healthy
@@ -133,6 +147,8 @@ services:
         condition: service_completed_successfully
       rust-data:
         condition: service_started
+      rithmic-registry-init:
+        condition: service_completed_successfully
     environment:
       FLUXTRADE_ENVIRONMENT: ${FLUXTRADE_ENVIRONMENT:?FLUXTRADE_ENVIRONMENT is required}
       REDIS_HOST: redis
@@ -163,6 +179,7 @@ services:
       RITHMIC_ACCOUNT_ID: ${RITHMIC_ACCOUNT_ID:-}
       RITHMIC_INSTRUMENTS_JSON: ${RITHMIC_INSTRUMENTS_JSON:-}
       FLUXTRADE_CREDENTIALS_PATH: /run/secrets/fluxtrade/credentials.toml
+      RITHMIC_SESSION_REGISTRY_DIR: /var/lib/fluxtrade/rithmic-sessions
       RISK_MAX_SINGLE_ORDER_NOTIONAL_PCT: ${RISK_MAX_SINGLE_ORDER_NOTIONAL_PCT:-0.05}
       RISK_DAILY_LOSS_CIRCUIT_BREAKER_PCT: ${RISK_DAILY_LOSS_CIRCUIT_BREAKER_PCT:-0.05}
       RISK_MAX_ORDERS_PER_MINUTE: ${RISK_MAX_ORDERS_PER_MINUTE:-10}
@@ -180,6 +197,7 @@ services:
       STRATEGY_ARTIFACTS_PATH: /app/strategy_artifacts
     volumes:
       - ${FLUXTRADE_SECRETS_DIR:?FLUXTRADE_SECRETS_DIR is required}:/run/secrets/fluxtrade:ro
+      - rithmic_session_registry:/var/lib/fluxtrade
     deploy:
       resources:
         limits:
@@ -337,6 +355,7 @@ services:
         max-file: "3"
 
 volumes:
+  rithmic_session_registry:
   postgres_data:
   control_plane_jobs:
   prometheus_data:

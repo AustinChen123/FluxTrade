@@ -7,6 +7,7 @@ use std::{collections::HashMap, fs, path::Path};
 use std::sync::{Mutex, OnceLock};
 
 const CREDENTIALS_PATH_ENV: &str = "FLUXTRADE_CREDENTIALS_PATH";
+const SESSION_REGISTRY_DIR_ENV: &str = "RITHMIC_SESSION_REGISTRY_DIR";
 
 pub(crate) struct RuntimeConfig {
     pub url: String,
@@ -131,10 +132,21 @@ pub(crate) fn load(profile: &str, plant: Plant) -> Result<RuntimeConfig> {
     let credentials_dir = canonical_path
         .parent()
         .context("Rithmic credentials path has no parent directory")?;
-    config.login = config
-        .login
-        .with_session_registry(credentials_dir.join("rithmic-sessions"), profile.to_owned());
+    config.login = config.login.with_session_registry(
+        session_registry_dir(std::env::var_os(SESSION_REGISTRY_DIR_ENV), credentials_dir),
+        profile.to_owned(),
+    );
     Ok(config)
+}
+
+fn session_registry_dir(
+    override_dir: Option<std::ffi::OsString>,
+    credentials_dir: &Path,
+) -> std::path::PathBuf {
+    match override_dir.filter(|path| !path.is_empty()) {
+        Some(path) => path.into(),
+        None => credentials_dir.join("rithmic-sessions"),
+    }
 }
 
 fn parse(contents: &str, profile: &str, plant: Plant) -> Result<RuntimeConfig> {
@@ -194,6 +206,30 @@ password = "secret"
 system_name = "test-system"
 url = "example.invalid:443"
 "#;
+
+    #[test]
+    fn registry_dir_override_wins() {
+        assert_eq!(
+            session_registry_dir(
+                Some("/var/lib/fluxtrade/rithmic-sessions".into()),
+                Path::new("/credentials")
+            ),
+            Path::new("/var/lib/fluxtrade/rithmic-sessions")
+        );
+    }
+
+    #[test]
+    fn registry_dir_defaults_next_to_credentials() {
+        let expected = Path::new("/credentials/rithmic-sessions");
+        assert_eq!(
+            session_registry_dir(None, Path::new("/credentials")),
+            expected
+        );
+        assert_eq!(
+            session_registry_dir(Some("".into()), Path::new("/credentials")),
+            expected
+        );
+    }
 
     #[test]
     fn profile_maps_to_tls_runtime_config_without_exposing_secrets() {
