@@ -348,7 +348,6 @@ def test_close_releases_the_last_order_client_reference():
 
     adapter.close()
 
-    # CPython frees it here, which runs the Rust Drop -> Shutdown -> logout.
     assert clients[0]() is None
 
 

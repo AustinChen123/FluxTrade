@@ -157,6 +157,12 @@ def _configure_main(monkeypatch: Any, engine_db: Engine, composition: Any,
     monkeypatch.setattr(main_module.signal, "signal", lambda *_a: None)
 
     class RedisProbe:
+        def __init__(self) -> None:
+            self.keys: set[str] = set()
+
+        def exists(self, *keys: str) -> int:
+            return sum(key in self.keys for key in keys)
+
         def hgetall(self, _key: str) -> dict[object, object]:
             return {}
 
