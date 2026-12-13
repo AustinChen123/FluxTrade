@@ -306,10 +306,6 @@ async fn order_stage(
     account_id: Option<&str>,
     recovery: Option<RecoveryQuery<'_>>,
 ) -> Result<OrderStage> {
-    wait_for_heartbeat(order_connection, "ORDER")
-        .await
-        .context(LedgerSnapshotFailure::ORDER_HEARTBEAT)?;
-
     let account = discover_order_account(order_connection, account_id).await?;
 
     let orders = request_stable_order_snapshot(order_connection, &account.identity)
@@ -377,11 +373,7 @@ async fn run_with_recovery_guarded(
     recovery: Option<RecoveryQuery<'_>>,
     maintenance_active: MaintenanceGuard,
 ) -> Result<RemoteLedgerSnapshot> {
-    let account_id =
-        normalize_account_id(account_id).context(LedgerSnapshotFailure::REQUEST_VALIDATION)?;
-    if let Some(recovery) = recovery.as_ref() {
-        validate_recovery_query(recovery).context(LedgerSnapshotFailure::REQUEST_VALIDATION)?;
-    }
+    let account_id = validate_request(account_id, recovery.as_ref())?;
 
     let order_runtime =
         config::load(profile, Plant::Order).context(LedgerSnapshotFailure::ORDER_CONFIG)?;
@@ -393,7 +385,13 @@ async fn run_with_recovery_guarded(
     )
     .await
     .context(LedgerSnapshotFailure::ORDER_CONNECT)?;
-    let order_stage = order_stage(&mut order_connection, account_id, recovery).await;
+    let order_stage = async {
+        wait_for_heartbeat(&mut order_connection, "ORDER")
+            .await
+            .context(LedgerSnapshotFailure::ORDER_HEARTBEAT)?;
+        order_stage(&mut order_connection, account_id, recovery).await
+    }
+    .await;
     hand_off_logout(order_connection).await;
     let (account, orders, order_history, fills) = order_stage?;
 
@@ -407,7 +405,13 @@ async fn run_with_recovery_guarded(
     )
     .await
     .context(LedgerSnapshotFailure::PNL_CONNECT)?;
-    let pnl_stage = pnl_stage(&mut pnl_connection, &account.identity).await;
+    let pnl_stage = async {
+        wait_for_heartbeat(&mut pnl_connection, "PNL")
+            .await
+            .context(LedgerSnapshotFailure::PNL_HEARTBEAT)?;
+        pnl_stage(&mut pnl_connection, &account.identity).await
+    }
+    .await;
     hand_off_logout(pnl_connection).await;
     let (positions, account_summary) = pnl_stage?;
 
@@ -421,6 +425,41 @@ async fn run_with_recovery_guarded(
     })
 }
 
+/// D11-D1: one snapshot on ORDER and PNL connections the caller holds, each already past its
+/// login heartbeat confirmation. Never logs either out; the caller keeps both on success or error.
+#[allow(dead_code)] // D3 holds both ends in emergency.rs and calls this.
+pub(crate) async fn snapshot_on_connections(
+    order_connection: &mut RithmicConnection,
+    pnl_connection: &mut RithmicConnection,
+    account_id: Option<&str>,
+    recovery: Option<RecoveryQuery<'_>>,
+) -> Result<RemoteLedgerSnapshot> {
+    let account_id = validate_request(account_id, recovery.as_ref())?;
+    let (account, orders, order_history, fills) =
+        order_stage(order_connection, account_id, recovery).await?;
+    let (positions, account_summary) = pnl_stage(pnl_connection, &account.identity).await?;
+    Ok(RemoteLedgerSnapshot {
+        account,
+        orders,
+        order_history,
+        fills,
+        positions,
+        account_summary,
+    })
+}
+
+fn validate_request<'a>(
+    account_id: Option<&'a str>,
+    recovery: Option<&RecoveryQuery<'_>>,
+) -> Result<Option<&'a str>> {
+    let account_id =
+        normalize_account_id(account_id).context(LedgerSnapshotFailure::REQUEST_VALIDATION)?;
+    if let Some(recovery) = recovery {
+        validate_recovery_query(recovery).context(LedgerSnapshotFailure::REQUEST_VALIDATION)?;
+    }
+    Ok(account_id)
+}
+
 async fn pnl_stage(
     pnl_connection: &mut RithmicConnection,
     account: &AccountIdentity,
@@ -428,9 +467,6 @@ async fn pnl_stage(
     Vec<InstrumentPositionSnapshot>,
     Option<AccountSummarySnapshot>,
 )> {
-    wait_for_heartbeat(pnl_connection, "PNL")
-        .await
-        .context(LedgerSnapshotFailure::PNL_HEARTBEAT)?;
     pnl_connection
         .send_payload(
             ledger::pnl_position_snapshot_request(PNL_SNAPSHOT_KEY, account)
@@ -1300,5 +1336,180 @@ pnl_snapshot|pnl_snapshot_failed|PNL snapshot failed";
             PnlSnapshotEvent::Account(summary()),
         )
         .is_err());
+    }
+
+    mod held {
+        use super::super::super::{codec, protocol};
+        use super::*;
+        use futures_util::{SinkExt, StreamExt};
+        use tokio::net::{TcpListener, TcpStream};
+        use tokio_tungstenite::{tungstenite::Message, WebSocketStream};
+
+        type Socket = WebSocketStream<TcpStream>;
+
+        async fn expect_request(socket: &mut Socket, template_id: i32) {
+            loop {
+                let message = tokio::time::timeout(Duration::from_secs(3), socket.next())
+                    .await
+                    .expect("client frame within 3 s")
+                    .unwrap()
+                    .unwrap();
+                if let Message::Ping(bytes) = message {
+                    socket.send(Message::Pong(bytes)).await.unwrap();
+                    continue;
+                }
+                return transport::tests::assert_template(message, template_id);
+            }
+        }
+
+        async fn reply(socket: &mut Socket, payload: Vec<u8>) {
+            socket.send(Message::Binary(payload.into())).await.unwrap();
+        }
+
+        /// Login, then the heartbeat confirmation the client waits for after connect.
+        async fn serve_login(listener: &TcpListener) -> Socket {
+            let mut socket = transport::tests::serve_handshake(listener, 30.0).await;
+            transport::tests::send_heartbeat_response(&mut socket).await;
+            socket
+        }
+
+        async fn serve_order_snapshot(socket: &mut Socket) {
+            expect_request(socket, 300).await;
+            let login_info = protocol::ResponseLoginInfo {
+                template_id: 301,
+                user_msg: vec![LOGIN_INFO_KEY.into()],
+                rp_code: vec!["0".into()],
+                fcm_id: Some("FCM".into()),
+                ib_id: Some("IB".into()),
+                user_type: Some(3),
+                ..Default::default()
+            };
+            reply(socket, codec::encode(&login_info).unwrap()).await;
+            expect_request(socket, 302).await;
+            let account = protocol::ResponseAccountList {
+                template_id: 303,
+                user_msg: vec![ACCOUNT_LIST_KEY.into()],
+                rq_handler_rp_code: vec!["0".into()],
+                fcm_id: Some("FCM".into()),
+                ib_id: Some("IB".into()),
+                account_id: Some("ACCOUNT".into()),
+                ..Default::default()
+            };
+            reply(socket, codec::encode(&account).unwrap()).await;
+            let completed = protocol::ResponseAccountList {
+                template_id: 303,
+                user_msg: vec![ACCOUNT_LIST_KEY.into()],
+                rp_code: vec!["0".into()],
+                ..Default::default()
+            };
+            reply(socket, codec::encode(&completed).unwrap()).await;
+            expect_request(socket, 320).await;
+            let orders = protocol::ResponseShowOrders {
+                template_id: 321,
+                user_msg: vec![format!("{ORDER_SNAPSHOT_KEY}-1")],
+                rp_code: vec!["7".into(), "no data".into()],
+                ..Default::default()
+            };
+            reply(socket, codec::encode(&orders).unwrap()).await;
+        }
+
+        async fn serve_pnl_snapshot(socket: &mut Socket, rp_code: &[&str]) {
+            expect_request(socket, 402).await;
+            let pnl = protocol::ResponsePnLPositionSnapshot {
+                template_id: 403,
+                user_msg: vec![PNL_SNAPSHOT_KEY.into()],
+                rp_code: rp_code.iter().map(|code| code.to_string()).collect(),
+                ..Default::default()
+            };
+            reply(socket, codec::encode(&pnl).unwrap()).await;
+        }
+
+        async fn connect_held(profile: &str, plant: Plant) -> RithmicConnection {
+            let runtime = config::load(profile, plant).unwrap();
+            let mut connection = transport::connect(&runtime.url, runtime.login, RESPONSE_TIMEOUT)
+                .await
+                .unwrap();
+            wait_for_heartbeat(&mut connection, "held").await.unwrap();
+            connection
+        }
+
+        /// Runs the scripted snapshots on one held ORDER+PNL pair, then proves no frame
+        /// (RequestLogout included) followed and no second login reached the listener.
+        async fn run_held_pair(pnl_codes: [&'static [&'static str]; 2]) -> Vec<Result<()>> {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let profile = config::TestProfile::for_loopback(listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                let mut order = serve_login(&listener).await;
+                let mut pnl = serve_login(&listener).await;
+                for codes in pnl_codes {
+                    serve_order_snapshot(&mut order).await;
+                    serve_pnl_snapshot(&mut pnl, codes).await;
+                }
+                (listener, order, pnl)
+            });
+            let mut order = connect_held(&profile.profile, Plant::Order).await;
+            let mut pnl = connect_held(&profile.profile, Plant::Pnl).await;
+            let mut results = Vec::new();
+            for _ in pnl_codes {
+                let result = snapshot_on_connections(&mut order, &mut pnl, None, None).await;
+                results.push(result.map(|snapshot| {
+                    assert_eq!(snapshot.account.identity.account_id, "ACCOUNT");
+                }));
+            }
+            let (listener, mut order_socket, mut pnl_socket) = server.await.unwrap();
+            for socket in [&mut order_socket, &mut pnl_socket] {
+                let next = tokio::time::timeout(Duration::from_millis(200), socket.next()).await;
+                assert!(next.is_err(), "held connection wrote {next:?}");
+            }
+            let relogin = tokio::time::timeout(Duration::from_millis(50), listener.accept()).await;
+            assert!(relogin.is_err(), "a held snapshot logged in again");
+            drop((order, pnl));
+            results
+        }
+
+        #[tokio::test]
+        async fn borrowed_snapshot_keeps_connections() {
+            let _guard = crate::process_guard::flock();
+            for result in run_held_pair([&["0"], &["0"]]).await {
+                result.unwrap();
+            }
+        }
+
+        #[tokio::test]
+        async fn borrowed_snapshot_error_keeps_connection() {
+            let _guard = crate::process_guard::flock();
+            let results = run_held_pair([&["1", "denied"], &["0"]]).await;
+            // Same context the old path reports for this reply (ledger_pnl_stage_failure_still_hands_the_logout_to_the_finisher).
+            assert_eq!(
+                results[0]
+                    .as_ref()
+                    .unwrap_err()
+                    .downcast_ref::<LedgerSnapshotFailure>(),
+                Some(&LedgerSnapshotFailure::PNL_SNAPSHOT)
+            );
+            // The caller still owns both ends: the next snapshot runs on the same pair.
+            assert!(results[1].is_ok());
+        }
+
+        #[tokio::test]
+        async fn connected_snapshot_logs_out_order_before_pnl_login() {
+            let _guard = crate::process_guard::flock();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let profile = config::TestProfile::for_loopback(listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                let mut order = serve_login(&listener).await;
+                serve_order_snapshot(&mut order).await;
+                let mut pnl = transport::tests::serve_handshake(&listener, 30.0).await;
+                // Written before the PNL connect began, so it is already readable here.
+                expect_request(&mut order, 12).await;
+                transport::tests::send_heartbeat_response(&mut pnl).await;
+                serve_pnl_snapshot(&mut pnl, &["0"]).await;
+                expect_request(&mut pnl, 12).await;
+            });
+            run_with_recovery_guarded(&profile.profile, None, None, transport::maintenance_guard())
+                .await
+                .unwrap();
+            server.await.unwrap();
+        }
     }
 }
