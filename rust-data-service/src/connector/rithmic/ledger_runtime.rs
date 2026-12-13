@@ -91,7 +91,7 @@ struct RetryableLedgerFailure {
     source: anyhow::Error,
 }
 
-fn mark_retryable_ledger(error: anyhow::Error) -> anyhow::Error {
+pub(crate) fn mark_retryable_ledger(error: anyhow::Error) -> anyhow::Error {
     RetryableLedgerFailure { source: error }.into()
 }
 

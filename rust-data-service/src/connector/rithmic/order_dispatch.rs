@@ -1,5 +1,6 @@
 use super::{
     ledger::{self, AccountIdentity, OrderSnapshot, UserType},
+    ledger_runtime::OrderStage,
     order::TradeRoute,
     order_command::{self, BracketOrder, ExitPosition, NewOrder, OrderAck, ProtectionModification},
     order_pending::{Pending, SubmitKind},
@@ -49,6 +50,12 @@ pub(super) enum Command {
         deadline: Instant,
         reply: Reply<Option<OrderSnapshot>>,
     },
+    /// D11-D2b2: the ORDER half of a ledger snapshot on the runtime's line (recovery None, R1).
+    Snapshot {
+        account_id: Option<String>,
+        deadline: Instant,
+        reply: Reply<OrderStage>,
+    },
     Shutdown,
 }
 
@@ -58,6 +65,11 @@ impl Command {
             self,
             Self::Submit { .. } | Self::SubmitBracket { .. } | Self::Modify { .. }
         )
+    }
+
+    /// R3: the commands that end a running snapshot instead of meeting busy.
+    pub(super) fn is_close(&self) -> bool {
+        matches!(self, Self::Cancel { .. } | Self::ExitPosition { .. })
     }
 }
 
@@ -287,7 +299,8 @@ pub(super) async fn begin_command(
                 reply,
             }))
         }
-        Command::Shutdown => Ok(None),
+        // run_connected runs snapshots itself; they never become a Pending.
+        Command::Snapshot { .. } | Command::Shutdown => Ok(None),
     }
 }
 
@@ -327,6 +340,9 @@ pub(super) fn reject_command(command: Command, message: &str) {
             let _ = reply.send(Err(anyhow::anyhow!(message.to_string())));
         }
         Command::Lookup { reply, .. } => {
+            let _ = reply.send(Err(anyhow::anyhow!(message.to_string())));
+        }
+        Command::Snapshot { reply, .. } => {
             let _ = reply.send(Err(anyhow::anyhow!(message.to_string())));
         }
         Command::Shutdown => {}
