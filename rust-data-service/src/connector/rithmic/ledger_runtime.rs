@@ -313,6 +313,10 @@ pub(crate) enum StageRead {
 pub(crate) trait OrderLine {
     async fn stage_send(&mut self, payload: Vec<u8>) -> Result<()>;
     async fn stage_next(&mut self, read: StageRead) -> Result<Vec<u8>>;
+    /// R2 on a shared line: a live update for the account arrived during the last Orders read.
+    fn take_live_update(&mut self) -> bool {
+        false
+    }
 }
 
 impl OrderLine for RithmicConnection {
@@ -695,7 +699,8 @@ async fn request_stable_order_snapshot(
         .await
         .flatten_timeout("Rithmic order snapshot timed out")?;
         orders.sort_by(|left, right| left.basket_id.cmp(&right.basket_id));
-        if order_snapshot_attempt_is_authoritative(interleaved_notification) {
+        let live_update = connection.take_live_update();
+        if order_snapshot_attempt_is_authoritative(interleaved_notification || live_update) {
             return Ok(orders);
         }
         warn!(

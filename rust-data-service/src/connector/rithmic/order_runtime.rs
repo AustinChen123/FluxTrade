@@ -609,6 +609,146 @@ pub(super) fn handle_payload(
     }
     order_pending::handle_response(&payload, template_id, account, pending)
 }
+
+/// D11-D2b1: a ledger ORDER stage on the runtime's own line (PM RULINGS D2 R1, R2, R4).
+#[cfg_attr(not(test), allow(dead_code))] // D2b2 runs it from run_connected.
+mod shared_line {
+    use super::super::{
+        codec, ledger,
+        ledger_runtime::{OrderLine, StageRead},
+    };
+    use super::*;
+
+    const RITHMIC_ORDER_NOTIFICATION: i32 = 351;
+    const SHOW_ORDERS_REQUEST: i32 = 320;
+    const SHOW_ORDER_HISTORY_REQUEST: i32 = 322;
+
+    /// The fields the line routes on: every request and reply carries user_msg under the
+    /// same tag, and 351 and 352 share the snapshot and account tags.
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct Envelope {
+        #[prost(int32, required, tag = "154467")]
+        template_id: i32,
+        #[prost(string, repeated, tag = "132760")]
+        user_msg: Vec<String>,
+        #[prost(bool, optional, tag = "110121")]
+        is_snapshot: Option<bool>,
+        #[prost(string, optional, tag = "154013")]
+        fcm_id: Option<String>,
+        #[prost(string, optional, tag = "154014")]
+        ib_id: Option<String>,
+        #[prost(string, optional, tag = "154008")]
+        account_id: Option<String>,
+    }
+
+    impl Envelope {
+        fn is_notification(&self) -> bool {
+            self.template_id == RITHMIC_ORDER_NOTIFICATION
+                || order_event::is_order_event(self.template_id)
+        }
+    }
+
+    /// Replies to the last request a shared-line stage sent. Read outside the stage they are
+    /// leftovers of a stage that ended early and are dropped (R4); before any stage request,
+    /// `handle` is handle_payload unchanged.
+    #[derive(Default)]
+    pub(super) struct StageReplies {
+        key: Option<String>,
+        orders_open: bool,
+    }
+
+    impl StageReplies {
+        fn sent(&mut self, payload: &[u8]) -> Result<()> {
+            let sent: Envelope = codec::decode(payload)?;
+            ensure!(
+                sent.template_id != SHOW_ORDER_HISTORY_REQUEST,
+                "Rithmic order history is not supported on the shared ORDER line"
+            );
+            self.orders_open = sent.template_id == SHOW_ORDERS_REQUEST;
+            self.key = sent.user_msg.into_iter().next();
+            Ok(())
+        }
+
+        fn claims(&mut self, payload: &[u8]) -> Result<bool> {
+            let Some(key) = self.key.as_deref() else {
+                return Ok(false);
+            };
+            let reply: Envelope = codec::decode(payload)?;
+            if reply.is_notification() {
+                // Snapshot rows carry no key: they answer the show_orders still open.
+                return Ok(self.orders_open && reply.is_snapshot == Some(true));
+            }
+            let keyed = reply
+                .user_msg
+                .first()
+                .is_some_and(|user_msg| user_msg == key);
+            self.orders_open &= !(keyed && ledger::is_order_snapshot_response(reply.template_id));
+            Ok(keyed)
+        }
+
+        /// The runtime path for a payload read outside a stage read.
+        pub(super) fn handle(
+            &mut self,
+            payload: Vec<u8>,
+            account: &AccountIdentity,
+            pending: &mut Option<Pending>,
+            events: &std_mpsc::Sender<Result<OrderEvent>>,
+        ) -> Result<()> {
+            if self.claims(&payload)? {
+                return Ok(());
+            }
+            handle_payload(payload, account, pending, events)
+        }
+    }
+
+    /// The runtime line as a stage sees it: replies to the stage request go to the stage,
+    /// every other payload takes the runtime path exactly as without a snapshot.
+    pub(super) struct SharedLine<'a> {
+        pub(super) connection: &'a mut RithmicConnection,
+        pub(super) account: &'a AccountIdentity,
+        pub(super) events: &'a std_mpsc::Sender<Result<OrderEvent>>,
+        pub(super) heartbeats: &'a mut u32,
+        pub(super) replies: &'a mut StageReplies,
+        pub(super) live_update: bool,
+    }
+
+    impl OrderLine for SharedLine<'_> {
+        async fn stage_send(&mut self, payload: Vec<u8>) -> Result<()> {
+            self.replies.sent(&payload)?;
+            self.connection.send_payload(payload).await
+        }
+
+        async fn stage_next(&mut self, read: StageRead) -> Result<Vec<u8>> {
+            loop {
+                let payload = match self.connection.next_event().await? {
+                    ConnectionEvent::HeartbeatConfirmed => {
+                        *self.heartbeats = self.heartbeats.saturating_add(1);
+                        continue;
+                    }
+                    ConnectionEvent::Payload(payload) => payload,
+                };
+                if self.replies.claims(&payload)? {
+                    return Ok(payload);
+                }
+                // R2: a live update for the account makes this show_orders attempt non-authoritative.
+                if matches!(read, StageRead::Orders) {
+                    let (live, account) = (codec::decode::<Envelope>(&payload)?, self.account);
+                    self.live_update |= live.is_notification()
+                        && live.is_snapshot != Some(true)
+                        && live.fcm_id.as_deref() == Some(account.fcm_id.as_str())
+                        && live.ib_id.as_deref() == Some(account.ib_id.as_str())
+                        && live.account_id.as_deref() == Some(account.account_id.as_str());
+                }
+                handle_payload(payload, self.account, &mut None, self.events)?;
+            }
+        }
+
+        fn take_live_update(&mut self) -> bool {
+            std::mem::take(&mut self.live_update)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::capture::{
@@ -3150,5 +3290,231 @@ mod tests {
             &event("open", "basket-1").account,
         )
         .is_err());
+    }
+
+    mod shared_line_tests {
+        use super::super::super::{
+            config,
+            ledger_runtime::{order_snapshot, RecoveryQuery},
+        };
+        use super::super::shared_line::{SharedLine, StageReplies};
+        use super::*;
+
+        type Socket = WebSocketStream<TcpStream>;
+
+        /// Reads the next request, checks its template and returns its key.
+        async fn request(socket: &mut Socket, template_id: i32) -> String {
+            let next = timeout(Duration::from_secs(3), socket.next()).await;
+            let Ok(Some(Ok(Message::Binary(payload)))) = next else {
+                panic!("expected request {template_id}, got {next:?}");
+            };
+            assert_eq!(codec::template_id(&payload).unwrap(), template_id);
+            // Requests 300, 302 and 320 carry user_msg under the same tag.
+            codec::decode::<protocol::RequestShowOrders>(&payload)
+                .unwrap()
+                .user_msg[0]
+                .clone()
+        }
+
+        /// Login info and a one-account list; `live` is sent between the account rows.
+        async fn serve_accounts(socket: &mut Socket, live: Option<Vec<u8>>) {
+            let login_info = protocol::ResponseLoginInfo {
+                template_id: 301,
+                user_msg: vec![request(socket, 300).await],
+                rp_code: vec!["0".into()],
+                fcm_id: Some("FCM".into()),
+                ib_id: Some("IB".into()),
+                user_type: Some(3),
+                ..Default::default()
+            };
+            send(socket, codec::encode(&login_info).unwrap()).await;
+            let mut row = protocol::ResponseAccountList {
+                template_id: 303,
+                user_msg: vec![request(socket, 302).await],
+                rq_handler_rp_code: vec!["0".into()],
+                fcm_id: Some("FCM".into()),
+                ib_id: Some("IB".into()),
+                account_id: Some("ACCOUNT".into()),
+                ..Default::default()
+            };
+            send(socket, codec::encode(&row).unwrap()).await;
+            if let Some(live) = live {
+                send(socket, live).await;
+            }
+            (row.rq_handler_rp_code, row.rp_code) = (vec![], vec!["0".into()]);
+            send(socket, codec::encode(&row).unwrap()).await;
+        }
+
+        /// One show_orders attempt: `rows` in order, then the keyed completion.
+        async fn show_orders(socket: &mut Socket, rows: Vec<Vec<u8>>) {
+            let key = request(socket, 320).await;
+            for row in rows {
+                send(socket, row).await;
+            }
+            let done = protocol::ResponseShowOrders {
+                template_id: 321,
+                user_msg: vec![key],
+                rp_code: vec!["0".into()],
+            };
+            send(socket, codec::encode(&done).unwrap()).await;
+        }
+
+        fn live(basket_id: &str) -> Vec<u8> {
+            live_order_event_payload(
+                protocol::exchange_order_notification::NotifyType::Status,
+                basket_id,
+            )
+        }
+
+        fn snap(basket_id: &str, account_id: &str) -> Vec<u8> {
+            let mut row: protocol::ExchangeOrderNotification =
+                codec::decode(&live(basket_id)).unwrap();
+            (row.is_snapshot, row.account_id) = (Some(true), Some(account_id.into()));
+            codec::encode(&row).unwrap()
+        }
+
+        fn other_351() -> Vec<u8> {
+            codec::encode(&protocol::RithmicOrderNotification {
+                template_id: 351,
+                fcm_id: Some("FCM".into()),
+                ib_id: Some("IB".into()),
+                account_id: Some("OTHER".into()),
+                ..Default::default()
+            })
+            .unwrap()
+        }
+
+        /// Runs a ledger ORDER stage on a SharedLine over a scripted line, then passes
+        /// `after` payloads through the runtime path. Returns the sorted snapshot baskets
+        /// and the baskets that reached events; fails if the client wrote anything more.
+        async fn shared_case<F, Fut>(
+            recovery: Option<RecoveryQuery<'_>>,
+            after: usize,
+            script: F,
+        ) -> (Result<Vec<String>>, Vec<String>)
+        where
+            F: FnOnce(Socket) -> Fut + Send + 'static,
+            Fut: Future<Output = Socket> + Send + 'static,
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let profile = config::TestProfile::for_loopback(listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                let mut socket = serve_handshake(&listener).await;
+                send(&mut socket, heartbeat_response()).await;
+                script(socket).await
+            });
+            let runtime = config::load(&profile.profile, Plant::Order).unwrap();
+            let mut connection =
+                transport::connect(&runtime.url, runtime.login, Duration::from_secs(5))
+                    .await
+                    .unwrap();
+            let account = event("open", "unused").account;
+            let (events, received) = std_mpsc::channel();
+            let (mut replies, mut heartbeats) = (StageReplies::default(), 0);
+            let mut line = SharedLine {
+                connection: &mut connection,
+                account: &account,
+                events: &events,
+                heartbeats: &mut heartbeats,
+                replies: &mut replies,
+                live_update: false,
+            };
+            let result = order_snapshot(&mut line, None, recovery).await;
+            let result = result.map(|(_, orders, _, _)| orders.into_iter().map(|o| o.basket_id));
+            for _ in 0..after {
+                let Ok(ConnectionEvent::Payload(payload)) = connection.next_event().await else {
+                    panic!("expected a leftover or live payload");
+                };
+                // run_connected stops on any Err here, so Ok means the runtime stays alive.
+                replies
+                    .handle(payload, &account, &mut None, &events)
+                    .unwrap();
+            }
+            let server = timeout(Duration::from_secs(5), server).await;
+            let mut socket = server.expect("server script finished").unwrap();
+            let extra = timeout(Duration::from_millis(200), socket.next()).await;
+            assert!(extra.is_err(), "client wrote {extra:?}");
+            let baskets = received.try_iter().map(|event| event.unwrap().basket_id);
+            (result.map(Iterator::collect), baskets.collect())
+        }
+
+        #[tokio::test]
+        async fn shared_line_interleaved_notifications_delivered() {
+            let _guard = crate::process_guard::flock();
+            let (orders, events) = shared_case(None, 0, |mut socket| async move {
+                serve_accounts(&mut socket, Some(live("W"))).await;
+                let (a, b) = (snap("A", "ACCOUNT"), snap("B", "ACCOUNT"));
+                let rows = vec![a.clone(), live("X"), b.clone(), other_351(), live("Y")];
+                show_orders(&mut socket, rows).await;
+                show_orders(&mut socket, vec![other_351(), a, other_351(), b]).await;
+                socket
+            })
+            .await;
+            assert_eq!(orders.unwrap(), ["A", "B"]);
+            assert_eq!(events, ["W", "X", "Y"]);
+        }
+
+        #[tokio::test]
+        async fn shared_line_live_352_forces_reattempt() {
+            let _guard = crate::process_guard::flock();
+            let (orders, events) = shared_case(None, 0, |mut socket| async move {
+                serve_accounts(&mut socket, None).await;
+                show_orders(&mut socket, vec![snap("A", "ACCOUNT"), live("X")]).await;
+                show_orders(
+                    &mut socket,
+                    vec![snap("A", "ACCOUNT"), snap("C", "ACCOUNT")],
+                )
+                .await;
+                socket
+            })
+            .await;
+            assert_eq!(orders.unwrap(), ["A", "C"]);
+            assert_eq!(events, ["X"]);
+        }
+
+        #[tokio::test]
+        async fn shared_line_drops_leftovers_after_early_end() {
+            let _guard = crate::process_guard::flock();
+            let (orders, events) = shared_case(None, 3, |mut socket| async move {
+                serve_accounts(&mut socket, None).await;
+                // The OTHER-account row ends the stage; B and the completion are left over.
+                let rows = vec![
+                    snap("A", "ACCOUNT"),
+                    snap("bad", "OTHER"),
+                    snap("B", "ACCOUNT"),
+                ];
+                show_orders(&mut socket, rows).await;
+                send(&mut socket, live("Z")).await;
+                socket
+            })
+            .await;
+            let error = format!("{:#}", orders.unwrap_err());
+            assert!(error.contains("account mismatch"), "{error}");
+            assert_eq!(events, ["Z"]);
+        }
+
+        /// Also: a live update before show_orders does not cost a second attempt.
+        #[tokio::test]
+        async fn shared_line_refuses_order_history() {
+            let _guard = crate::process_guard::flock();
+            let basket_ids = ["A".to_string()];
+            let recovery = RecoveryQuery {
+                basket_ids: &basket_ids,
+                fill_start_index: 0,
+                fill_finish_index: 0,
+            };
+            let (orders, events) = shared_case(Some(recovery), 0, |mut socket| async move {
+                serve_accounts(&mut socket, Some(live("W"))).await;
+                show_orders(&mut socket, vec![snap("A", "ACCOUNT")]).await;
+                socket
+            })
+            .await;
+            let error = format!("{:#}", orders.unwrap_err());
+            assert!(
+                error.contains("not supported on the shared ORDER line"),
+                "{error}"
+            );
+            assert_eq!(events, ["W"]);
+        }
     }
 }
