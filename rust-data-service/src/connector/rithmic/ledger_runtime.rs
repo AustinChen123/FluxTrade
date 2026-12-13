@@ -294,15 +294,49 @@ pub(crate) async fn run_with_recovery(
     .await
 }
 
-type OrderStage = (
+pub(crate) type OrderStage = (
     Account,
     Vec<OrderSnapshot>,
     Vec<OrderSnapshot>,
     Vec<FillSnapshot>,
 );
 
+/// The reply a stage read waits for, so a shared ORDER line can tell solicited rows from live updates.
+#[derive(Clone, Copy)]
+pub(crate) enum StageRead {
+    Plain,
+    Orders,
+    History,
+}
+
+/// The ORDER line a stage runs on: a quiet ledger connection or the order runtime's own line.
+pub(crate) trait OrderLine {
+    async fn stage_send(&mut self, payload: Vec<u8>) -> Result<()>;
+    async fn stage_next(&mut self, read: StageRead) -> Result<Vec<u8>>;
+}
+
+impl OrderLine for RithmicConnection {
+    async fn stage_send(&mut self, payload: Vec<u8>) -> Result<()> {
+        self.send_payload(payload).await
+    }
+
+    async fn stage_next(&mut self, _read: StageRead) -> Result<Vec<u8>> {
+        next_payload(self).await
+    }
+}
+
+/// D11-D2: the ORDER half of a snapshot on a line the caller holds, validated as the full path.
+pub(crate) async fn order_snapshot(
+    line: &mut impl OrderLine,
+    account_id: Option<&str>,
+    recovery: Option<RecoveryQuery<'_>>,
+) -> Result<OrderStage> {
+    let account_id = validate_request(account_id, recovery.as_ref())?;
+    order_stage(line, account_id, recovery).await
+}
+
 async fn order_stage(
-    order_connection: &mut RithmicConnection,
+    order_connection: &mut impl OrderLine,
     account_id: Option<&str>,
     recovery: Option<RecoveryQuery<'_>>,
 ) -> Result<OrderStage> {
@@ -316,7 +350,7 @@ async fn order_stage(
         for (index, basket_id) in recovery.basket_ids.iter().enumerate() {
             let request_key = format!("fluxtrade-ledger-order-history-{index}");
             order_connection
-                .send_payload(
+                .stage_send(
                     ledger::show_order_history_request(&request_key, &account.identity, basket_id)
                         .context(LedgerSnapshotFailure::ORDER_HISTORY)?,
                 )
@@ -335,7 +369,7 @@ async fn order_stage(
         }
 
         order_connection
-            .send_payload(
+            .stage_send(
                 ledger::show_fill_history_request(
                     FILL_HISTORY_KEY,
                     &account.identity,
@@ -434,9 +468,8 @@ pub(crate) async fn snapshot_on_connections(
     account_id: Option<&str>,
     recovery: Option<RecoveryQuery<'_>>,
 ) -> Result<RemoteLedgerSnapshot> {
-    let account_id = validate_request(account_id, recovery.as_ref())?;
     let (account, orders, order_history, fills) =
-        order_stage(order_connection, account_id, recovery).await?;
+        order_snapshot(order_connection, account_id, recovery).await?;
     let (positions, account_summary) = pnl_stage(pnl_connection, &account.identity).await?;
     Ok(RemoteLedgerSnapshot {
         account,
@@ -557,7 +590,7 @@ pub(crate) async fn next_payload(connection: &mut RithmicConnection) -> Result<V
 }
 
 pub(crate) async fn discover_order_account(
-    connection: &mut RithmicConnection,
+    connection: &mut impl OrderLine,
     account_id: Option<&str>,
 ) -> Result<Account> {
     discover_order_account_with_login(connection, account_id)
@@ -566,18 +599,18 @@ pub(crate) async fn discover_order_account(
 }
 
 pub(crate) async fn discover_order_account_with_login(
-    connection: &mut RithmicConnection,
+    connection: &mut impl OrderLine,
     account_id: Option<&str>,
 ) -> Result<(Account, LoginInfo)> {
     connection
-        .send_payload(
+        .stage_send(
             ledger::login_info_request(LOGIN_INFO_KEY)
                 .context(LedgerSnapshotFailure::ORDER_LOGIN_INFO)?,
         )
         .await
         .context(LedgerSnapshotFailure::ORDER_LOGIN_INFO)?;
     let login_info = tokio::time::timeout(SNAPSHOT_TIMEOUT, async {
-        let payload = next_payload(connection).await?;
+        let payload = connection.stage_next(StageRead::Plain).await?;
         ledger::decode_login_info(&payload, LOGIN_INFO_KEY)
     })
     .await
@@ -590,7 +623,7 @@ pub(crate) async fn discover_order_account_with_login(
     );
 
     connection
-        .send_payload(
+        .stage_send(
             ledger::account_list_request(ACCOUNT_LIST_KEY, &login_info)
                 .context(LedgerSnapshotFailure::ORDER_ACCOUNT_LIST)?,
         )
@@ -607,13 +640,13 @@ pub(crate) async fn discover_order_account_with_login(
 }
 
 async fn collect_account(
-    connection: &mut RithmicConnection,
+    connection: &mut impl OrderLine,
     login_info: &LoginInfo,
     requested_account_id: Option<&str>,
 ) -> Result<Account> {
     let mut selected = None;
     loop {
-        let payload = next_payload(connection).await?;
+        let payload = connection.stage_next(StageRead::Plain).await?;
         if accept_account_event(
             &mut selected,
             ledger::decode_account_list_event(&payload, ACCOUNT_LIST_KEY)?,
@@ -626,7 +659,7 @@ async fn collect_account(
 }
 
 async fn collect_orders(
-    connection: &mut RithmicConnection,
+    connection: &mut impl OrderLine,
     account: &AccountIdentity,
     request_key: &str,
 ) -> Result<(Vec<OrderSnapshot>, bool)> {
@@ -634,7 +667,7 @@ async fn collect_orders(
     let mut basket_ids = HashSet::new();
     let mut interleaved_notification = false;
     loop {
-        let payload = next_payload(connection).await?;
+        let payload = connection.stage_next(StageRead::Orders).await?;
         if accept_order_event(
             &mut orders,
             &mut basket_ids,
@@ -647,13 +680,13 @@ async fn collect_orders(
 }
 
 async fn request_stable_order_snapshot(
-    connection: &mut RithmicConnection,
+    connection: &mut impl OrderLine,
     account: &AccountIdentity,
 ) -> Result<Vec<OrderSnapshot>> {
     for attempt in 1..=ORDER_SNAPSHOT_MAX_ATTEMPTS {
         let request_key = format!("{ORDER_SNAPSHOT_KEY}-{attempt}");
         connection
-            .send_payload(ledger::show_orders_request(&request_key, account)?)
+            .stage_send(ledger::show_orders_request(&request_key, account)?)
             .await?;
         let (mut orders, interleaved_notification) = tokio::time::timeout(
             SNAPSHOT_TIMEOUT,
@@ -680,7 +713,7 @@ fn order_snapshot_attempt_is_authoritative(interleaved_notification: bool) -> bo
 }
 
 async fn collect_order_history(
-    connection: &mut RithmicConnection,
+    connection: &mut impl OrderLine,
     account: &AccountIdentity,
     basket_id: &str,
     request_key: &str,
@@ -688,7 +721,7 @@ async fn collect_order_history(
     let mut history = Vec::new();
     let mut terminal_notification = None;
     loop {
-        let payload = next_payload(connection).await?;
+        let payload = connection.stage_next(StageRead::History).await?;
         if accept_order_history_event(
             &mut history,
             &mut terminal_notification,
@@ -739,13 +772,13 @@ fn accept_order_history_event(
 }
 
 async fn collect_fills(
-    connection: &mut RithmicConnection,
+    connection: &mut impl OrderLine,
     account: &AccountIdentity,
 ) -> Result<(Vec<FillSnapshot>, usize)> {
     let mut fills: Vec<FillSnapshot> = Vec::new();
     let mut record_count = 0;
     loop {
-        let payload = next_payload(connection).await?;
+        let payload = connection.stage_next(StageRead::Plain).await?;
         match ledger::decode_fill_history_event(&payload, FILL_HISTORY_KEY, account)? {
             FillHistoryEvent::Fill(fill) => {
                 record_count += 1;
@@ -1373,7 +1406,7 @@ pnl_snapshot|pnl_snapshot_failed|PNL snapshot failed";
             socket
         }
 
-        async fn serve_order_snapshot(socket: &mut Socket) {
+        async fn serve_order_snapshot(socket: &mut Socket, live_351: bool) {
             expect_request(socket, 300).await;
             let login_info = protocol::ResponseLoginInfo {
                 template_id: 301,
@@ -1403,14 +1436,27 @@ pnl_snapshot|pnl_snapshot_failed|PNL snapshot failed";
                 ..Default::default()
             };
             reply(socket, codec::encode(&completed).unwrap()).await;
-            expect_request(socket, 320).await;
-            let orders = protocol::ResponseShowOrders {
-                template_id: 321,
-                user_msg: vec![format!("{ORDER_SNAPSHOT_KEY}-1")],
-                rp_code: vec!["7".into(), "no data".into()],
-                ..Default::default()
-            };
-            reply(socket, codec::encode(&orders).unwrap()).await;
+            // A live 351 inside attempt 1 makes it non-authoritative, so attempt 2 must follow.
+            for attempt in 1..=1 + usize::from(live_351) {
+                expect_request(socket, 320).await;
+                if live_351 && attempt == 1 {
+                    let live = protocol::RithmicOrderNotification {
+                        template_id: 351,
+                        fcm_id: Some("FCM".into()),
+                        ib_id: Some("IB".into()),
+                        account_id: Some("ACCOUNT".into()),
+                        ..Default::default()
+                    };
+                    reply(socket, codec::encode(&live).unwrap()).await;
+                }
+                let orders = protocol::ResponseShowOrders {
+                    template_id: 321,
+                    user_msg: vec![format!("{ORDER_SNAPSHOT_KEY}-{attempt}")],
+                    rp_code: vec!["7".into(), "no data".into()],
+                    ..Default::default()
+                };
+                reply(socket, codec::encode(&orders).unwrap()).await;
+            }
         }
 
         async fn serve_pnl_snapshot(socket: &mut Socket, rp_code: &[&str]) {
@@ -1442,7 +1488,7 @@ pnl_snapshot|pnl_snapshot_failed|PNL snapshot failed";
                 let mut order = serve_login(&listener).await;
                 let mut pnl = serve_login(&listener).await;
                 for codes in pnl_codes {
-                    serve_order_snapshot(&mut order).await;
+                    serve_order_snapshot(&mut order, false).await;
                     serve_pnl_snapshot(&mut pnl, codes).await;
                 }
                 (listener, order, pnl)
@@ -1492,13 +1538,29 @@ pnl_snapshot|pnl_snapshot_failed|PNL snapshot failed";
         }
 
         #[tokio::test]
+        async fn live_order_notification_forces_second_show_orders() {
+            let _guard = crate::process_guard::flock();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let profile = config::TestProfile::for_loopback(listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                let mut order = serve_login(&listener).await;
+                serve_order_snapshot(&mut order, true).await;
+            });
+            let mut order = connect_held(&profile.profile, Plant::Order).await;
+            order_snapshot(&mut order, None, None).await.unwrap();
+            // Closing the line fails the server if attempt 2 never came.
+            drop(order);
+            server.await.unwrap();
+        }
+
+        #[tokio::test]
         async fn connected_snapshot_logs_out_order_before_pnl_login() {
             let _guard = crate::process_guard::flock();
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let profile = config::TestProfile::for_loopback(listener.local_addr().unwrap());
             let server = tokio::spawn(async move {
                 let mut order = serve_login(&listener).await;
-                serve_order_snapshot(&mut order).await;
+                serve_order_snapshot(&mut order, false).await;
                 let mut pnl = transport::tests::serve_handshake(&listener, 30.0).await;
                 // Written before the PNL connect began, so it is already readable here.
                 expect_request(&mut order, 12).await;
