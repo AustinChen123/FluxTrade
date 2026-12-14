@@ -566,16 +566,7 @@ where
                     {
                         Ok(next) => pending = next,
                         Err(error) => {
-                            fail_pending(&mut pending, "Rithmic order command result is ambiguous");
-                            if is_retryable_connection_error(&error) {
-                                warn!(%error, "Rithmic order command write failed; reconnecting");
-                                return retry_exit(heartbeat_confirmations);
-                            }
-                            warn!(%error, "Rithmic order command failed fatally; stopping runtime");
-                            let _ = events.send(Err(error.context(
-                                "Rithmic order command failed before provider write",
-                            )));
-                            return ConnectedExit::Shutdown;
+                            return write_failure(error, heartbeat_confirmations, &mut pending, events);
                         }
                     }
                 }
@@ -594,13 +585,46 @@ where
                 }
             },
             () = tokio::time::sleep(Duration::from_millis(100)), if pending.is_some() => {
-                if pending.as_ref().is_some_and(pending_expired) {
-                    fail_pending(&mut pending, "Rithmic order command timed out; result is ambiguous");
-                    return retry_exit(heartbeat_confirmations);
+                if let Some(exit) = expired_exit(&mut pending, heartbeat_confirmations) {
+                    return exit;
                 }
             },
         }
     }
+}
+
+/// run_connected's expiry arm body; a ledger snapshot runs it too (D3a FU-A).
+fn expired_exit(
+    pending: &mut Option<Pending>,
+    heartbeat_confirmations: u32,
+) -> Option<ConnectedExit> {
+    if pending.as_ref().is_some_and(pending_expired) {
+        fail_pending(
+            pending,
+            "Rithmic order command timed out; result is ambiguous",
+        );
+        return Some(retry_exit(heartbeat_confirmations));
+    }
+    None
+}
+
+/// begin_command's write-error exit; a ledger stage write uses it too (D3a FU-B).
+fn write_failure(
+    error: anyhow::Error,
+    heartbeat_confirmations: u32,
+    pending: &mut Option<Pending>,
+    events: &std_mpsc::Sender<Result<OrderEvent>>,
+) -> ConnectedExit {
+    fail_pending(pending, "Rithmic order command result is ambiguous");
+    if is_retryable_connection_error(&error) {
+        warn!(%error, "Rithmic order command write failed; reconnecting");
+        return retry_exit(heartbeat_confirmations);
+    }
+    warn!(%error, "Rithmic order command failed fatally; stopping runtime");
+    let _ = events.send(Err(
+        error.context("Rithmic order command failed before provider write")
+    ));
+    ConnectedExit::Shutdown
 }
 
 fn payload_failure(
@@ -849,13 +873,29 @@ mod shared_line {
     impl<M: Fn() -> bool> OrderLine for SharedLine<'_, M> {
         async fn stage_send(&mut self, payload: Vec<u8>) -> Result<()> {
             self.replies.sent(&payload)?;
-            self.connection.send_payload(payload).await
+            if let Err(error) = self.connection.send_payload(payload).await {
+                // FU-B: the reconnect also drops the unanswered key pushed above.
+                let exit = write_failure(error, *self.heartbeats, self.pending, self.events);
+                self.failure = Some(exit);
+                bail!("Rithmic order line write failed during the ledger snapshot");
+            }
+            Ok(())
         }
 
         async fn stage_next(&mut self, read: StageRead) -> Result<Vec<u8>> {
             loop {
-                // FU5: run_connected's read call and failure handling.
-                let payload = match self.connection.next_event_guarded(self.maintenance).await {
+                // FU5: run_connected's read call and failure handling; FU-A: its expiry arm.
+                let event = tokio::select! {
+                    event = self.connection.next_event_guarded(self.maintenance) => event,
+                    () = tokio::time::sleep(Duration::from_millis(100)), if self.pending.is_some() => {
+                        if let Some(exit) = expired_exit(self.pending, *self.heartbeats) {
+                            self.failure = Some(exit);
+                            bail!("Rithmic order command timed out during the ledger snapshot");
+                        }
+                        continue;
+                    }
+                };
+                let payload = match event {
                     Ok(ConnectionEvent::HeartbeatConfirmed) => {
                         *self.heartbeats = self.heartbeats.saturating_add(1);
                         continue;
@@ -3691,11 +3731,21 @@ mod tests {
                 F: FnOnce(Socket) -> Fut + Send + 'static,
                 Fut: Future<Output = Socket> + Send + 'static,
             {
+                Self::start_on(false, |socket, _| script(socket)).await
+            }
+
+            /// `script` also gets the listener to serve a reconnect; `fail_first_send` fails
+            /// the first connection's next capture-eligible write (D3a).
+            async fn start_on<F, Fut>(fail_first_send: bool, script: F) -> Self
+            where
+                F: FnOnce(Socket, TcpListener) -> Fut + Send + 'static,
+                Fut: Future<Output = Socket> + Send + 'static,
+            {
                 let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let url = format!("ws://{}", listener.local_addr().unwrap());
                 let server = tokio::spawn(async move {
                     let socket = serve_order_startup(&listener).await;
-                    script(socket).await
+                    script(socket, listener).await
                 });
                 let (registry, profile) =
                     super::super::super::transport::tests::fresh_test_registry();
@@ -3727,12 +3777,19 @@ mod tests {
                     std_mpsc::sync_channel(1).0,
                     None,
                     move || {
-                        counted.fetch_add(1, Ordering::AcqRel);
+                        let first = counted.fetch_add(1, Ordering::AcqRel) == 0;
                         let runtime = RuntimeConfig {
                             url: url.clone(),
                             login: login.clone(),
                         };
-                        async move { connect_and_prepare_runtime(runtime, Some("ACCOUNT")).await }
+                        async move {
+                            let mut prepared =
+                                connect_and_prepare_runtime(runtime, Some("ACCOUNT")).await?;
+                            if fail_first_send && first {
+                                prepared.0.fail_next_send_for_test();
+                            }
+                            Ok(prepared)
+                        }
                     },
                     outside_maintenance,
                 ));
@@ -3786,8 +3843,23 @@ mod tests {
                 .await
             }
 
+            /// Waits up to 8 s (logout budget, backoff) for the second connect attempt; the
+            /// caller asserts the outcome.
+            async fn reconnected(&self) {
+                let _ = timeout(Duration::from_secs(8), async {
+                    while self.connects.load(Ordering::Acquire) < 2 {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await;
+            }
+
             /// Checks one ORDER login and that the client wrote nothing beyond the script.
             async fn finish(self) {
+                self.finish_with(1).await;
+            }
+
+            async fn finish_with(self, connects: u64) {
                 let mut socket = timeout(Duration::from_secs(5), self.server)
                     .await
                     .expect("server script finished")
@@ -3795,7 +3867,7 @@ mod tests {
                 let extra = timeout(Duration::from_millis(200), socket.next()).await;
                 assert!(extra.is_err(), "client wrote {extra:?}");
                 assert!(!self.task.is_finished(), "runtime stopped");
-                assert_eq!(self.connects.load(Ordering::Acquire), 1);
+                assert_eq!(self.connects.load(Ordering::Acquire), connects);
                 // Awaiting the aborted task drops it, and with it the profile lease.
                 self.task.abort();
                 assert!(self.task.await.unwrap_err().is_cancelled());
@@ -4117,6 +4189,88 @@ mod tests {
             assert_eq!(baskets(&[wait(lookup).unwrap().unwrap()]), ["A"]);
             assert_eq!(baskets(&wait(snapshot).unwrap().1), ["C"]);
             runtime.finish().await;
+        }
+
+        /// D3a FU-A: a command past its deadline is reaped under a snapshot as run_connected
+        /// reaps it, so a close sent next goes out after the reconnect instead of meeting busy.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn snapshot_reaps_expired_pending() {
+            let _guard = crate::process_guard::flock();
+            let runtime = Runtime::start_on(false, |mut socket, listener| async move {
+                // Neither the Lookup nor the snapshot's login request is answered.
+                request(&mut socket, 320).await;
+                request(&mut socket, 300).await;
+                let mut socket = serve_order_startup(&listener).await;
+                let exit = request(&mut socket, 3504).await;
+                for (handler, done) in [(vec!["0".into()], vec![]), (vec![], vec!["0".into()])] {
+                    let response = protocol::ResponseExitPosition {
+                        template_id: 3505,
+                        user_msg: vec![exit.clone()],
+                        rq_handler_rp_code: handler,
+                        rp_code: done,
+                        ..Default::default()
+                    };
+                    send(&mut socket, codec::encode(&response).unwrap()).await;
+                }
+                socket
+            })
+            .await;
+            let lookup = runtime
+                .send(|_, reply| Command::Lookup {
+                    client_order_id: "client-1".into(),
+                    exchange: "CME".into(),
+                    symbol: "NQU6".into(),
+                    deadline: Instant::now() + Duration::from_millis(300),
+                    reply,
+                })
+                .await;
+            let snapshot = runtime.snapshot().await;
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            runtime.reconnected().await;
+            let exit = runtime
+                .send(|deadline, reply| Command::ExitPosition {
+                    position: ExitPosition {
+                        exchange: "CME".into(),
+                        symbol: "NQU6".into(),
+                        window_name: None,
+                    },
+                    deadline,
+                    reply,
+                })
+                .await;
+            wait(exit).unwrap();
+            // run_connected's expiry arm reason.
+            let error = wait(lookup).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "Rithmic order command timed out; result is ambiguous"
+            );
+            assert!(wait(snapshot).is_err());
+            runtime.finish_with(2).await;
+        }
+
+        /// D3a FU-B: a failed stage write reconnects as begin_command's write error does, so
+        /// no unanswered key claims a later Lookup's rows.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn stage_write_error_retry_exits() {
+            let _guard = crate::process_guard::flock();
+            let runtime = Runtime::start_on(true, |mut socket, listener| async move {
+                // The show_orders write after these two answers fails before the wire.
+                serve_accounts(&mut socket, vec![], None).await;
+                let mut socket = serve_order_startup(&listener).await;
+                let key = request(&mut socket, 320).await;
+                send(&mut socket, snap("A", "ACCOUNT")).await;
+                send(&mut socket, orders_done(key)).await;
+                serve_accounts(&mut socket, vec![], None).await;
+                show_orders(&mut socket, vec![snap("C", "ACCOUNT")]).await;
+                socket
+            })
+            .await;
+            assert!(wait(runtime.snapshot().await).is_err());
+            runtime.reconnected().await;
+            assert_eq!(baskets(&[runtime.lookup().await.unwrap().unwrap()]), ["A"]);
+            assert_eq!(baskets(&wait(runtime.snapshot().await).unwrap().1), ["C"]);
+            runtime.finish_with(2).await;
         }
     }
 }
