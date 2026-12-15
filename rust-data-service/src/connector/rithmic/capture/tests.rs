@@ -207,6 +207,7 @@ async fn outbound_write_error_timeout_and_cancellation_follow_the_transport_atte
 
 #[test]
 fn held_initializer_publishes_only_after_release() {
+    let _guard = crate::process_guard::spawn();
     const CHILD: &str = "F4_CAPTURE_HELD_INITIALIZER_CHILD";
     if std::env::var_os(CHILD).is_none() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())

@@ -1717,6 +1717,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn reconnect_connection_guard_blocks_gate_closing_after_loop_check() {
+        let _guard = crate::process_guard::flock();
         let temp = tempfile::tempdir().unwrap();
         let ledger = temp.path().join("login.jsonl");
         super::super::login_ledger::set_test_path(ledger.clone());
@@ -1770,6 +1771,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn reconnect_connection_guard_allows_always_open_clock() {
+        let _guard = crate::process_guard::flock();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
         let runtime = ReconnectRuntimeConfig::new(
@@ -1990,6 +1992,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn runtime_observes_maintenance_then_quiesces_after_three_real_connect_failures() {
+        let _guard = crate::process_guard::flock();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
         drop(listener);
@@ -2037,6 +2040,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn cold_start_keeps_retrying_after_three_real_connect_failures() {
+        let _guard = crate::process_guard::flock();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
         drop(listener);
@@ -2073,6 +2077,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn maintenance_after_handshake_runs_retry_preparation_before_quiescing() {
+        let _guard = crate::process_guard::flock();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
         let maintenance = Arc::new(AtomicBool::new(false));
@@ -2171,6 +2176,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn schedules_heartbeats_and_returns_non_control_payloads() {
+        let _guard = crate::process_guard::flock();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
 
@@ -2241,6 +2247,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn unsolicited_heartbeat_does_not_confirm_or_refresh_deadline() {
+        let _guard = crate::process_guard::flock();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
@@ -2272,6 +2279,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn established_connection_suppresses_all_provider_io_when_maintenance_starts() {
+        let _guard = crate::process_guard::flock();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
@@ -2493,6 +2501,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn connected_session_leaves_at_cme_closed_instant_outside_rithmic_maintenance() {
+        let _guard = crate::process_guard::flock();
         connected_cme_closed_session_leaves_without_reconnect(
             "2026-09-21T21:05:00Z",
             true,
@@ -2503,6 +2512,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn connected_session_stays_at_cme_open_instant_outside_rithmic_maintenance() {
+        let _guard = crate::process_guard::flock();
         connected_cme_closed_session_leaves_without_reconnect(
             "2026-09-21T20:59:00Z",
             false,
@@ -2513,6 +2523,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn missing_heartbeat_response_times_out() {
+        let _guard = crate::process_guard::flock();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
@@ -2603,6 +2614,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn reconnects_after_transport_failure_and_forwards_payload() {
+        let _guard = crate::process_guard::flock();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
@@ -2676,6 +2688,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn ticker_reconnect_after_transport_failure_is_refused_within_residual() {
+        let _guard = crate::process_guard::flock();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
@@ -2736,6 +2749,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn burst_payloads_are_handled_inline_without_backpressure() {
+        let _guard = crate::process_guard::flock();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
@@ -2792,6 +2806,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn handler_failure_is_terminal_and_stops_following_payload() {
+        let _guard = crate::process_guard::flock();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
@@ -3015,6 +3030,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn scripted_connect_rejection_keeps_phase_and_does_not_start_login() {
+        let _guard = crate::process_guard::flock();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
         let (inspect_tx, inspect_rx) = oneshot::channel();
@@ -3065,6 +3081,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn discovery_websocket_failure_has_typed_phase() {
+        let _guard = crate::process_guard::flock();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         drop(listener);
@@ -3081,6 +3098,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn login_websocket_failure_has_typed_phase() {
+        let _guard = crate::process_guard::flock();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
@@ -3115,6 +3133,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn login_exchange_failure_has_typed_phase_and_safe_kind() {
+        let _guard = crate::process_guard::flock();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
@@ -3167,6 +3186,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn initial_heartbeat_deadline_failure_has_typed_phase() {
+        let _guard = crate::process_guard::flock();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { serve_handshake(&listener, 30.0).await });
@@ -3183,6 +3203,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn production_connect_closed_gate_never_opens_discovery_or_writes_ledger() {
+        let _guard = crate::process_guard::flock();
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("ledger.jsonl");
         super::super::login_ledger::set_test_path(path.clone());
@@ -3205,6 +3226,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn production_connect_open_gate_reaches_discovery_socket() {
+        let _guard = crate::process_guard::flock();
         set_test_now(utc("2026-09-21T16:00:00Z"));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
@@ -3221,6 +3243,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn connect_maintenance_diagnostics_do_not_open_provider_socket() {
+        let _guard = crate::process_guard::flock();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
         let guard = test_maintenance_guard_from_bool(|| true);

@@ -88,6 +88,7 @@ async fn scripted_run(
 
 #[tokio::test]
 async fn front_month_stop_while_waiting_logs_out_then_closes() {
+    let _guard = crate::process_guard::flock();
     tokio::time::timeout(Duration::from_secs(15), async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let profile = config::TestProfile::for_loopback(listener.local_addr().unwrap());
@@ -129,6 +130,7 @@ async fn front_month_stop_while_waiting_logs_out_then_closes() {
 
 #[tokio::test]
 async fn front_month_stop_set_before_connect_sends_no_request() {
+    let _guard = crate::process_guard::flock();
     tokio::time::timeout(Duration::from_secs(15), async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let profile = config::TestProfile::for_loopback(listener.local_addr().unwrap());
@@ -221,6 +223,7 @@ fn trade_reply(valid: bool) -> Vec<u8> {
 
 #[tokio::test]
 async fn front_month_success_logs_out_then_closes() {
+    let _guard = crate::process_guard::flock();
     match scripted_run(
         Tool::FrontMonth,
         Some(front_reply(true)),
@@ -236,6 +239,7 @@ async fn front_month_success_logs_out_then_closes() {
 
 #[tokio::test]
 async fn front_month_error_logs_out_then_closes() {
+    let _guard = crate::process_guard::flock();
     assert!(matches!(
         scripted_run(
             Tool::FrontMonth,
@@ -250,6 +254,7 @@ async fn front_month_error_logs_out_then_closes() {
 
 #[tokio::test]
 async fn front_month_timeout_logs_out_then_closes() {
+    let _guard = crate::process_guard::flock();
     let (result, elapsed) = scripted_run(Tool::FrontMonth, None, Duration::from_secs(1)).await;
     assert!(
         matches!(result, ResultKind::Error(error) if error.contains("Rithmic front-month request timed out"))
@@ -259,6 +264,7 @@ async fn front_month_timeout_logs_out_then_closes() {
 
 #[tokio::test]
 async fn last_trade_success_logs_out_then_closes() {
+    let _guard = crate::process_guard::flock();
     match scripted_run(
         Tool::LastTrade,
         Some(trade_reply(true)),
@@ -277,6 +283,7 @@ async fn last_trade_success_logs_out_then_closes() {
 
 #[tokio::test]
 async fn last_trade_error_logs_out_then_closes() {
+    let _guard = crate::process_guard::flock();
     assert!(matches!(
         scripted_run(
             Tool::LastTrade,
@@ -291,6 +298,7 @@ async fn last_trade_error_logs_out_then_closes() {
 
 #[tokio::test]
 async fn last_trade_timeout_logs_out_then_closes() {
+    let _guard = crate::process_guard::flock();
     let (result, elapsed) = scripted_run(Tool::LastTrade, None, Duration::from_secs(1)).await;
     assert!(
         matches!(result, ResultKind::Error(error) if error.contains("Rithmic LastTrade snapshot timed out"))

@@ -266,6 +266,7 @@ mod tests {
 
     #[test]
     fn drain_at_exit_never_builds_the_finisher() {
+        let _guard = crate::process_guard::spawn();
         let module = module_path!().split_once("::").unwrap().1;
         let stdout = tempfile::NamedTempFile::new().unwrap();
         let stderr = tempfile::NamedTempFile::new().unwrap();

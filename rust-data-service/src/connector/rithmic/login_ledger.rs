@@ -349,6 +349,7 @@ mod tests {
 
     #[test]
     fn open_regular_rejects_fifo_and_symlink_to_fifo_without_blocking() {
+        let _guard = crate::process_guard::spawn();
         let temp = tempfile::tempdir().unwrap();
         let fifo = temp.path().join("ledger.fifo");
         let status = std::process::Command::new("mkfifo")

@@ -87,6 +87,7 @@ enum Reply {
 
 #[tokio::test]
 async fn history_stop_during_download_logs_out_then_closes() {
+    let _guard = crate::process_guard::flock();
     tokio::time::timeout(Duration::from_secs(15), async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let profile = config::TestProfile::for_loopback(listener.local_addr().unwrap());
@@ -128,6 +129,7 @@ async fn history_stop_during_download_logs_out_then_closes() {
 
 #[tokio::test]
 async fn history_stop_set_before_connect_sends_no_request() {
+    let _guard = crate::process_guard::flock();
     tokio::time::timeout(Duration::from_secs(15), async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let profile = config::TestProfile::for_loopback(listener.local_addr().unwrap());
@@ -226,6 +228,7 @@ fn invalid_reply() -> Vec<u8> {
 
 #[tokio::test]
 async fn history_success_logs_out_then_closes() {
+    let _guard = crate::process_guard::flock();
     let (result, _) = scripted_run(Reply::Success, Duration::from_secs(5)).await;
     let bars = result.unwrap();
     assert_eq!(bars.len(), 1);
@@ -240,12 +243,14 @@ async fn history_success_logs_out_then_closes() {
 
 #[tokio::test]
 async fn history_error_logs_out_then_closes() {
+    let _guard = crate::process_guard::flock();
     let (result, _) = scripted_run(Reply::Error, Duration::from_secs(5)).await;
     assert!(result.is_err());
 }
 
 #[tokio::test]
 async fn history_timeout_logs_out_then_closes() {
+    let _guard = crate::process_guard::flock();
     let (result, elapsed) = scripted_run(Reply::Timeout, Duration::from_secs(1)).await;
     assert!(format!("{:#}", result.unwrap_err()).contains("Rithmic history download timed out"));
     assert!(elapsed < Duration::from_secs(1) + transport::LOGOUT_BUDGET + Duration::from_secs(1));

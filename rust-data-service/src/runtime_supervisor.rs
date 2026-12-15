@@ -875,6 +875,7 @@ mod tests {
 
     #[test]
     fn panic_hook_subprocess_suppresses_payload_and_reports_once() {
+        let _guard = crate::process_guard::spawn();
         let output = Command::new(std::env::current_exe().expect("test executable should exist"))
             .args([
                 "runtime_supervisor::tests::panic_hook_subprocess_child",
@@ -971,6 +972,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn sigterm_stops_supervised_tasks_with_a_clean_process_exit() {
+        let _guard = crate::process_guard::spawn();
         let nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .expect("system clock should follow the Unix epoch")

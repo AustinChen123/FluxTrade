@@ -6,6 +6,7 @@ use tokio::net::TcpListener;
 
 #[tokio::test]
 async fn actual_receive_path_matrix_preserves_payload_with_capture_sink_states() {
+    let _guard = crate::process_guard::flock();
     let payloads = [
         codec::encode(&protocol::ExchangeOrderNotification {
             template_id: 352,
@@ -195,6 +196,7 @@ async fn actual_receive_path_matrix_preserves_payload_with_capture_sink_states()
 
 #[tokio::test]
 async fn production_send_payload_enqueues_capture_before_socket_result() {
+    let _guard = crate::process_guard::flock();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ws://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move {

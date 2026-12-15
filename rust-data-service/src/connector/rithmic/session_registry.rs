@@ -706,6 +706,7 @@ mod tests {
 
     #[test]
     fn end_provisionally_ends_the_entry_at_call_time() {
+        let _guard = crate::process_guard::flock();
         let (_temp, registry, clock) = fixture();
         let mut reservation = registry.reserve(&key_for("provisional", "order")).unwrap();
         reservation.mark_login_sent().unwrap();
@@ -728,6 +729,7 @@ mod tests {
 
     #[test]
     fn end_now_after_confirmed_logout_removes_the_entry() {
+        let _guard = crate::process_guard::flock();
         let (_temp, registry, _) = fixture();
         let mut reservation = registry.reserve(&key_for("confirmed", "order")).unwrap();
         reservation.mark_login_sent().unwrap();
@@ -751,6 +753,7 @@ mod tests {
 
     #[test]
     fn busy_lock_end_goes_pending_once_and_drop_adds_nothing() {
+        let _guard = crate::process_guard::flock();
         let (_temp, registry, clock) = fixture();
         let mut reservation = registry.reserve(&key_for("busy", "order")).unwrap();
         reservation.mark_login_sent().unwrap();
@@ -784,6 +787,7 @@ mod tests {
 
     #[test]
     fn shared_returns_one_registry_per_directory() {
+        let _guard = crate::process_guard::flock();
         let temp = directory();
         let dir = temp.path().join("registry");
         let a = Registry::shared(&dir).unwrap();
@@ -796,6 +800,7 @@ mod tests {
 
     #[test]
     fn shared_reopens_when_its_alive_file_is_gone() {
+        let _guard = crate::process_guard::flock();
         let temp = directory();
         let dir = temp.path().join("registry");
         let a = Registry::shared(&dir).unwrap();
@@ -808,6 +813,7 @@ mod tests {
 
     #[test]
     fn shared_pending_end_applies_without_another_operation() {
+        let _guard = crate::process_guard::flock();
         for logged_out in [true, false] {
             let temp = directory();
             let dir = temp.path().join("registry");
@@ -877,6 +883,7 @@ mod tests {
 
     #[test]
     fn retry_once_keeps_retrying_while_an_operation_holds_taken_pending() {
+        let _guard = crate::process_guard::flock();
         let (_temp, registry, _) = fixture();
         let mut reservation = registry.reserve(&key_for("r1", "order")).unwrap();
         reservation.mark_login_sent().unwrap();
@@ -908,6 +915,7 @@ mod tests {
 
     #[test]
     fn retry_once_stops_on_an_unavailable_registry_and_keeps_pending() {
+        let _guard = crate::process_guard::flock();
         let (_temp, registry, _) = fixture();
         registry.0.pending.lock().unwrap().push(PendingEnd {
             id: "x".into(),
@@ -922,6 +930,7 @@ mod tests {
 
     #[test]
     fn retry_once_stops_when_its_alive_file_is_gone() {
+        let _guard = crate::process_guard::flock();
         let (_temp, registry, _) = fixture();
         registry.0.pending.lock().unwrap().push(PendingEnd {
             id: "x".into(),
@@ -943,6 +952,7 @@ mod tests {
 
     #[test]
     fn lock_refusal_marks_only_contention_as_busy() {
+        let _guard = crate::process_guard::flock();
         assert_eq!(
             lock_refusal(rustix::io::Errno::AGAIN),
             unavailable(LOCK_BUSY)
@@ -955,6 +965,7 @@ mod tests {
 
     #[test]
     fn opened_registry_does_not_retry_pending_ends() {
+        let _guard = crate::process_guard::flock();
         let (temp, registry, _) = fixture();
         let dir = temp.path().join("registry");
         let mut reservation = registry.reserve(&key_for("no-retry", "order")).unwrap();
@@ -1001,6 +1012,7 @@ mod tests {
 
     #[test]
     fn refusal_display_and_anyhow_downcast_are_stable() {
+        let _guard = crate::process_guard::flock();
         let cases = [
             (
                 Refusal::SameProfilePlantLive,
@@ -1030,6 +1042,7 @@ mod tests {
 
     #[test]
     fn owner_alive_uses_open_handle_permissions() {
+        let _guard = crate::process_guard::flock();
         let (_temp, registry, _) = fixture();
         let reservation = login(&registry, &key("owner"));
         let alive_path = registry
@@ -1048,6 +1061,7 @@ mod tests {
 
     #[test]
     fn registry_owner_file_is_removed_and_ended_sessions_obey_residual_cap() {
+        let _guard = crate::process_guard::flock();
         let temp = directory();
         let dir = temp.path().join("registry");
         let clock = Arc::new(AtomicI64::new(NOW));
@@ -1078,6 +1092,7 @@ mod tests {
 
     #[test]
     fn clock_is_read_after_the_registry_lock() {
+        let _guard = crate::process_guard::flock();
         let temp = directory();
         let dir = temp.path().join("registry");
         let clock = Arc::new(AtomicI64::new(NOW));
@@ -1173,6 +1188,7 @@ mod tests {
 
     #[test]
     fn semantic_registry_validation_refuses_invalid_entries_without_rewriting() {
+        let _guard = crate::process_guard::flock();
         let valid_entry = serde_json::json!({
             "id": "valid-id",
             "user": "user-a",
@@ -1281,6 +1297,7 @@ mod tests {
 
     #[test]
     fn per_plant_cap_matrix_is_ticker_one_order_three_others_two() {
+        let _guard = crate::process_guard::flock();
         // RITHMIC_SESSION_PLAN.md:248, 252 (owner 2026-11-28); ORDER 3: :318-319 (owner 2026-11-29, G-A).
         let expected = [("ticker", 1), ("order", 3), ("pnl", 2), ("history", 2)];
         let witnessed: std::collections::BTreeSet<_> = expected
@@ -1312,6 +1329,7 @@ mod tests {
 
     #[test]
     fn ticker_residual_holds_the_single_slot_until_window() {
+        let _guard = crate::process_guard::flock();
         let (_temp, registry, clock) = fixture();
         let ended = NOW + 10;
         let reservation = login(&registry, &key_for("first", "ticker"));
@@ -1331,6 +1349,7 @@ mod tests {
 
     #[test]
     fn unknown_plant_is_refused_before_registry_io() {
+        let _guard = crate::process_guard::flock();
         let (_temp, registry, _) = fixture();
         let path = registry.0.dir.join("sessions.json");
         for label in ["", "TICKER", "Ticker", "md", "ticker "] {
@@ -1391,6 +1410,7 @@ mod tests {
 
     #[test]
     fn closed_live_residual_matrix_matches_cap_formula() {
+        let _guard = crate::process_guard::flock();
         for live_count in 0..=3 {
             for residual_count in 0..=3 {
                 let (_temp, registry, clock) = fixture();
@@ -1434,6 +1454,7 @@ mod tests {
 
     #[test]
     fn residual_window_boundaries_are_exact() {
+        let _guard = crate::process_guard::flock();
         for (age, counts) in [
             (15 * 60 * 1000 - 1, true),
             (15 * 60 * 1000, false),
@@ -1463,6 +1484,7 @@ mod tests {
 
     #[test]
     fn same_profile_plant_live_precedes_an_available_cap() {
+        let _guard = crate::process_guard::flock();
         let (_temp, registry, _) = fixture();
         let _first = login(&registry, &key("same"));
         assert!(matches!(
@@ -1473,6 +1495,7 @@ mod tests {
 
     #[test]
     fn different_profile_counts_toward_cap() {
+        let _guard = crate::process_guard::flock();
         let (_temp, registry, clock) = fixture();
         let owner1 = open_at(registry.0.dir.clone(), &clock);
         let owner2 = open_at(registry.0.dir.clone(), &clock);
@@ -1493,6 +1516,7 @@ mod tests {
 
     #[test]
     fn different_plant_is_independent() {
+        let _guard = crate::process_guard::flock();
         let (_temp, registry, clock) = fixture();
         let owner1 = open_at(registry.0.dir.clone(), &clock);
         let owner2 = open_at(registry.0.dir.clone(), &clock);
@@ -1505,6 +1529,7 @@ mod tests {
 
     #[test]
     fn different_system_is_independent() {
+        let _guard = crate::process_guard::flock();
         let (_temp, registry, clock) = fixture();
         let owner1 = open_at(registry.0.dir.clone(), &clock);
         let owner2 = open_at(registry.0.dir.clone(), &clock);
@@ -1517,6 +1542,7 @@ mod tests {
 
     #[test]
     fn different_user_is_independent() {
+        let _guard = crate::process_guard::flock();
         let (_temp, registry, clock) = fixture();
         let owner1 = open_at(registry.0.dir.clone(), &clock);
         let owner2 = open_at(registry.0.dir.clone(), &clock);
@@ -1529,6 +1555,7 @@ mod tests {
 
     #[test]
     fn corrupt_registry_precedes_same_profile_live() {
+        let _guard = crate::process_guard::flock();
         let (_temp, registry, _) = fixture();
         let _live = login(&registry, &key("same"));
         fs::write(registry.0.dir.join("sessions.json"), b"{").unwrap();
@@ -1540,6 +1567,7 @@ mod tests {
 
     #[test]
     fn same_profile_precedes_cap_reached() {
+        let _guard = crate::process_guard::flock();
         let (_temp, registry, clock) = fixture();
         let owner1 = open_at(registry.0.dir.clone(), &clock);
         let owner2 = open_at(registry.0.dir.clone(), &clock);
@@ -1553,6 +1581,7 @@ mod tests {
 
     #[test]
     fn drop_end_matrix_sent_by_logged_out() {
+        let _guard = crate::process_guard::flock();
         // Design: RITHMIC_SESSION_PLAN.md:249; no confirmed logout retains residual.
         let expected = [
             (false, false, true),
@@ -1612,6 +1641,7 @@ mod tests {
 
     #[test]
     fn pending_logged_out_end_leaves_no_residual() {
+        let _guard = crate::process_guard::flock();
         for logged_out in [true, false] {
             let (_temp, registry, _) = fixture();
             let mut reservation = registry.reserve(&key_for("a", "ticker")).unwrap();
@@ -1668,6 +1698,7 @@ mod tests {
 
     #[test]
     fn reservation_drop_before_and_after_login_sent() {
+        let _guard = crate::process_guard::flock();
         let (_temp, registry, clock) = fixture();
         let reserved = registry.reserve(&key("reserved")).unwrap();
         let reserved_id = reserved.id.clone();
@@ -1709,6 +1740,7 @@ mod tests {
 
     #[test]
     fn group_writable_directory_fails_closed() {
+        let _guard = crate::process_guard::flock();
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path().join("registry");
         fs::create_dir(&dir).unwrap();
@@ -1723,6 +1755,7 @@ mod tests {
 
     #[test]
     fn group_writable_sessions_file_fails_closed() {
+        let _guard = crate::process_guard::flock();
         let (_temp, registry, _) = fixture();
         fs::write(registry.0.dir.join("sessions.json"), b"{\"entries\":[]}").unwrap();
         fs::set_permissions(
@@ -1755,6 +1788,7 @@ mod tests {
 
     #[test]
     fn missing_registry_directory_fails_closed() {
+        let _guard = crate::process_guard::flock();
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("absent");
         let (_other, _registry, clock) = fixture();
@@ -1768,6 +1802,7 @@ mod tests {
 
     #[test]
     fn unreadable_registry_directory_fails_closed() {
+        let _guard = crate::process_guard::flock();
         let (_temp, registry, _) = fixture();
         fs::set_permissions(&registry.0.dir, fs::Permissions::from_mode(0o000)).unwrap();
         let result = registry.reserve(&key("x"));
@@ -1777,6 +1812,7 @@ mod tests {
 
     #[test]
     fn dead_reserved_is_removed_and_dead_login_sent_starts_residual_on_first_observation() {
+        let _guard = crate::process_guard::flock();
         let (_temp, registry, clock) = fixture();
         let missing_alive = "dead-owner-absent";
         registry
@@ -1839,6 +1875,7 @@ mod tests {
 
     #[test]
     fn refused_reserve_persists_dead_owner_residual_start() {
+        let _guard = crate::process_guard::flock();
         let (_temp, registry, clock) = fixture();
         let owner = open_at(registry.0.dir.clone(), &clock);
         let _live = login(&owner, &key("live"));
@@ -1907,6 +1944,7 @@ mod tests {
 
     #[test]
     fn pending_unsent_end_is_applied_and_leaves_no_residual() {
+        let _guard = crate::process_guard::flock();
         let (_temp, registry, clock) = fixture();
         let owner = open_at(registry.0.dir.clone(), &clock);
         let _live = login(&owner, &key("live"));
@@ -1924,6 +1962,7 @@ mod tests {
 
     #[test]
     fn pending_end_survives_a_registry_unavailable_operation() {
+        let _guard = crate::process_guard::flock();
         let (_temp, registry, clock) = fixture();
         let dropped = login(&registry, &key("dropped"));
         let lock = OpenOptions::new()
@@ -1965,6 +2004,7 @@ mod tests {
 
     #[test]
     fn drop_contention_is_bounded_and_pending_end_applies_next_operation() {
+        let _guard = crate::process_guard::flock();
         let (_temp, registry, clock) = fixture();
         let owner = open_at(registry.0.dir.clone(), &clock);
         let reservation = login(&owner, &key("one"));
@@ -2010,6 +2050,7 @@ mod tests {
 
     #[test]
     fn cross_process_session_is_seen_and_residual_after_kill() {
+        let _guard = crate::process_guard::spawn();
         let temp = directory();
         let dir = temp.path().join("registry");
         let clock = Arc::new(AtomicI64::new(NOW));
@@ -2122,6 +2163,7 @@ mod tests {
 
     #[test]
     fn cross_process_child_holds_session() {
+        let _guard = crate::process_guard::flock();
         // This test is only a re-exec target; without the parent-provided directory it returns immediately.
         let Ok(dir) = std::env::var("FLUXTRADE_TEST_SESSION_REGISTRY_CHILD_DIR") else {
             return;
@@ -2143,6 +2185,7 @@ mod tests {
 
     #[test]
     fn pending_sent_end_keeps_drop_time() {
+        let _guard = crate::process_guard::flock();
         let (_temp, registry, clock) = fixture();
         let live_owner = open_at(registry.0.dir.clone(), &clock);
         let _live = login(&live_owner, &key_for("live", "order"));
@@ -2196,6 +2239,7 @@ mod tests {
 
     #[test]
     fn sent_drop_residual_counts_from_drop_time() {
+        let _guard = crate::process_guard::flock();
         let (_temp, registry, clock) = fixture();
         let live_owner = open_at(registry.0.dir.clone(), &clock);
         let _live = login(&live_owner, &key("live"));
@@ -2217,6 +2261,7 @@ mod tests {
 
     #[test]
     fn same_profile_ended_session_does_not_block() {
+        let _guard = crate::process_guard::flock();
         let (_temp, registry, _) = fixture();
         let sent = login(&registry, &key("p"));
         drop(sent);

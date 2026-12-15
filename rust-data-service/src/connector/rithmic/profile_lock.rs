@@ -52,6 +52,7 @@ mod tests {
         if std::env::var_os(CHILD_GATE).is_some() {
             return false;
         }
+        let _guard = crate::process_guard::spawn();
         let current = thread::current();
         let test_name = current.name().expect("test thread has a name");
         let mut child = Command::new(std::env::current_exe().expect("test executable"))

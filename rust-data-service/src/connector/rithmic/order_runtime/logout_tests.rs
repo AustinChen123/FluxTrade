@@ -74,6 +74,7 @@ fn start_runtime(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn order_runtime_shutdown_logs_out_then_closes() {
+    let _guard = crate::process_guard::flock();
     timeout(Duration::from_secs(15), async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
@@ -114,6 +115,7 @@ async fn order_runtime_shutdown_logs_out_then_closes() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn order_runtime_drop_in_async_context_logs_out_within_bound() {
+    let _guard = crate::process_guard::flock();
     timeout(Duration::from_secs(15), async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
@@ -257,6 +259,7 @@ fn order_runtime_drop_tolerates_a_panicked_runtime_thread() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn order_runtime_heartbeat_timeout_logs_out_then_reconnects() {
+    let _guard = crate::process_guard::flock();
     timeout(Duration::from_secs(30), async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
@@ -302,6 +305,7 @@ async fn order_runtime_heartbeat_timeout_logs_out_then_reconnects() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn order_runtime_forced_logout_closes_without_logout_request() {
+    let _guard = crate::process_guard::flock();
     timeout(Duration::from_secs(15), async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
@@ -338,6 +342,7 @@ async fn order_runtime_forced_logout_closes_without_logout_request() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shutdown_hands_the_logout_to_the_finisher_and_frees_the_lease_first() {
+    let _guard = crate::process_guard::flock();
     timeout(Duration::from_secs(15), async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());

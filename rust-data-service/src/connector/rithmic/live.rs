@@ -599,6 +599,7 @@ mod tests {
 
     #[tokio::test]
     async fn live_front_month_deadline_logs_out_before_returning() {
+        let _guard = crate::process_guard::flock();
         timeout(Duration::from_secs(30), async {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = format!("ws://{}", listener.local_addr().unwrap());
@@ -639,6 +640,7 @@ mod tests {
 
     #[tokio::test]
     async fn live_closed_aggregation_destination_logs_out_before_returning() {
+        let _guard = crate::process_guard::flock();
         timeout(Duration::from_secs(30), async {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = format!("ws://{}", listener.local_addr().unwrap());
@@ -750,11 +752,13 @@ mod tests {
 
     #[tokio::test]
     async fn live_external_stop_logs_out_before_returning() {
+        let _guard = crate::process_guard::flock();
         live_external_stop_case(false).await;
     }
 
     #[tokio::test]
     async fn live_dropped_external_stop_sender_counts_as_stop() {
+        let _guard = crate::process_guard::flock();
         live_external_stop_case(true).await;
     }
 
@@ -1100,6 +1104,7 @@ mod tests {
 
     #[tokio::test]
     async fn reconnect_replays_subscription_and_discards_pre_disconnect_partial_minute() {
+        let _guard = crate::process_guard::flock();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
@@ -1194,6 +1199,7 @@ mod tests {
 
     #[tokio::test]
     async fn whole_second_trade_survives_full_live_path_before_later_fatal_payload() {
+        let _guard = crate::process_guard::flock();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
         let (fatal_tx, fatal_rx) = tokio::sync::oneshot::channel();

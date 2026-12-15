@@ -61,6 +61,7 @@ fn runtime(
 
 #[tokio::test]
 async fn reconnect_runtime_stop_while_connected_logs_out_then_closes() {
+    let _guard = crate::process_guard::flock();
     timeout(Duration::from_secs(15), async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
@@ -104,6 +105,7 @@ async fn reconnect_runtime_stop_while_connected_logs_out_then_closes() {
 
 #[tokio::test]
 async fn reconnect_runtime_stop_during_backoff_returns_without_reconnect() {
+    let _guard = crate::process_guard::flock();
     timeout(Duration::from_secs(15), async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
@@ -148,6 +150,7 @@ async fn reconnect_runtime_stop_during_backoff_returns_without_reconnect() {
 
 #[tokio::test]
 async fn reconnect_runtime_stop_during_maintenance_wait_returns_without_connecting() {
+    let _guard = crate::process_guard::flock();
     timeout(Duration::from_secs(15), async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
@@ -192,6 +195,7 @@ async fn reconnect_runtime_stop_during_maintenance_wait_returns_without_connecti
 
 #[tokio::test]
 async fn reconnect_runtime_stop_before_start_never_connects() {
+    let _guard = crate::process_guard::flock();
     timeout(Duration::from_secs(15), async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
@@ -219,6 +223,7 @@ async fn reconnect_runtime_stop_before_start_never_connects() {
 
 #[tokio::test]
 async fn reconnect_runtime_stop_during_connect_logs_out_fresh_session() {
+    let _guard = crate::process_guard::flock();
     timeout(Duration::from_secs(15), async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
@@ -290,6 +295,7 @@ async fn reconnect_runtime_stop_during_connect_logs_out_fresh_session() {
 
 #[tokio::test]
 async fn reconnect_runtime_dropped_stop_sender_counts_as_stop() {
+    let _guard = crate::process_guard::flock();
     timeout(Duration::from_secs(15), async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
@@ -331,6 +337,7 @@ async fn reconnect_runtime_dropped_stop_sender_counts_as_stop() {
 
 #[tokio::test]
 async fn reconnect_runtime_stop_during_quiescent_wait_returns() {
+    let _guard = crate::process_guard::flock();
     timeout(Duration::from_secs(15), async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
@@ -391,6 +398,7 @@ async fn reconnect_runtime_stop_during_quiescent_wait_returns() {
 
 #[tokio::test]
 async fn reconnect_runtime_stop_during_logout_keeps_body_error() {
+    let _guard = crate::process_guard::flock();
     timeout(Duration::from_secs(15), async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
@@ -459,6 +467,7 @@ async fn reconnect_runtime_stop_during_logout_keeps_body_error() {
 
 #[tokio::test]
 async fn reconnect_runtime_false_stop_updates_do_not_stop_connected() {
+    let _guard = crate::process_guard::flock();
     timeout(Duration::from_secs(15), async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
@@ -503,6 +512,7 @@ async fn reconnect_runtime_false_stop_updates_do_not_stop_connected() {
 
 #[tokio::test]
 async fn reconnect_runtime_false_stop_updates_do_not_stop_backoff() {
+    let _guard = crate::process_guard::flock();
     timeout(Duration::from_secs(15), async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
@@ -548,6 +558,7 @@ async fn reconnect_runtime_false_stop_updates_do_not_stop_backoff() {
 
 #[tokio::test]
 async fn reconnect_runtime_false_stop_updates_do_not_stop_quiescent() {
+    let _guard = crate::process_guard::flock();
     timeout(Duration::from_secs(15), async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
@@ -607,6 +618,7 @@ async fn reconnect_runtime_false_stop_updates_do_not_stop_quiescent() {
 
 #[tokio::test]
 async fn reconnect_runtime_stop_from_startup_preparation_sends_no_startup_payload() {
+    let _guard = crate::process_guard::flock();
     timeout(Duration::from_secs(15), async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());

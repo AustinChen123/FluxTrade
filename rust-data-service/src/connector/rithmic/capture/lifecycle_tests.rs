@@ -72,6 +72,7 @@ fn assert_template(message: WsMessage, expected: i32) {
 
 #[tokio::test]
 async fn process_owner_captures_loopback_order_pnl_reconnect_while_blocked() {
+    let _guard = crate::process_guard::spawn();
     const ISOLATED_RUN: &str = "FLUXTRADE_CAPTURE_SINGLETON_TEST_CHILD";
     if std::env::var_os(ISOLATED_RUN).is_none() {
         for state in ["blocked", "dead"] {

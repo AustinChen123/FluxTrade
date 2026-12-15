@@ -697,6 +697,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn initial_maintenance_starts_disconnected_without_provider_io() {
+        let _guard = crate::process_guard::flock();
         let (command_tx, command_rx) = mpsc::channel(1);
         let (event_tx, _event_rx) = std_mpsc::channel();
         let connected = Arc::new(AtomicBool::new(false));
@@ -923,16 +924,19 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn connected_order_runtime_fails_pending_command_at_cme_closed_instant() {
+        let _guard = crate::process_guard::flock();
         connected_runtime_cme_window_case("2026-09-21T21:05:00Z", true).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn connected_order_runtime_keeps_pending_command_at_cme_open_instant() {
+        let _guard = crate::process_guard::flock();
         connected_runtime_cme_window_case("2026-09-21T20:59:00Z", false).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn initial_connect_failure_keeps_local_runtime_alive_and_disconnected() {
+        let _guard = crate::process_guard::flock();
         let (command_tx, command_rx) = mpsc::channel(1);
         let (event_tx, _event_rx) = std_mpsc::channel();
         let connected = Arc::new(AtomicBool::new(false));
@@ -986,6 +990,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn exit_after_failed_first_connect_reaches_provider() {
+        let _guard = crate::process_guard::flock();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
@@ -1169,6 +1174,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn fatal_initial_connect_failure_stops_after_one_attempt() {
+        let _guard = crate::process_guard::flock();
         let (_command_tx, command_rx) = mpsc::channel(1);
         let (event_tx, _event_rx) = std_mpsc::channel();
         let connected = Arc::new(AtomicBool::new(false));
@@ -1218,6 +1224,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn forced_logout_stops_connected_runtime_without_reconnect() {
+        let _guard = crate::process_guard::flock();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
@@ -1287,6 +1294,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn reconnect_increments_generation_after_full_order_startup() {
+        let _guard = crate::process_guard::flock();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
@@ -1405,6 +1413,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn protocol_validation_stops_runtime_and_fails_pending_without_reconnect() {
+        let _guard = crate::process_guard::flock();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
@@ -2531,6 +2540,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn actor_pending_failure_disposition_matrix_is_exact() {
+        let _guard = crate::process_guard::flock();
         actor_capture_case(
             PendingActorFailure::Shutdown,
             ActorCaptureState::Disabled,

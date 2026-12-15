@@ -620,6 +620,7 @@ mod tests {
     #[cfg(all(feature = "rithmic", unix))]
     #[test]
     fn one_shot_stop_turns_true_on_sigterm() {
+        let _guard = crate::process_guard::spawn();
         use std::process::{Command, Stdio};
 
         let marker =
@@ -707,3 +708,6 @@ mod tests {
         ));
     }
 }
+
+#[cfg(test)]
+mod process_guard;

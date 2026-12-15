@@ -137,6 +137,7 @@ async fn bounded<F: std::future::Future>(future: F) -> F::Output {
 
 #[tokio::test]
 async fn close_sends_logout_then_normal_close_and_frees_slot() {
+    let _guard = crate::process_guard::flock();
     bounded(async {
         fixture_vars!(listener, url, login, key, registry, path, _keep);
         let (close_seen_tx, close_seen_rx) = oneshot::channel();
@@ -189,6 +190,7 @@ async fn close_sends_logout_then_normal_close_and_frees_slot() {
 
 #[tokio::test]
 async fn send_logout_ends_the_entry_before_the_logout_response() {
+    let _guard = crate::process_guard::flock();
     bounded(async {
         fixture_vars!(listener, url, login, key, registry, path, _keep);
         let dir = login.session_registry().unwrap().0.to_path_buf();
@@ -241,6 +243,7 @@ async fn send_logout_ends_the_entry_before_the_logout_response() {
 
 #[tokio::test]
 async fn confirmed_logout_end_survives_the_connection_and_registry_under_lock_contention() {
+    let _guard = crate::process_guard::flock();
     bounded(async {
         fixture_vars!(listener, url, login, key, registry, _keep);
         let dir = login.session_registry().unwrap().0.to_path_buf();
@@ -303,6 +306,7 @@ async fn confirmed_logout_end_survives_the_connection_and_registry_under_lock_co
 
 #[tokio::test]
 async fn close_without_logout_response_times_out_and_keeps_residual() {
+    let _guard = crate::process_guard::flock();
     bounded(async {
         fixture_vars!(listener, url, login, key, registry, path, _keep);
         let server = tokio::spawn(async move {
@@ -326,6 +330,7 @@ async fn close_without_logout_response_times_out_and_keeps_residual() {
 
 #[tokio::test]
 async fn payload_flood_cannot_extend_close_budget() {
+    let _guard = crate::process_guard::flock();
     bounded(async {
         fixture_vars!(listener, url, login, path, _keep);
         let server = tokio::spawn(async move {
@@ -382,6 +387,7 @@ async fn payload_flood_cannot_extend_close_budget() {
 
 #[tokio::test]
 async fn ping_flood_cannot_extend_close_budget() {
+    let _guard = crate::process_guard::flock();
     bounded(async {
         fixture_vars!(listener, url, login, path, _keep);
         let server = tokio::spawn(async move {
@@ -436,6 +442,7 @@ async fn ping_flood_cannot_extend_close_budget() {
 
 #[tokio::test]
 async fn oversized_budget_is_clamped_to_logout_budget() {
+    let _guard = crate::process_guard::flock();
     bounded(async {
         fixture_vars!(listener, url, login, path, _keep);
         let server = tokio::spawn(async move {
@@ -458,6 +465,7 @@ async fn oversized_budget_is_clamped_to_logout_budget() {
 
 #[tokio::test]
 async fn rejected_logout_keeps_residual() {
+    let _guard = crate::process_guard::flock();
     bounded(async {
         fixture_vars!(listener, url, login, key, registry, path, _keep);
         let server = tokio::spawn(async move {
@@ -484,6 +492,7 @@ async fn rejected_logout_keeps_residual() {
 
 #[tokio::test]
 async fn frames_before_logout_response_are_discarded() {
+    let _guard = crate::process_guard::flock();
     bounded(async {
         fixture_vars!(listener, url, login, path, _keep);
         let server = tokio::spawn(async move {
@@ -517,6 +526,7 @@ async fn frames_before_logout_response_are_discarded() {
 
 #[tokio::test]
 async fn peer_close_during_wait_is_receive_failed() {
+    let _guard = crate::process_guard::flock();
     bounded(async {
         fixture_vars!(listener, url, login, key, registry, path, _keep);
         let server = tokio::spawn(async move {
@@ -541,6 +551,7 @@ async fn peer_close_during_wait_is_receive_failed() {
 
 #[tokio::test]
 async fn non_active_connection_sends_no_logout() {
+    let _guard = crate::process_guard::flock();
     bounded(async {
         fixture_vars!(listener, url, login, path, _keep);
         let server = tokio::spawn(async move {
@@ -565,6 +576,7 @@ async fn non_active_connection_sends_no_logout() {
 
 #[tokio::test]
 async fn close_is_not_maintenance_gated() {
+    let _guard = crate::process_guard::flock();
     bounded(async {
         fixture_vars!(listener, url, login, path, _keep);
         let active = Arc::new(AtomicBool::new(false));
@@ -610,6 +622,7 @@ fn residual_cleared(registry: &Registry, key: &SessionKey) -> bool {
 
 #[tokio::test]
 async fn drop_logs_out_on_the_finisher_then_closes_and_frees_slot() {
+    let _guard = crate::process_guard::flock();
     bounded(async {
         fixture_vars!(listener, url, login, key, registry, _keep);
         let server = tokio::spawn(async move {
@@ -636,6 +649,7 @@ async fn drop_logs_out_on_the_finisher_then_closes_and_frees_slot() {
 
 #[tokio::test]
 async fn drop_ends_the_entry_before_it_returns() {
+    let _guard = crate::process_guard::flock();
     bounded(async {
         fixture_vars!(listener, url, login, key, registry, _keep);
         let (release_tx, release_rx) = oneshot::channel::<()>();
@@ -671,6 +685,7 @@ async fn drop_ends_the_entry_before_it_returns() {
 
 #[tokio::test]
 async fn drop_during_panic_sends_no_logout_and_keeps_residual() {
+    let _guard = crate::process_guard::flock();
     bounded(async {
         fixture_vars!(listener, url, login, key, registry, path, _keep);
         let server = tokio::spawn(async move {
@@ -719,6 +734,7 @@ fn assert_entry_ended(registry: &Registry, key: &SessionKey) {
 /// Plan R2h: a connect that fails after login_ok but before the initial heartbeat still logs out.
 #[tokio::test]
 async fn initial_heartbeat_deadline_failure_logs_out_on_the_finisher() {
+    let _guard = crate::process_guard::flock();
     bounded(async {
         fixture_vars!(listener, url, login, key, registry, _keep);
         let server = tokio::spawn(async move {
@@ -742,6 +758,7 @@ async fn initial_heartbeat_deadline_failure_logs_out_on_the_finisher() {
 
 #[tokio::test]
 async fn cancel_after_login_ok_before_initial_heartbeat_logs_out() {
+    let _guard = crate::process_guard::flock();
     bounded(async {
         fixture_vars!(listener, url, login, key, registry, _keep);
         let server = tokio::spawn(async move {
@@ -768,6 +785,7 @@ async fn cancel_after_login_ok_before_initial_heartbeat_logs_out() {
 
 #[tokio::test]
 async fn maintenance_between_login_ok_and_initial_heartbeat_logs_out() {
+    let _guard = crate::process_guard::flock();
     bounded(async {
         fixture_vars!(listener, url, login, key, registry, path, _keep);
         let server = tokio::spawn(async move {

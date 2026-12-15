@@ -740,6 +740,7 @@ unclassified_internal|unclassified_ledger_snapshot_failure|ledger snapshot faile
 
     #[tokio::test]
     async fn actual_connect_error_projects_complete_safe_diagnostics() {
+        let _guard = crate::process_guard::flock();
         for failure in [
             LedgerSnapshotFailure::ORDER_CONNECT,
             LedgerSnapshotFailure::PNL_CONNECT,
@@ -871,6 +872,7 @@ unclassified_internal|unclassified_ledger_snapshot_failure|ledger snapshot faile
 
     #[tokio::test]
     async fn non_connect_failure_ignores_actual_connect_source_markers() {
+        let _guard = crate::process_guard::flock();
         let error = crate::rithmic_ledger::ledger_runtime::scripted_connect_failure(
             LedgerSnapshotFailure::ORDER_HEARTBEAT,
         )
@@ -1429,6 +1431,7 @@ def run(native_error, expect_detail):
     #[test]
     #[ignore = "requires live Rithmic credentials"]
     fn live_python_boundary_returns_remote_snapshot() {
+        let _guard = crate::process_guard::flock();
         let profile = std::env::var("RITHMIC_PYO3_LIVE_PROFILE")
             .expect("RITHMIC_PYO3_LIVE_PROFILE is required");
         Python::with_gil(|py| {

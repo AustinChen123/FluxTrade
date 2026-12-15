@@ -54,6 +54,7 @@ async fn expect_logout_close(
 
 #[tokio::test]
 async fn reconnect_runtime_maintenance_logs_out_then_closes() {
+    let _guard = crate::process_guard::flock();
     timeout(Duration::from_secs(15), async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
@@ -137,6 +138,7 @@ async fn reconnect_runtime_maintenance_logs_out_then_closes() {
 
 #[tokio::test]
 async fn reconnect_runtime_fatal_payload_logs_out_then_closes() {
+    let _guard = crate::process_guard::flock();
     timeout(Duration::from_secs(15), async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
@@ -188,6 +190,7 @@ async fn reconnect_runtime_fatal_payload_logs_out_then_closes() {
 
 #[tokio::test]
 async fn reconnect_runtime_heartbeat_timeout_logs_out_then_reconnects() {
+    let _guard = crate::process_guard::flock();
     timeout(Duration::from_secs(30), async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
@@ -264,6 +267,7 @@ async fn reconnect_runtime_heartbeat_timeout_logs_out_then_reconnects() {
 
 #[tokio::test]
 async fn reconnect_runtime_forced_logout_closes_without_logout_request() {
+    let _guard = crate::process_guard::flock();
     timeout(Duration::from_secs(15), async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
