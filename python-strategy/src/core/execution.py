@@ -56,11 +56,6 @@ from src.core.execution_ambiguous_submit_adoption import (
     adopt_order_after_ambiguous_submit_error,
 )
 from src.core.execution_order_cancellation import cancel_known_order
-from src.core.fill_delta import (
-    FillDelta,
-    delta_price_from_cumulative_average,
-    fill_delta_from_cumulative,
-)
 from src.core.execution_submission_gate import ExecutionSubmissionGate
 from src.core.execution_protection_modification import (
     ProtectionModificationAdapter,
@@ -1170,38 +1165,6 @@ class ExecutionEngine:
                 self.order_manager.mark_submitted(current, exchange_order_id)
             elif not current.exchange_order_id:
                 self.order_manager.update_exchange_order_id(current, exchange_order_id)
-
-    @staticmethod
-    def _fill_delta_from_cumulative(
-        *,
-        local_filled: Decimal,
-        local_average_price: Decimal | None,
-        cumulative_filled: Decimal,
-        cumulative_average_price: Decimal | None,
-    ) -> FillDelta:
-        return fill_delta_from_cumulative(
-            local_filled=local_filled,
-            local_average_price=local_average_price,
-            cumulative_filled=cumulative_filled,
-            cumulative_average_price=cumulative_average_price,
-        )
-
-    @staticmethod
-    def _delta_price_from_cumulative_average(
-        *,
-        local_filled: Decimal,
-        local_average_price: Decimal | None,
-        cumulative_filled: Decimal,
-        cumulative_average_price: Decimal,
-        delta: Decimal,
-    ) -> Decimal | None:
-        return delta_price_from_cumulative_average(
-            local_filled=local_filled,
-            local_average_price=local_average_price,
-            cumulative_filled=cumulative_filled,
-            cumulative_average_price=cumulative_average_price,
-            delta=delta,
-        )
 
     def cancel_order(self, order_id: str) -> bool:
         """Request cancellation of a known order through the adapter.

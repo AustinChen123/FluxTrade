@@ -28,11 +28,6 @@ redis_client = redis.Redis(
 
 class DataProvider:
     @staticmethod
-    def get_latest_orders(limit=20):
-        query = "SELECT * FROM \"order\" ORDER BY timestamp DESC LIMIT :limit"
-        return pd.read_sql(text(query), engine, params={"limit": limit})
-
-    @staticmethod
     def get_positions():
         query = "SELECT * FROM position"
         return pd.read_sql(text(query), engine)
@@ -46,16 +41,3 @@ class DataProvider:
     def get_signal_audits(limit=50):
         query = "SELECT * FROM signal_audit ORDER BY timestamp DESC LIMIT :limit"
         return pd.read_sql(text(query), engine, params={"limit": limit})
-
-    @staticmethod
-    def get_realtime_candle(product_id: str):
-        # Redis channel: market_data.BINANCE.BTCUSDT-PERP.1m
-        exchange, symbol = product_id.split(':')
-        channel = f"market_data.{exchange}.{symbol}.1m"
-        
-        # In a real app, we'd use a thread to listen. 
-        # For Streamlit, we'll try to get the last message if possible, 
-        # but Redis PubSub doesn't store history. 
-        # BETTER: In python-strategy, we could also SET the latest candle to a Key.
-        # For now, we return None and let Streamlit handle the fallback.
-        return None

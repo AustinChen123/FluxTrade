@@ -32,7 +32,6 @@ from src.core.spider_management.orm import (
 )
 from src.core.backtest.spider_run_artifacts import canonical_bytes
 
-_OPERATION_TABLE = cast(Table, SpiderRuntimeOperation.__table__)
 _REQUEST_TABLE = cast(Table, SpiderOperationRequestRow.__table__)
 _CONFIG_TABLE = cast(Table, ConfigurationRequestRow.__table__)
 

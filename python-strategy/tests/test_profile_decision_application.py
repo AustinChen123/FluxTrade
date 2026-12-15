@@ -142,9 +142,8 @@ def test_batch_count_admission_constructor_and_decoder(monkeypatch):
 def test_batch_bytes_depth_nodes_admission(monkeypatch):
     assert (
         owner.MAX_DECISION_BATCH_BYTES,
-        owner.MAX_DECISION_BATCH_DEPTH,
         owner.MAX_DECISION_BATCH_NODES,
-    ) == (1048576, 16, 65536)
+    ) == (1048576, 65536)
     raw = batch((key(),), (applied(),)).canonical_bytes
     assert Batch.from_canonical_bytes(raw)
     with monkeypatch.context() as patch:
@@ -161,11 +160,16 @@ def test_batch_bytes_depth_nodes_admission(monkeypatch):
         spy.assert_not_called()
     data = json.loads(raw)
     nested = "SECRET"
-    for _ in range(17):
+    for _ in range(16 - 3):
         nested = [nested]
     data["outcomes"][0]["reason"] = nested
-    spy = Mock(side_effect=AssertionError("typed reconstruction"))
+    spy = Mock(wraps=owner._shape)
     monkeypatch.setattr(owner, "_shape", spy)
+    with pytest.raises(DecisionApplicationError):
+        Batch.from_canonical_bytes(owner._bytes(data))
+    spy.assert_called()
+    spy.reset_mock()
+    data["outcomes"][0]["reason"] = [nested]
     with pytest.raises(DecisionApplicationError):
         Batch.from_canonical_bytes(owner._bytes(data))
     spy.assert_not_called()

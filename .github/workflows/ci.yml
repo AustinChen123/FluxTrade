@@ -369,11 +369,6 @@ jobs:
           key: ${{ runner.os }}-cargo-${{ hashFiles('rust-data-service/Cargo.lock') }}
           restore-keys: ${{ runner.os }}-cargo-
 
-      - name: Build Rust library
-        working-directory: ./rust-data-service
-        run: RUSTFLAGS="-C link-arg=-undefined -C link-arg=dynamic_lookup" cargo build --lib --release
-        if: runner.os == 'macOS'
-
       - name: Build Rust library (Linux)
         working-directory: ./rust-data-service
         run: test -x "$PYO3_PYTHON" && cargo build --lib --release

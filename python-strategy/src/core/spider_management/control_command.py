@@ -49,11 +49,6 @@ class SpiderControlCommandError(ValueError):
         self.reason_code = reason_code
 
 
-class SpiderControlCommandConflict(SpiderControlCommandError):
-    def __init__(self) -> None:
-        super().__init__("SPIDER_CONTROL_KEY_CONFLICT")
-
-
 @dataclass(frozen=True, slots=True)
 class SpiderControlWriteResult:
     disposition: str
