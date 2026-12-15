@@ -1,7 +1,7 @@
 {
   "schema": "fluxtrade_refactor_expected_jobs_v1",
   "workflow_path": ".github/workflows/ci.yml",
-  "workflow_sha256": "567a9956367910041f99afab5b264798e557df341097cb5dea2a17da823d2c35",
+  "workflow_sha256": "88aaefad206b8d9ae18ed7ed77d9f3acd74d9cc5a5e5709d26c3be82a0470cde",
   "aggregate_job_id": "refactor-gate",
   "required_job_ids": [
     "frontend-check",

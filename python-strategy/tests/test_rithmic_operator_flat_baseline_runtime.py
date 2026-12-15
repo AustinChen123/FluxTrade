@@ -44,6 +44,8 @@ from src.core.product_registry import to_rithmic_symbol
 from src.core.risk_manager import AccountService
 from src.core.runtime_environment import RuntimeEnvironment
 
+pytestmark = pytest.mark.integration
+
 
 def _redis_endpoint() -> str:
     endpoint = os.environ.get("RITHMIC_TEST_REDIS_URL")
