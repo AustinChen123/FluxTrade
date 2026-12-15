@@ -419,6 +419,11 @@ jobs:
       - name: Run integration tests
         working-directory: ./python-strategy
         env:
+          POSTGRES_USER: fluxtrade
+          POSTGRES_PASSWORD: fluxtrade
+          POSTGRES_HOST: 127.0.0.1
+          POSTGRES_PORT: "5432"
+          POSTGRES_DB: postgres
           FLUXTRADE_RUN_POSTGRES_MIGRATION_TESTS: "1"
         run: uv run pytest -W error -m "integration or rust" -v
 
