@@ -13,6 +13,13 @@ pub struct WebSocketManager {
 }
 
 impl WebSocketManager {
+    fn endpoint_host(&self) -> String {
+        reqwest::Url::parse(&self.url)
+            .ok()
+            .and_then(|url| url.host_str().map(str::to_owned))
+            .unwrap_or_else(|| "WebSocket endpoint".into())
+    }
+
     #[allow(dead_code)]
     pub fn new(url: &str) -> Self {
         Self {
@@ -59,13 +66,24 @@ impl WebSocketManager {
                 }
                 Err(e) => {
                     retries += 1;
-                    error!("WebSocket error (attempt {}): {}", retries, e);
+                    let host = self.endpoint_host();
+                    let mut cause = e.to_string().replace(&self.url, &host);
+                    if let Some((_, endpoint)) = self.url.split_once("://") {
+                        let endpoint = endpoint.split('#').next().unwrap_or_default();
+                        if let Some(start) = endpoint.find(['/', '?']) {
+                            cause = cause.replace(&endpoint[start..], &host);
+                        }
+                    }
+                    error!(
+                        "WebSocket error (attempt {}) on {}: {}",
+                        retries, host, cause
+                    );
 
                     if let Some(max) = self.max_retries {
                         if retries >= max {
                             bail!(
                                 "Max retries reached for WebSocket connection to {}",
-                                self.url
+                                self.endpoint_host()
                             );
                         }
                     }
@@ -107,7 +125,7 @@ impl WebSocketManager {
         >,
     {
         let ws_stream = connect_async(&self.url).await?.0;
-        info!("Successfully connected to {}", self.url);
+        info!("Successfully connected to {}", self.endpoint_host());
 
         // Run connection hook
         let (ws_stream, res) = on_connect(ws_stream).await?;
@@ -145,6 +163,102 @@ mod tests {
     use futures_util::SinkExt;
     use tokio::net::TcpListener;
     use tokio_tungstenite::accept_async;
+
+    #[tokio::test]
+    async fn listen_key_absent_from_connect_and_retry_diagnostics() {
+        use std::sync::{Arc, Mutex};
+
+        const CHILD: &str = "FLUXTRADE_WS_DIAGNOSTICS_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "connector::ws::tests::listen_key_absent_from_connect_and_retry_diagnostics",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}"
+            );
+            return;
+        }
+
+        struct Capture(Arc<Mutex<Vec<u8>>>);
+
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
+            type Writer = tracing_subscriber::fmt::writer::MutexGuardWriter<'a, Vec<u8>>;
+
+            fn make_writer(&'a self) -> Self::Writer {
+                self.0.make_writer()
+            }
+        }
+
+        const KEY: &str = "AUDIT_D11_FAKE_LISTEN_KEY";
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let path = format!("/ws/{KEY}?stream=user");
+        let url = format!("ws://{addr}{path}");
+        let mut manager = WebSocketManager::new(&url);
+        manager.max_retries = Some(2);
+        manager.initial_backoff = Duration::ZERO;
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut ws = accept_async(stream).await.unwrap();
+                let reason = format!("protocol error {url} {path} {url} {path}");
+                ws.send(Message::Text(reason.into())).await.unwrap();
+            }
+        });
+
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(Capture(output.clone()))
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let error = manager
+            .connect_with_retry(
+                |ws| async { Ok((ws, Ok(()))) },
+                |message| async move { bail!("echoed {}", message) },
+            )
+            .await
+            .unwrap_err();
+        let logs = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+        assert_eq!(
+            logs.matches("Successfully connected to").count(),
+            2,
+            "{logs}"
+        );
+        assert_eq!(
+            logs.matches("WebSocket error (attempt").count(),
+            2,
+            "{logs}"
+        );
+        assert_eq!(logs.matches("Reconnecting in").count(), 1, "{logs}");
+        for line in logs
+            .lines()
+            .filter(|line| line.contains("WebSocket error (attempt"))
+        {
+            assert!(
+                line.ends_with("echoed protocol error 127.0.0.1 127.0.0.1 127.0.0.1 127.0.0.1"),
+                "{line}"
+            );
+        }
+        assert!(error.to_string().contains("Max retries reached"));
+        assert!(
+            !logs.contains(KEY) && !error.to_string().contains(KEY),
+            "{logs}{error}"
+        );
+        assert_eq!(
+            logs.matches("Successfully connected to 127.0.0.1").count(),
+            2
+        );
+        server.await.unwrap();
+    }
 
     #[tokio::test]
     async fn test_websocket_manager_connect() {
