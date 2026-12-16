@@ -9,8 +9,7 @@ use super::{
     transport::{self, ConnectionEvent, MaintenanceGuard, RithmicConnection},
 };
 use anyhow::{ensure, Context, Result};
-use chrono::Utc;
-use std::{collections::HashSet, sync::Arc, time::Duration};
+use std::{collections::HashSet, time::Duration};
 use tracing::warn;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -163,6 +162,7 @@ pub(crate) async fn scripted_connect_failure(failure: LedgerSnapshotFailure) -> 
             .unwrap();
     });
 
+    let (registry, profile) = transport::tests::fresh_test_registry();
     let login = LoginParameters::new(
         "test-user".to_string(),
         "test-password".to_string(),
@@ -171,7 +171,8 @@ pub(crate) async fn scripted_connect_failure(failure: LedgerSnapshotFailure) -> 
         "0.1.0".to_string(),
         Plant::Order,
     )
-    .unwrap();
+    .unwrap()
+    .with_session_registry(registry, profile);
     let error = match transport::connect(&url, login, Duration::from_secs(1)).await {
         Ok(_) => panic!("scripted handshake rejection must fail connection"),
         Err(error) => error.context(failure),
@@ -185,6 +186,7 @@ pub(crate) async fn scripted_connect_failure(failure: LedgerSnapshotFailure) -> 
 pub(crate) fn scripted_login_failure(rp_code: &str) -> anyhow::Error {
     use super::{codec, protocol, session::LoginParameters};
 
+    let (registry, profile) = transport::tests::fresh_test_registry();
     let login = LoginParameters::new(
         "test-user".to_string(),
         "test-password".to_string(),
@@ -193,7 +195,8 @@ pub(crate) fn scripted_login_failure(rp_code: &str) -> anyhow::Error {
         "0.1.0".to_string(),
         Plant::Order,
     )
-    .unwrap();
+    .unwrap()
+    .with_session_registry(registry, profile);
     let mut session = super::session::RithmicSession::new(login);
     session.begin_system_info().unwrap();
     let system_info = codec::encode(&protocol::ResponseRithmicSystemInfo {
@@ -286,7 +289,7 @@ pub(crate) async fn run_with_recovery(
         profile,
         account_id,
         recovery,
-        Arc::new(|| transport::maintenance_active(Utc::now())),
+        transport::maintenance_guard(),
     )
     .await
 }
@@ -309,7 +312,7 @@ async fn run_with_recovery_guarded(
         &order_runtime.url,
         order_runtime.login,
         RESPONSE_TIMEOUT,
-        Arc::clone(&maintenance_active),
+        maintenance_active.clone(),
     )
     .await
     .context(LedgerSnapshotFailure::ORDER_CONNECT)?;
@@ -511,6 +514,11 @@ pub(crate) async fn discover_order_account_with_login(
     .await
     .flatten_timeout("Rithmic login-info snapshot timed out")
     .context(LedgerSnapshotFailure::ORDER_LOGIN_INFO)?;
+    super::login_ledger::server_limits(
+        "order",
+        login_info.tp_max_session_count,
+        login_info.op_max_session_count,
+    );
 
     connection
         .send_payload(
@@ -794,6 +802,16 @@ fn ensure_login_identity(account: &AccountIdentity, login_info: &LoginInfo) -> R
 }
 
 #[cfg(test)]
+pub(crate) async fn run_with_recovery_guarded_for_test(
+    profile: &str,
+    account_id: Option<&str>,
+    recovery: Option<RecoveryQuery<'_>>,
+    maintenance_active: MaintenanceGuard,
+) -> Result<RemoteLedgerSnapshot> {
+    run_with_recovery_guarded(profile, account_id, recovery, maintenance_active).await
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use rust_decimal::Decimal;
@@ -840,7 +858,7 @@ pnl_snapshot|pnl_snapshot_failed|PNL snapshot failed";
     #[test]
     fn production_invocation_sites_keep_exact_stage_and_timeout_owners() {
         let production = include_str!("ledger_runtime.rs")
-            .split_once("pub(crate) async fn run_with_recovery")
+            .split_once("const RESPONSE_TIMEOUT")
             .unwrap()
             .1
             .split_once("#[cfg(test)]")
@@ -904,6 +922,8 @@ pnl_snapshot|pnl_snapshot_failed|PNL snapshot failed";
             fcm_id: "FCM".to_string(),
             ib_id: "IB".to_string(),
             user_type: ledger::UserType::Trader,
+            tp_max_session_count: None,
+            op_max_session_count: None,
         }
     }
 

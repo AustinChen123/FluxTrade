@@ -81,8 +81,8 @@ fn accept_event(
 
 #[cfg(test)]
 mod tests {
+    use super::market::{Aggressor, LastTradeUpdate};
     use super::*;
-    use crate::rithmic_ledger::market::{Aggressor, LastTradeUpdate};
     use rust_decimal_macros::dec;
 
     #[test]

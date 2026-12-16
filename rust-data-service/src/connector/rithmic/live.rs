@@ -904,6 +904,7 @@ mod tests {
             front_month::request_with_updates("live-front-month", "MNQ", "CME", true).unwrap(),
             market::last_trade_request("CME", "MNQU6", SubscriptionAction::Subscribe).unwrap(),
         ];
+        let (registry, profile) = transport::tests::fresh_test_registry();
         let config = LiveConfig {
             runtime: RuntimeConfig {
                 url,
@@ -913,9 +914,10 @@ mod tests {
                     "test-system".to_string(),
                     "FluxTrade".to_string(),
                     "0.1.0".to_string(),
-                    Plant::Ticker,
+                    Plant::Order,
                 )
-                .unwrap(),
+                .unwrap()
+                .with_session_registry(registry, profile),
             },
             startup,
             policy: ReconnectPolicy::new(Duration::from_millis(1), Duration::from_millis(10))
@@ -995,6 +997,7 @@ mod tests {
             socket.flush().await.unwrap();
             payloads_sent_tx.send(()).unwrap();
         });
+        let (registry, profile) = transport::tests::fresh_test_registry();
         let config = LiveConfig {
             runtime: RuntimeConfig {
                 url,
@@ -1006,7 +1009,8 @@ mod tests {
                     "0.1.0".to_string(),
                     Plant::Ticker,
                 )
-                .unwrap(),
+                .unwrap()
+                .with_session_registry(registry, profile),
             },
             startup: vec![
                 front_month::request_with_updates("live-front-month", "MNQ", "CME", true).unwrap(),

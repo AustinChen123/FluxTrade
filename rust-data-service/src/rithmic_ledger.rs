@@ -11,8 +11,31 @@ mod capture;
 #[path = "connector/rithmic/ledger.rs"]
 pub(crate) mod ledger;
 
+#[path = "connector/rithmic/login_ledger.rs"]
+pub(crate) mod login_ledger;
+
+#[path = "connector/rithmic/session_registry.rs"]
+#[allow(dead_code)] // R1b-2 wires reservations into the shared connect path.
+pub(crate) mod session_registry;
+
 #[path = "connector/rithmic/ledger_runtime.rs"]
 pub(crate) mod ledger_runtime;
+
+#[cfg(test)]
+#[path = "connector/rithmic/history.rs"]
+mod history;
+
+#[cfg(test)]
+#[path = "connector/rithmic/history_runtime.rs"]
+pub(crate) mod history_runtime;
+
+#[cfg(test)]
+#[path = "connector/rithmic/front_month.rs"]
+mod front_month;
+
+#[cfg(test)]
+#[path = "connector/rithmic/front_month_runtime.rs"]
+pub(crate) mod front_month_runtime;
 
 #[allow(dead_code)]
 pub(crate) fn initialize_capture_owner() {

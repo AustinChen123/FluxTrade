@@ -175,6 +175,7 @@ async fn process_owner_captures_loopback_order_pnl_reconnect_while_blocked() {
         assert_template(reconnected.next().await.unwrap().unwrap(), 312);
     });
 
+    let (registry, profile) = super::super::transport::tests::fresh_test_registry();
     let login = super::super::session::LoginParameters::new(
         "test-user".into(),
         "test-password".into(),
@@ -183,7 +184,8 @@ async fn process_owner_captures_loopback_order_pnl_reconnect_while_blocked() {
         "0.1.0".into(),
         super::super::session::Plant::Order,
     )
-    .unwrap();
+    .unwrap()
+    .with_session_registry(registry, profile);
     let mut connection = super::connect_with_capture(
         &url,
         login.clone(),

@@ -62,6 +62,8 @@ pub(crate) struct LoginInfo {
     pub(crate) fcm_id: String,
     pub(crate) ib_id: String,
     pub(crate) user_type: UserType,
+    pub(crate) tp_max_session_count: Option<i32>,
+    pub(crate) op_max_session_count: Option<i32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -208,6 +210,8 @@ pub(crate) fn decode_login_info(payload: &[u8], request_key: &str) -> Result<Log
         user_type: UserType::from_protocol(
             response.user_type.context("missing Rithmic user type")?,
         )?,
+        tp_max_session_count: response.tp_max_session_count,
+        op_max_session_count: response.op_max_session_count,
     })
 }
 
@@ -1053,6 +1057,8 @@ mod tests {
                 fcm_id: "FCM".to_string(),
                 ib_id: "IB".to_string(),
                 user_type: UserType::Trader,
+                tp_max_session_count: None,
+                op_max_session_count: None,
             },
         )
         .unwrap();
@@ -1474,6 +1480,8 @@ mod tests {
                 fcm_id: "FCM".to_string(),
                 ib_id: "IB".to_string(),
                 user_type: UserType::Trader,
+                tp_max_session_count: None,
+                op_max_session_count: None,
             }
         );
 
@@ -1509,6 +1517,39 @@ mod tests {
             decode_account_list_event(&end, "ledger").unwrap(),
             AccountListEvent::Completed
         );
+    }
+
+    #[test]
+    fn decode_login_info_reads_session_limits() {
+        let payload = codec::encode(&protocol::ResponseLoginInfo {
+            template_id: LOGIN_INFO_RESPONSE,
+            user_msg: vec!["limits".into()],
+            rp_code: vec!["0".into()],
+            fcm_id: Some("FCM".into()),
+            ib_id: Some("IB".into()),
+            user_type: Some(3),
+            tp_max_session_count: Some(1),
+            op_max_session_count: Some(10),
+            ..Default::default()
+        })
+        .unwrap();
+        let decoded = decode_login_info(&payload, "limits").unwrap();
+        assert_eq!(decoded.tp_max_session_count, Some(1));
+        assert_eq!(decoded.op_max_session_count, Some(10));
+
+        let payload = codec::encode(&protocol::ResponseLoginInfo {
+            template_id: LOGIN_INFO_RESPONSE,
+            user_msg: vec!["limits".into()],
+            rp_code: vec!["0".into()],
+            fcm_id: Some("FCM".into()),
+            ib_id: Some("IB".into()),
+            user_type: Some(3),
+            ..Default::default()
+        })
+        .unwrap();
+        let decoded = decode_login_info(&payload, "limits").unwrap();
+        assert_eq!(decoded.tp_max_session_count, None);
+        assert_eq!(decoded.op_max_session_count, None);
     }
 
     #[test]
