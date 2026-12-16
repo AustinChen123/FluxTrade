@@ -1,5 +1,5 @@
 use super::super::{codec, protocol};
-use super::tests::{assert_template, login, serve_handshake};
+use super::tests::{assert_template, login, serve_handshake, serve_login_reply};
 use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::net::TcpListener;
@@ -8,6 +8,7 @@ use tokio_tungstenite::accept_async;
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reserve_wait_across_gate_close_opens_no_socket() {
+    let _guard = crate::process_guard::flock();
     use super::super::config::TestProfile;
     use super::super::session_registry::{Registry, SessionKey};
     use rustix::fs::{flock, FlockOperation};
@@ -106,6 +107,7 @@ async fn reserve_wait_across_gate_close_opens_no_socket() {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mark_wait_across_gate_close_sends_no_login_frame() {
+    let _guard = crate::process_guard::flock();
     use super::super::config::TestProfile;
     use super::super::session_registry::{Refusal, Registry, SessionKey};
     use futures_util::{SinkExt, StreamExt};
@@ -257,6 +259,16 @@ async fn mark_wait_across_gate_close_sends_no_login_frame() {
         ..key.clone()
     })
     .unwrap();
+    let cap3_filler = Registry::open(
+        &registry_dir,
+        Arc::new(|| chrono::Utc::now().timestamp_millis()),
+    )
+    .unwrap()
+    .reserve(&SessionKey {
+        profile: "cap3-filler-mark-wait".into(),
+        ..key.clone()
+    })
+    .unwrap();
     assert!(matches!(
         Registry::open(
             &registry_dir,
@@ -268,15 +280,17 @@ async fn mark_wait_across_gate_close_sends_no_login_frame() {
             ..key
         }),
         Err(Refusal::PlantCapReached {
-            live: 1,
+            live: 2,
             residual: 1
         })
     ));
+    drop(cap3_filler);
     drop(first);
 }
 
 #[tokio::test]
 async fn occupied_registry_refuses_before_any_socket() {
+    let _guard = crate::process_guard::flock();
     use super::super::session_registry::{Refusal, Registry, SessionKey};
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -331,6 +345,7 @@ async fn occupied_registry_refuses_before_any_socket() {
 
 #[tokio::test]
 async fn missing_registry_target_refuses() {
+    let _guard = crate::process_guard::flock();
     use super::super::session_registry::Refusal;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let result = super::connect(
@@ -358,6 +373,7 @@ async fn missing_registry_target_refuses() {
 
 #[tokio::test]
 async fn plant_cap_refuses_before_any_socket() {
+    let _guard = crate::process_guard::flock();
     use super::super::session_registry::{Refusal, Registry, SessionKey};
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -390,6 +406,13 @@ async fn plant_cap_refuses_before_any_socket() {
         })
         .unwrap();
     second.mark_login_sent().unwrap();
+    let mut cap3_filler = registry
+        .reserve(&SessionKey {
+            profile: "cap3-filler-plant-cap".into(),
+            ..key.clone()
+        })
+        .unwrap();
+    cap3_filler.mark_login_sent().unwrap();
 
     let refusal = |error: &anyhow::Error| {
         error
@@ -410,7 +433,7 @@ async fn plant_cap_refuses_before_any_socket() {
     assert_eq!(
         refusal(&error),
         Some(Refusal::PlantCapReached {
-            live: 2,
+            live: 3,
             residual: 0
         })
     );
@@ -440,7 +463,7 @@ async fn plant_cap_refuses_before_any_socket() {
     assert_eq!(
         refusal(&error),
         Some(Refusal::PlantCapReached {
-            live: 1,
+            live: 2,
             residual: 1
         })
     );
@@ -542,7 +565,7 @@ async fn script_order_stage_then_switch_profile(
     pnl_address: std::net::SocketAddr,
     next_clock: &'static str,
     switched: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
-) {
+) -> tokio_tungstenite::WebSocketStream<tokio::net::TcpStream> {
     let mut socket = serve_handshake(&listener, 30.0).await;
     super::tests::send_heartbeat_response(&mut socket).await;
     next_binary(&mut socket).await; // login-info request
@@ -612,6 +635,7 @@ async fn script_order_stage_then_switch_profile(
         ))
         .await
         .unwrap();
+    socket
 }
 
 fn pnl_test_guard(
@@ -629,6 +653,7 @@ macro_rules! callpoint_pair {
     ($closed_test:ident, $open_test:ident, $call:expr) => {
         #[tokio::test]
         async fn $closed_test() {
+            let _guard = crate::process_guard::flock();
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let (profile, ledger_dir) = fake_config(&listener);
             set_closed_clock();
@@ -639,6 +664,7 @@ macro_rules! callpoint_pair {
 
         #[tokio::test]
         async fn $open_test() {
+            let _guard = crate::process_guard::flock();
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let (profile, _ledger_dir) = fake_config(&listener);
             set_open_clock();
@@ -660,6 +686,7 @@ callpoint_pair!(
             1_767_225_600_000,
             1_767_226_200_000,
             None,
+            None,
         )
         .await
         .map(|_| ())
@@ -668,6 +695,7 @@ callpoint_pair!(
 
 #[tokio::test]
 async fn ledger_pnl_snapshot_closed_gate_opens_no_pnl_socket_or_ledger_line() {
+    let _guard = crate::process_guard::flock();
     let order_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let pnl_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let profile = std::sync::Arc::new(super::super::config::TestProfile::for_loopback(
@@ -723,6 +751,7 @@ async fn ledger_pnl_snapshot_closed_gate_opens_no_pnl_socket_or_ledger_line() {
 
 #[tokio::test]
 async fn ledger_pnl_snapshot_open_gate_connects_to_pnl_server() {
+    let _guard = crate::process_guard::flock();
     let order_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let pnl_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let profile = std::sync::Arc::new(super::super::config::TestProfile::for_loopback(
@@ -773,6 +802,7 @@ callpoint_pair!(
 
 #[tokio::test]
 async fn live_reconnect_loop_closed_gate_polls_without_opening_socket_or_ledger() {
+    let _guard = crate::process_guard::flock();
     use super::{PayloadOutcome, ReconnectPolicy, ReconnectRuntimeConfig};
     use std::sync::{
         atomic::{AtomicUsize, Ordering},
@@ -834,6 +864,7 @@ async fn live_reconnect_loop_closed_gate_polls_without_opening_socket_or_ledger(
 
 #[tokio::test]
 async fn live_reconnect_loop_reaches_fake_server_at_maintenance_open() {
+    let _guard = crate::process_guard::flock();
     use super::{PayloadOutcome, ReconnectPolicy, ReconnectRuntimeConfig};
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let (_profile, _) = fake_config(&listener);
@@ -874,6 +905,7 @@ async fn live_reconnect_loop_reaches_fake_server_at_maintenance_open() {
 
 #[tokio::test]
 async fn live_reconnect_loop_open_gate_reaches_fake_server() {
+    let _guard = crate::process_guard::flock();
     use super::{PayloadOutcome, ReconnectPolicy, ReconnectRuntimeConfig};
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let (_profile, _ledger_dir) = fake_config(&listener);
@@ -930,6 +962,7 @@ callpoint_pair!(
             "CME",
             true,
             std::time::Duration::from_secs(3),
+            None,
         )
         .await
         .map(|_| ())
@@ -948,6 +981,7 @@ callpoint_pair!(
 
 #[tokio::test(flavor = "current_thread")]
 async fn ledger_order_snapshot_records_server_session_limits() {
+    let _guard = crate::process_guard::flock();
     use futures_util::{SinkExt, StreamExt};
     use serde_json::Value;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1153,6 +1187,7 @@ fn assert_disconnect_sessions(path: &std::path::Path, expected: &[i64]) {
 
 #[tokio::test]
 async fn successful_connections_write_login_and_disconnect_events() {
+    let _guard = crate::process_guard::flock();
     let (_temp, path) = ledger_path();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ws://{}", listener.local_addr().unwrap());
@@ -1189,7 +1224,10 @@ async fn successful_connections_write_login_and_disconnect_events() {
         );
     }
     assert_eq!(observed, [1, 2, 3]);
-    drop(connections);
+    // R2f: a dropped connection logs out on the finisher, whose threads do not see this test's ledger path.
+    for connection in connections {
+        connection.close(LOGOUT_BUDGET).await;
+    }
     assert_eq!(server.await.unwrap(), 3);
     let lines: Vec<serde_json::Value> = std::fs::read_to_string(&path)
         .unwrap()
@@ -1259,6 +1297,7 @@ async fn successful_connections_write_login_and_disconnect_events() {
 
 #[tokio::test]
 async fn refused_discovery_socket_is_recorded_without_login() {
+    let _guard = crate::process_guard::flock();
     let (_temp, path) = ledger_path();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ws://{}", listener.local_addr().unwrap());
@@ -1274,6 +1313,7 @@ async fn refused_discovery_socket_is_recorded_without_login() {
 
 #[tokio::test]
 async fn rejected_login_records_existing_failure_diagnostics() {
+    let _guard = crate::process_guard::flock();
     let (_temp, path) = ledger_path();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ws://{}", listener.local_addr().unwrap());
@@ -1327,6 +1367,7 @@ async fn rejected_login_records_existing_failure_diagnostics() {
 
 #[tokio::test]
 async fn terminal_rejection_records_exact_diagnostics_and_preserves_error_kind() {
+    let _guard = crate::process_guard::flock();
     for (template_id, expected_reason, expected_code) in [
         (75, "handshake_rejected", Some(75)),
         (77, "forced_logout", None),
@@ -1414,6 +1455,7 @@ async fn reject_with_terminal(template_id: i32) -> anyhow::Error {
 
 #[tokio::test]
 async fn template_75_and_forced_logout_77_use_session_diagnostics() {
+    let _guard = crate::process_guard::flock();
     for template_id in [75, 77] {
         let (_temp, path) = ledger_path();
         let error = reject_with_terminal(template_id).await;
@@ -1429,6 +1471,7 @@ async fn template_75_and_forced_logout_77_use_session_diagnostics() {
 
 #[tokio::test]
 async fn unwritable_ledger_does_not_change_connect_or_drop() {
+    let _guard = crate::process_guard::flock();
     let temp = tempfile::tempdir().unwrap();
     let missing = temp.path().join("missing-parent/ledger.jsonl");
     super::super::login_ledger::set_test_path(missing.join("ledger.jsonl"));
@@ -1444,6 +1487,7 @@ async fn unwritable_ledger_does_not_change_connect_or_drop() {
 
 #[tokio::test]
 async fn connection_holds_and_releases_reservation() {
+    let _guard = crate::process_guard::flock();
     use super::super::session_registry::{Refusal, Registry, SessionKey};
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1475,6 +1519,12 @@ async fn connection_holds_and_releases_reservation() {
     let held = registry
         .reserve(&key)
         .expect("dropped connection releases live reservation");
+    let _cap3_filler = registry
+        .reserve(&SessionKey {
+            profile: "cap3-filler-connection-held".into(),
+            ..key.clone()
+        })
+        .unwrap();
     let other = SessionKey {
         profile: "q".into(),
         ..key
@@ -1482,7 +1532,7 @@ async fn connection_holds_and_releases_reservation() {
     assert!(matches!(
         registry.reserve(&other),
         Err(Refusal::PlantCapReached {
-            live: 1,
+            live: 2,
             residual: 1
         })
     ));
@@ -1493,6 +1543,7 @@ async fn connection_holds_and_releases_reservation() {
 #[tokio::test]
 #[cfg(unix)]
 async fn login_frame_not_sent_when_mark_fails() {
+    let _guard = crate::process_guard::flock();
     use super::super::config::TestProfile;
     use super::super::session_registry::Refusal;
     use std::os::unix::fs::PermissionsExt;
@@ -1574,6 +1625,7 @@ async fn login_frame_not_sent_when_mark_fails() {
 
 #[tokio::test]
 async fn login_response_timeout_cancellation_settles_guard_once() {
+    let _guard = crate::process_guard::flock();
     let (_temp, path) = ledger_path();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ws://{}", listener.local_addr().unwrap());
@@ -1628,25 +1680,37 @@ async fn login_response_timeout_cancellation_settles_guard_once() {
 
 #[tokio::test]
 async fn post_login_heartbeat_deadline_failure_settles_counted_guard_once() {
+    let _guard = crate::process_guard::flock();
     let (_temp, path) = ledger_path();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ws://{}", listener.local_addr().unwrap());
-    let server = tokio::spawn(async move { serve_handshake(&listener, 30.0).await });
+    let server = tokio::spawn(async move {
+        let mut socket = serve_handshake(&listener, 30.0).await;
+        assert_template(socket.next().await.unwrap().unwrap(), 12);
+    });
     let result = connect(&url, login(), Duration::MAX).await;
     assert!(result.is_err());
-    drop(server.await.unwrap());
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap();
+    // The guard settles with the connection on the finisher thread (R2h), whose ledger path is not this one.
     let content = std::fs::read_to_string(&path).unwrap();
     assert_eq!(content.matches("\"event\":\"login_ok\"").count(), 1);
-    assert_eq!(content.matches("\"event\":\"disconnect\"").count(), 1);
-    assert_disconnect_sessions(&path, &[0]);
+    assert_eq!(content.matches("\"event\":\"disconnect\"").count(), 0);
+    assert_disconnect_sessions(&path, &[]);
 }
 
 #[tokio::test]
 async fn initial_heartbeat_timeout_cancellation_after_login_ok_settles_guard_once() {
+    let _guard = crate::process_guard::flock();
     let (_temp, path) = ledger_path();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ws://{}", listener.local_addr().unwrap());
-    let server = tokio::spawn(async move { serve_handshake(&listener, 30.0).await });
+    let server = tokio::spawn(async move {
+        let mut socket = serve_login_reply(&listener, 30.0).await;
+        assert_template(socket.next().await.unwrap().unwrap(), 12);
+    });
     let reached_login_ok = std::sync::Arc::new(tokio::sync::Notify::new());
     super::super::login_ledger::pause_before_heartbeat_for_test(Some(reached_login_ok.clone()));
     let task = tokio::spawn(async move {
@@ -1661,15 +1725,21 @@ async fn initial_heartbeat_timeout_cancellation_after_login_ok_settles_guard_onc
         .unwrap();
     assert!(task.await.unwrap().is_err());
     super::super::login_ledger::pause_before_heartbeat_for_test(None);
-    server.abort();
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap();
+    // The cancelled connect logs out on the finisher (R2h); its guard settles on that thread's ledger path.
     let content = std::fs::read_to_string(&path).unwrap();
     assert_eq!(content.matches("\"event\":\"login_ok\"").count(), 1);
-    assert_eq!(content.matches("\"event\":\"disconnect\"").count(), 1);
-    assert_disconnect_sessions(&path, &[0]);
+    assert_eq!(content.matches("\"event\":\"login_sent\"").count(), 1);
+    assert_eq!(content.matches("\"event\":\"disconnect\"").count(), 0);
+    assert_disconnect_sessions(&path, &[]);
 }
 
 #[tokio::test]
 async fn maintenance_after_login_connect_settles_guard_before_send() {
+    let _guard = crate::process_guard::flock();
     use std::sync::{atomic::AtomicUsize, Arc};
     use tokio_tungstenite::accept_hdr_async;
     let (_temp, path) = ledger_path();
@@ -1749,6 +1819,7 @@ async fn maintenance_after_login_connect_settles_guard_before_send() {
 #[cfg(unix)]
 #[test]
 fn fifo_at_start_and_replaced_fifo_append_complete_without_blocking() {
+    let _guard = crate::process_guard::spawn();
     fn append_on_worker(path: std::path::PathBuf) {
         let (sender, receiver) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
@@ -2184,6 +2255,7 @@ fn production_sources_have_one_login_send_in_shared_connect() {
 
 #[tokio::test]
 async fn ledger_disabled_and_unwritable_have_identical_connect_result() {
+    let _guard = crate::process_guard::flock();
     let root = tempfile::tempdir().unwrap();
     let missing = root.path().join("absent/ledger.jsonl");
     let first = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2208,4 +2280,326 @@ async fn ledger_disabled_and_unwritable_have_identical_connect_result() {
         disabled.err().map(|e| e.to_string()),
         unwritable.err().map(|e| e.to_string())
     );
+}
+
+fn ledger_order_entries(profile: &str) -> Vec<serde_json::Value> {
+    ledger_plant_entries(profile, super::super::session::Plant::Order)
+}
+
+fn ledger_plant_entries(
+    profile: &str,
+    plant: super::super::session::Plant,
+) -> Vec<serde_json::Value> {
+    let loaded = super::super::config::load(profile, plant).unwrap();
+    let (dir, registry_profile) = loaded.login.session_registry().unwrap();
+    let sessions: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("sessions.json")).unwrap()).unwrap();
+    sessions["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| {
+            entry["profile"] == registry_profile && entry["plant"] == loaded.login.plant_label()
+        })
+        .cloned()
+        .collect()
+}
+
+async fn confirm_ledger_logout(
+    mut socket: tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+    got12: tokio::sync::oneshot::Sender<()>,
+    reply: tokio::sync::oneshot::Receiver<()>,
+) {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+    let bound = std::time::Duration::from_secs(2);
+    assert_template(
+        tokio::time::timeout(bound, socket.next())
+            .await
+            .expect("RequestLogout within 2 s")
+            .unwrap()
+            .unwrap(),
+        12,
+    );
+    got12.send(()).unwrap();
+    reply.await.unwrap();
+    socket
+        .send(Message::Binary(
+            codec::encode(&protocol::ResponseLogout {
+                template_id: 13,
+                rp_code: vec!["0".into()],
+                ..Default::default()
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    match tokio::time::timeout(bound, socket.next())
+        .await
+        .expect("Close within 2 s")
+        .unwrap()
+        .unwrap()
+    {
+        Message::Close(Some(frame)) => assert_eq!(u16::from(frame.code), 1000),
+        other => panic!("expected normal WebSocket Close, got {other:?}"),
+    }
+}
+
+/// Snapshot returned while ResponseLogout is outstanding: the entry is already ended (G-1);
+/// once the finisher reads ResponseLogout it deletes the entry and sends Close 1000 (G-2).
+async fn assert_ledger_logout_handed_off(
+    profile: &str,
+    server: tokio::task::JoinHandle<()>,
+    got12: tokio::sync::oneshot::Receiver<()>,
+    reply: tokio::sync::oneshot::Sender<()>,
+) {
+    assert_ledger_plant_logout_handed_off(
+        profile,
+        super::super::session::Plant::Order,
+        server,
+        got12,
+        reply,
+    )
+    .await;
+}
+
+async fn assert_ledger_plant_logout_handed_off(
+    profile: &str,
+    plant: super::super::session::Plant,
+    server: tokio::task::JoinHandle<()>,
+    got12: tokio::sync::oneshot::Receiver<()>,
+    reply: tokio::sync::oneshot::Sender<()>,
+) {
+    got12.await.unwrap();
+    let entries = ledger_plant_entries(profile, plant);
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["state"], "ended");
+    reply.send(()).unwrap();
+    server.await.unwrap();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    while !ledger_plant_entries(profile, plant).is_empty() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "confirmed ledger logout did not delete the ledger entry"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn ledger_order_stage_hands_the_logout_to_the_finisher() {
+    let _guard = crate::process_guard::flock();
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        let order_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let pnl_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let profile = std::sync::Arc::new(super::super::config::TestProfile::for_loopback(
+            order_listener.local_addr().unwrap(),
+        ));
+        let ledger_dir = tempfile::tempdir().unwrap();
+        super::super::login_ledger::set_test_path(ledger_dir.path().join("login.jsonl"));
+        set_open_clock();
+        let order_stage_reached = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (got12_tx, got12_rx) = tokio::sync::oneshot::channel();
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(script_order_stage_then_switch_profile(
+            order_listener,
+            std::sync::Arc::clone(&profile),
+            pnl_listener.local_addr().unwrap(),
+            "2026-09-21T12:00:00Z",
+            Some(std::sync::Arc::clone(&order_stage_reached)),
+        ));
+        let server = tokio::spawn(async move {
+            confirm_ledger_logout(server.await.unwrap(), got12_tx, reply_rx).await;
+        });
+        let error = super::super::ledger_runtime::run_with_recovery_guarded_for_test(
+            &profile.profile,
+            None,
+            None,
+            pnl_test_guard(Some(order_stage_reached)),
+        )
+        .await
+        .expect_err("the closed PNL gate ends the snapshot after the ORDER stage");
+        assert_eq!(super::connect_failure_kind(&error), "maintenance");
+        assert_ledger_logout_handed_off(&profile.profile, server, got12_rx, reply_tx).await;
+        super::super::login_ledger::disable_for_test();
+    })
+    .await
+    .expect("ledger ORDER logout hand-off test exceeded 15 s");
+}
+
+#[tokio::test]
+async fn ledger_order_stage_failure_still_hands_the_logout_to_the_finisher() {
+    let _guard = crate::process_guard::flock();
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        use futures_util::SinkExt;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let profile =
+            super::super::config::TestProfile::for_loopback(listener.local_addr().unwrap());
+        let ledger_dir = tempfile::tempdir().unwrap();
+        super::super::login_ledger::set_test_path(ledger_dir.path().join("login.jsonl"));
+        set_open_clock();
+        let (got12_tx, got12_rx) = tokio::sync::oneshot::channel();
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let mut socket = serve_handshake(&listener, 30.0).await;
+            super::tests::send_heartbeat_response(&mut socket).await;
+            next_binary(&mut socket).await; // login-info request
+            socket
+                .send(tokio_tungstenite::tungstenite::Message::Binary(
+                    codec::encode(&protocol::ResponseLoginInfo {
+                        template_id: 301,
+                        user_msg: vec!["fluxtrade-ledger-login".into()],
+                        rp_code: vec!["1".into(), "denied".into()],
+                        ..Default::default()
+                    })
+                    .unwrap()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+            confirm_ledger_logout(socket, got12_tx, reply_rx).await;
+        });
+        super::super::ledger_runtime::run_with_recovery_guarded_for_test(
+            &profile.profile,
+            None,
+            None,
+            pnl_test_guard(None),
+        )
+        .await
+        .expect_err("a rejected login-info response fails the ORDER stage");
+        assert_ledger_logout_handed_off(&profile.profile, server, got12_rx, reply_tx).await;
+        super::super::login_ledger::disable_for_test();
+    })
+    .await
+    .expect("ledger ORDER failure logout hand-off test exceeded 15 s");
+}
+
+/// PNL plant after login: heartbeat, then the snapshot request answered with `rp_code`.
+async fn script_pnl_stage(
+    listener: TcpListener,
+    rp_code: Vec<String>,
+) -> tokio_tungstenite::WebSocketStream<tokio::net::TcpStream> {
+    use futures_util::SinkExt;
+    let mut socket = serve_handshake(&listener, 30.0).await;
+    super::tests::send_heartbeat_response(&mut socket).await;
+    next_binary(&mut socket).await; // PNL snapshot request
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Binary(
+            codec::encode(&protocol::ResponsePnLPositionSnapshot {
+                template_id: 403,
+                user_msg: vec!["fluxtrade-ledger-pnl".into()],
+                rp_code,
+                ..Default::default()
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    socket
+}
+
+/// ORDER stage succeeds and its logout is confirmed at once, then the PNL plant answers
+/// the snapshot request with `rp_code`; returns the run result and both servers' handles.
+async fn run_ledger_through_pnl_stage(
+    rp_code: Vec<String>,
+) -> (
+    std::sync::Arc<super::super::config::TestProfile>,
+    Result<super::super::ledger_runtime::RemoteLedgerSnapshot>,
+    tokio::task::JoinHandle<()>,
+    tokio::sync::oneshot::Receiver<()>,
+    tokio::sync::oneshot::Sender<()>,
+) {
+    let order_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let pnl_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let profile = std::sync::Arc::new(super::super::config::TestProfile::for_loopback(
+        order_listener.local_addr().unwrap(),
+    ));
+    set_open_clock();
+    let (order12_tx, order12_rx) = tokio::sync::oneshot::channel();
+    let (order_reply_tx, order_reply_rx) = tokio::sync::oneshot::channel();
+    order_reply_tx.send(()).unwrap();
+    let order_server = tokio::spawn(script_order_stage_then_switch_profile(
+        order_listener,
+        std::sync::Arc::clone(&profile),
+        pnl_listener.local_addr().unwrap(),
+        "2026-09-21T16:00:00Z",
+        None,
+    ));
+    let order_server = tokio::spawn(async move {
+        confirm_ledger_logout(order_server.await.unwrap(), order12_tx, order_reply_rx).await;
+    });
+    let (got12_tx, got12_rx) = tokio::sync::oneshot::channel();
+    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+    let pnl_server = tokio::spawn(async move {
+        confirm_ledger_logout(
+            script_pnl_stage(pnl_listener, rp_code).await,
+            got12_tx,
+            reply_rx,
+        )
+        .await;
+    });
+    let result = super::super::ledger_runtime::run_with_recovery_guarded_for_test(
+        &profile.profile,
+        None,
+        None,
+        pnl_test_guard(None),
+    )
+    .await;
+    order12_rx.await.unwrap();
+    order_server.await.unwrap();
+    (profile, result, pnl_server, got12_rx, reply_tx)
+}
+
+#[tokio::test]
+async fn ledger_pnl_stage_hands_the_logout_to_the_finisher() {
+    let _guard = crate::process_guard::flock();
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        let ledger_dir = tempfile::tempdir().unwrap();
+        super::super::login_ledger::set_test_path(ledger_dir.path().join("login.jsonl"));
+        let (profile, result, server, got12_rx, reply_tx) =
+            run_ledger_through_pnl_stage(vec!["0".into()]).await;
+        let snapshot = result.expect("the PNL stage completes the snapshot");
+        assert!(snapshot.positions.is_empty());
+        assert!(snapshot.account_summary.is_none());
+        assert_ledger_plant_logout_handed_off(
+            &profile.profile,
+            super::super::session::Plant::Pnl,
+            server,
+            got12_rx,
+            reply_tx,
+        )
+        .await;
+        super::super::login_ledger::disable_for_test();
+    })
+    .await
+    .expect("ledger PNL logout hand-off test exceeded 15 s");
+}
+
+#[tokio::test]
+async fn ledger_pnl_stage_failure_still_hands_the_logout_to_the_finisher() {
+    let _guard = crate::process_guard::flock();
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        let ledger_dir = tempfile::tempdir().unwrap();
+        super::super::login_ledger::set_test_path(ledger_dir.path().join("login.jsonl"));
+        let (profile, result, server, got12_rx, reply_tx) =
+            run_ledger_through_pnl_stage(vec!["1".into(), "denied".into()]).await;
+        let error = result.expect_err("a rejected PNL snapshot fails the PNL stage");
+        assert_eq!(
+            error.downcast_ref::<super::super::ledger_runtime::LedgerSnapshotFailure>(),
+            Some(&super::super::ledger_runtime::LedgerSnapshotFailure::PNL_SNAPSHOT)
+        );
+        assert_ledger_plant_logout_handed_off(
+            &profile.profile,
+            super::super::session::Plant::Pnl,
+            server,
+            got12_rx,
+            reply_tx,
+        )
+        .await;
+        super::super::login_ledger::disable_for_test();
+    })
+    .await
+    .expect("ledger PNL failure logout hand-off test exceeded 15 s");
 }

@@ -177,6 +177,13 @@ async fn main() -> ExitCode {
         .install_default()
         .expect("Failed to install crypto provider");
 
+    let code = run_until_exit().await;
+    #[cfg(feature = "rithmic")]
+    let _ = tokio::task::spawn_blocking(connector::rithmic::logout_finisher::drain_at_exit).await;
+    code
+}
+
+async fn run_until_exit() -> ExitCode {
     let mut provider_restart_attempts = 0_u8;
     loop {
         match run_application().await {
@@ -288,6 +295,7 @@ async fn run_application() -> anyhow::Result<()> {
             end_ms,
             derive_timeframe,
         } => {
+            let stop = Some(one_shot_stop()?);
             let inserted = crate::connector::rithmic::history_runtime::run(
                 &profile,
                 &product_id,
@@ -296,6 +304,7 @@ async fn run_application() -> anyhow::Result<()> {
                 start_ms,
                 end_ms,
                 derive_timeframe.as_deref(),
+                stop,
             )
             .await?;
             info!(
@@ -314,6 +323,7 @@ async fn run_application() -> anyhow::Result<()> {
             end_ms,
             output,
         } => {
+            let stop = Some(one_shot_stop()?);
             let exported = crate::connector::rithmic::history_runtime::export_csv(
                 &profile,
                 &product_id,
@@ -322,6 +332,7 @@ async fn run_application() -> anyhow::Result<()> {
                 start_ms,
                 end_ms,
                 &output,
+                stop,
             )
             .await?;
             info!(
@@ -360,12 +371,14 @@ async fn run_application() -> anyhow::Result<()> {
                 (1..=120).contains(&timeout_seconds),
                 "--timeout-seconds must be between 1 and 120"
             );
+            let stop = Some(one_shot_stop()?);
             let trading_symbol = crate::connector::rithmic::front_month_runtime::run(
                 &profile,
                 &root_symbol,
                 &exchange,
                 exclusive_session,
                 std::time::Duration::from_secs(timeout_seconds),
+                stop,
             )
             .await?;
             println!("{trading_symbol}");
@@ -373,6 +386,17 @@ async fn run_application() -> anyhow::Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(feature = "rithmic")]
+fn one_shot_stop() -> anyhow::Result<tokio::sync::watch::Receiver<bool>> {
+    let signal = crate::runtime_supervisor::shutdown_signal()?;
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        signal.await;
+        let _ = stop_tx.send(true);
+    });
+    Ok(stop_rx)
 }
 
 async fn run_backfill_mode(
@@ -446,6 +470,7 @@ async fn run_live_mode(
 
     // --- Supervised task set (Task 1: task supervision) ---
     let mut join_set: JoinSet<(TaskId, anyhow::Result<()>)> = JoinSet::new();
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     // Spawn Watchdog task
     let watchdog_redis_url = redis_url.clone();
     let watchdog_environment = runtime_environment.clone();
@@ -489,6 +514,7 @@ async fn run_live_mode(
         candle_tx.clone(),
         user_tx.clone(),
         aggregation_source_tx.clone(),
+        stop_rx,
     );
 
     // Drop the extra sender clones so channels close properly when connectors exit
@@ -512,7 +538,7 @@ async fn run_live_mode(
     });
     info!("Supervised task spawned: event-loop");
 
-    if let Err(error) = supervise(join_set).await {
+    if let Err(error) = supervise(join_set, stop_tx).await {
         if let Some(cooldown) = terminal_policy.restart_cooldown(&error) {
             let reset_attempts = terminal_policy.restart_episode_was_stable(&error);
             return Err(mark_terminal_restart_cooldown(
@@ -545,6 +571,102 @@ fn normalized_optional_value(value: Option<String>) -> Option<String> {
 mod tests {
     #[cfg(feature = "rithmic")]
     use super::*;
+
+    #[cfg(feature = "rithmic")]
+    #[test]
+    fn main_drains_the_logout_finisher_before_the_process_exits() {
+        let main_fn = include_str!("main.rs")
+            .split_once("async fn main() -> ExitCode {")
+            .unwrap()
+            .1
+            .split_once("\nasync fn run_until_exit()")
+            .unwrap()
+            .0;
+        let drain = "let _ = tokio::task::spawn_blocking(connector::rithmic::logout_finisher::drain_at_exit).await;";
+        assert!(main_fn.ends_with(&format!(
+            "    let code = run_until_exit().await;\n    #[cfg(feature = \"rithmic\")]\n    {drain}\n    code\n}}\n"
+        )));
+    }
+
+    #[cfg(all(feature = "rithmic", unix))]
+    const ONE_SHOT_CHILD_ENV: &str = "FLUXTRADE_ONE_SHOT_SIGTERM_CHILD";
+    #[cfg(all(feature = "rithmic", unix))]
+    const ONE_SHOT_MARKER_ENV: &str = "FLUXTRADE_ONE_SHOT_SIGTERM_MARKER";
+
+    #[cfg(all(feature = "rithmic", unix))]
+    #[test]
+    fn one_shot_stop_sigterm_child() {
+        if std::env::var(ONE_SHOT_CHILD_ENV).as_deref() != Ok("1") {
+            return;
+        }
+        let marker = std::path::PathBuf::from(std::env::var_os(ONE_SHOT_MARKER_ENV).unwrap());
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async move {
+                let mut stop = one_shot_stop().unwrap();
+                assert!(!*stop.borrow());
+                std::fs::write(marker, b"ready").unwrap();
+                assert!(tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    stop.wait_for(|stopped| *stopped)
+                )
+                .await
+                .is_ok_and(|result| result.is_ok()));
+            });
+    }
+
+    #[cfg(all(feature = "rithmic", unix))]
+    #[test]
+    fn one_shot_stop_turns_true_on_sigterm() {
+        let _guard = crate::process_guard::spawn();
+        use std::process::{Command, Stdio};
+
+        let marker =
+            std::env::temp_dir().join(format!("one-shot-sigterm-{}.ready", std::process::id()));
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "tests::one_shot_stop_sigterm_child",
+                "--exact",
+                "--nocapture",
+            ])
+            .env(ONE_SHOT_CHILD_ENV, "1")
+            .env(ONE_SHOT_MARKER_ENV, &marker)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        for _ in 0..500 {
+            if marker.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(marker.exists(), "one-shot child did not publish readiness");
+        assert!(Command::new("kill")
+            .args(["-TERM", &child.id().to_string()])
+            .status()
+            .unwrap()
+            .success());
+        let mut status = None;
+        for _ in 0..250 {
+            status = child.try_wait().unwrap();
+            if status.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        if status.is_none() {
+            let _ = child.kill();
+            status = child.wait().ok();
+        }
+        let _ = std::fs::remove_file(marker);
+        assert!(
+            status.unwrap().success(),
+            "one-shot child failed after SIGTERM"
+        );
+    }
 
     #[cfg(feature = "rithmic")]
     #[test]
@@ -586,3 +708,6 @@ mod tests {
         ));
     }
 }
+
+#[cfg(test)]
+mod process_guard;

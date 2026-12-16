@@ -1,11 +1,12 @@
 //! Cross-process admission registry for Rithmic sessions.
 use rustix::fs::{flock, FlockOperation};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 impl std::fmt::Display for Refusal {
@@ -29,17 +30,20 @@ impl std::fmt::Display for Refusal {
 
 impl std::error::Error for Refusal {}
 
-/// RITHMIC_SESSION_PLAN.md:248, 252 (owner 2026-11-28): maximum sessions per plant.
+/// RITHMIC_SESSION_PLAN.md:248, 252 (owner 2026-11-28); ORDER 3: :318-319 (owner 2026-11-29, G-A).
 fn plant_cap(plant: &str) -> Option<usize> {
     match plant {
         "ticker" => Some(1),
-        "order" | "pnl" | "history" => Some(2),
+        "order" => Some(3),
+        "pnl" | "history" => Some(2),
         _ => None,
     }
 }
 /// RITHMIC_SESSION_PLAN.md:117, 130-134: conservative ended-session holdoff.
 const RESIDUAL_WINDOW_MS: i64 = 15 * 60 * 1000;
 const DROP_LOCK_BUDGET: std::time::Duration = std::time::Duration::from_millis(100);
+const LOCK_BUSY: &str = "registry lock busy";
+static SHARED: LazyLock<Mutex<HashMap<PathBuf, Registry>>> = LazyLock::new(Default::default);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct SessionKey {
@@ -83,6 +87,7 @@ struct Inner {
     next_id: Mutex<u64>,
     pending: Mutex<Vec<PendingEnd>>,
     clock: Arc<dyn Fn() -> i64 + Send + Sync>,
+    retry_pending: bool,
 }
 
 impl Drop for Inner {
@@ -104,6 +109,7 @@ pub(crate) struct Reservation {
     id: String,
     sent: bool,
     logged_out: bool,
+    ended: bool,
 }
 
 #[derive(Clone)]
@@ -114,11 +120,39 @@ struct PendingEnd {
 }
 
 impl Registry {
+    /// One Registry per directory per process, so pending ends and the alive file outlive each connection.
+    pub(crate) fn shared(dir: impl AsRef<Path>) -> Result<Self, Refusal> {
+        // Build the finisher here so Reservation::drop on a close path never builds or waits for it.
+        let _ = super::logout_finisher::global();
+        let dir = dir.as_ref();
+        let mut shared = SHARED
+            .lock()
+            .map_err(|_| unavailable("shared registries are unavailable"))?;
+        shared.retain(|_, registry| registry.alive_path().exists());
+        if let Some(registry) = shared.get(dir) {
+            return Ok(registry.clone());
+        }
+        let registry = Self::open_with(
+            dir,
+            Arc::new(|| chrono::Utc::now().timestamp_millis()),
+            true,
+        )?;
+        shared.insert(dir.to_owned(), registry.clone());
+        Ok(registry)
+    }
+
     pub(crate) fn open(
         dir: impl AsRef<Path>,
         clock: Arc<dyn Fn() -> i64 + Send + Sync>,
     ) -> Result<Self, Refusal> {
-        let dir = dir.as_ref();
+        Self::open_with(dir.as_ref(), clock, false)
+    }
+
+    fn open_with(
+        dir: &Path,
+        clock: Arc<dyn Fn() -> i64 + Send + Sync>,
+        retry_pending: bool,
+    ) -> Result<Self, Refusal> {
         if !dir.is_absolute() {
             return Err(unavailable("registry path is not absolute"));
         }
@@ -146,6 +180,7 @@ impl Registry {
             next_id: Mutex::new(0),
             pending: Mutex::new(Vec::new()),
             clock,
+            retry_pending,
         }));
         registry.with_state(|_, _| Ok(()))?;
         Ok(registry)
@@ -215,6 +250,7 @@ impl Registry {
             id,
             sent: false,
             logged_out: false,
+            ended: false,
         })
     }
 
@@ -277,10 +313,46 @@ impl Reservation {
     pub(crate) fn mark_logged_out(&mut self) {
         self.logged_out = true;
     }
+
+    /// Q2=B: call once RequestLogout is written; the entry ends now, residual until end_now.
+    pub(crate) fn end_provisionally(&mut self) {
+        self.end_without_waiting();
+    }
+
+    /// Call after mark_logged_out: the entry is removed now.
+    pub(crate) fn end_now(&mut self) {
+        self.end_without_waiting();
+    }
+
+    /// One non-blocking attempt; any failure (busy lock included) goes to pending, never spins.
+    fn end_without_waiting(&mut self) {
+        self.ended = true;
+        let ended_ms = (self.registry.0.clock)();
+        let residual = self.sent && !self.logged_out;
+        if finish_reservation(&self.registry, &self.id, residual, ended_ms).is_err() {
+            self.push_pending(residual, ended_ms);
+        }
+    }
+
+    fn push_pending(&self, residual: bool, ended_ms: i64) {
+        if let Ok(mut pending) = self.registry.0.pending.lock() {
+            pending.push(PendingEnd {
+                id: self.id.clone(),
+                residual,
+                ended_ms,
+            });
+        }
+        if self.registry.0.retry_pending {
+            spawn_pending_retry(self.registry.clone());
+        }
+    }
 }
 
 impl Drop for Reservation {
     fn drop(&mut self) {
+        if self.ended {
+            return;
+        }
         let ended_ms = (self.registry.0.clock)();
         let residual = self.sent && !self.logged_out;
         let started = Instant::now();
@@ -296,13 +368,81 @@ impl Drop for Reservation {
             }
             std::thread::yield_now();
         }
-        if let Ok(mut pending) = self.registry.0.pending.lock() {
-            pending.push(PendingEnd {
-                id: self.id.clone(),
-                residual,
-                ended_ms,
-            });
+        self.push_pending(residual, ended_ms);
+    }
+}
+
+impl Registry {
+    fn alive_path(&self) -> PathBuf {
+        self.0
+            .dir
+            .join("alive")
+            .join(format!("{}.lock", self.0.owner_name))
+    }
+}
+
+/// Retry every DROP_LOCK_BUDGET on the logout finisher so other processes stop counting the entry as live.
+fn spawn_pending_retry(registry: Registry) {
+    let Some(finisher) = super::logout_finisher::global() else {
+        return; // pending then waits for this registry's next operation
+    };
+    finisher.spawn_tracked(async move {
+        loop {
+            tokio::time::sleep(DROP_LOCK_BUDGET).await;
+            if !retry_once(&registry) {
+                return;
+            }
         }
+    });
+}
+
+/// One attempt; false = stop. A busy lock never stops it: its holder may have taken pending and may restore it.
+/// Unavailable registry or alive file gone: stop, pending waits for this registry's next operation.
+fn retry_once(registry: &Registry) -> bool {
+    if !registry.alive_path().exists() {
+        return false;
+    }
+    match apply_pending_now(registry) {
+        Ok(()) => registry
+            .0
+            .pending
+            .lock()
+            .map(|pending| !pending.is_empty())
+            .unwrap_or(false),
+        Err(error) => error == unavailable(LOCK_BUSY),
+    }
+}
+
+fn apply_pending_now(registry: &Registry) -> Result<(), Refusal> {
+    let _lock = try_lock_registry(registry)?;
+    let mut state = read_state(&registry.0.dir)?;
+    let pending = apply_pending(&registry.0, &mut state)?;
+    if let Err(error) = persist(&registry.0.dir, &state) {
+        restore_pending(&registry.0, pending)?;
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn try_lock_registry(registry: &Registry) -> Result<File, Refusal> {
+    let lock_path = registry.0.dir.join("registry.lock");
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .map_err(|_| unavailable("cannot open registry lock"))?;
+    check_private(&registry.0.dir)?;
+    check_private(&lock_path)?;
+    flock(&lock, FlockOperation::NonBlockingLockExclusive).map_err(lock_refusal)?;
+    Ok(lock)
+}
+
+/// Only contention is "busy"; any other flock failure stops the retry with pending kept.
+fn lock_refusal(error: rustix::io::Errno) -> Refusal {
+    if error == rustix::io::Errno::AGAIN {
+        unavailable(LOCK_BUSY)
+    } else {
+        unavailable("cannot lock registry")
     }
 }
 
@@ -312,16 +452,7 @@ fn finish_reservation(
     residual: bool,
     ended_ms: i64,
 ) -> Result<(), Refusal> {
-    let lock_path = registry.0.dir.join("registry.lock");
-    let lock = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&lock_path)
-        .map_err(|_| unavailable("cannot open registry lock"))?;
-    check_private(&registry.0.dir)?;
-    check_private(&lock_path)?;
-    flock(&lock, FlockOperation::NonBlockingLockExclusive)
-        .map_err(|_| unavailable("registry lock busy"))?;
+    let _lock = try_lock_registry(registry)?;
     let mut state = read_state(&registry.0.dir)?;
     if residual {
         if let Some(entry) = state
@@ -573,6 +704,305 @@ mod tests {
         }
     }
 
+    #[test]
+    fn end_provisionally_ends_the_entry_at_call_time() {
+        let _guard = crate::process_guard::flock();
+        let (_temp, registry, clock) = fixture();
+        let mut reservation = registry.reserve(&key_for("provisional", "order")).unwrap();
+        reservation.mark_login_sent().unwrap();
+        clock.store(NOW + 7, Ordering::SeqCst);
+        reservation.end_provisionally();
+        let id = reservation.id.clone();
+        let state = read_state(&registry.0.dir).unwrap();
+        let entry = state.entries.iter().find(|entry| entry.id == id).unwrap();
+        assert_eq!(entry.state, "ended");
+        assert_eq!(entry.ended_ms, Some(NOW + 7));
+        assert!(registry.0.pending.lock().unwrap().is_empty());
+
+        clock.store(NOW + 9, Ordering::SeqCst);
+        drop(reservation);
+        let state = read_state(&registry.0.dir).unwrap();
+        let entry = state.entries.iter().find(|entry| entry.id == id).unwrap();
+        assert_eq!(entry.state, "ended");
+        assert_eq!(entry.ended_ms, Some(NOW + 7));
+    }
+
+    #[test]
+    fn end_now_after_confirmed_logout_removes_the_entry() {
+        let _guard = crate::process_guard::flock();
+        let (_temp, registry, _) = fixture();
+        let mut reservation = registry.reserve(&key_for("confirmed", "order")).unwrap();
+        reservation.mark_login_sent().unwrap();
+        reservation.end_provisionally();
+        reservation.mark_logged_out();
+        reservation.end_now();
+        let id = reservation.id.clone();
+        assert!(!read_state(&registry.0.dir)
+            .unwrap()
+            .entries
+            .iter()
+            .any(|entry| entry.id == id));
+        assert!(registry.0.pending.lock().unwrap().is_empty());
+        drop(reservation);
+        assert!(!read_state(&registry.0.dir)
+            .unwrap()
+            .entries
+            .iter()
+            .any(|entry| entry.id == id));
+    }
+
+    #[test]
+    fn busy_lock_end_goes_pending_once_and_drop_adds_nothing() {
+        let _guard = crate::process_guard::flock();
+        let (_temp, registry, clock) = fixture();
+        let mut reservation = registry.reserve(&key_for("busy", "order")).unwrap();
+        reservation.mark_login_sent().unwrap();
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(registry.0.dir.join("registry.lock"))
+            .unwrap();
+        flock(&lock, FlockOperation::LockExclusive).unwrap();
+        clock.store(NOW + 7, Ordering::SeqCst);
+        reservation.end_provisionally();
+        let id = reservation.id.clone();
+        {
+            let pending = registry.0.pending.lock().unwrap();
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0].id, id);
+            assert!(pending[0].residual);
+            assert_eq!(pending[0].ended_ms, NOW + 7);
+        }
+        clock.store(NOW + 9, Ordering::SeqCst);
+        drop(reservation);
+        assert_eq!(registry.0.pending.lock().unwrap().len(), 1);
+        flock(&lock, FlockOperation::Unlock).unwrap();
+        let _other = registry.reserve(&key_for("other", "order")).unwrap();
+        let state = read_state(&registry.0.dir).unwrap();
+        let entry = state.entries.iter().find(|entry| entry.id == id).unwrap();
+        assert_eq!(entry.state, "ended");
+        assert_eq!(entry.ended_ms, Some(NOW + 7));
+        assert!(registry.0.pending.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn shared_returns_one_registry_per_directory() {
+        let _guard = crate::process_guard::flock();
+        let temp = directory();
+        let dir = temp.path().join("registry");
+        let a = Registry::shared(&dir).unwrap();
+        let b = Registry::shared(&dir).unwrap();
+        assert!(Arc::ptr_eq(&a.0, &b.0));
+        assert_eq!(fs::read_dir(dir.join("alive")).unwrap().count(), 1);
+        let c = Registry::shared(temp.path().join("other")).unwrap();
+        assert!(!Arc::ptr_eq(&a.0, &c.0));
+    }
+
+    #[test]
+    fn shared_reopens_when_its_alive_file_is_gone() {
+        let _guard = crate::process_guard::flock();
+        let temp = directory();
+        let dir = temp.path().join("registry");
+        let a = Registry::shared(&dir).unwrap();
+        fs::remove_file(a.alive_path()).unwrap();
+        let b = Registry::shared(&dir).unwrap();
+        assert!(!Arc::ptr_eq(&a.0, &b.0));
+        assert_ne!(b.0.owner_name, a.0.owner_name);
+        assert!(b.alive_path().exists());
+    }
+
+    #[test]
+    fn shared_pending_end_applies_without_another_operation() {
+        let _guard = crate::process_guard::flock();
+        for logged_out in [true, false] {
+            let temp = directory();
+            let dir = temp.path().join("registry");
+            let registry = Registry::shared(&dir).unwrap();
+            let mut reservation = registry.reserve(&key_for("gb", "order")).unwrap();
+            reservation.mark_login_sent().unwrap();
+            if logged_out {
+                reservation.mark_logged_out();
+            }
+            drop(registry);
+            let lock_path = dir.join("registry.lock");
+            let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+            let (dropped_tx, dropped_rx) = std::sync::mpsc::channel();
+            let holder = std::thread::spawn(move || {
+                let lock = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(lock_path)
+                    .unwrap();
+                flock(&lock, FlockOperation::LockExclusive).unwrap();
+                locked_tx.send(()).unwrap();
+                dropped_rx
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(350));
+                flock(&lock, FlockOperation::Unlock).unwrap();
+            });
+            locked_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            let before = chrono::Utc::now().timestamp_millis();
+            let started = Instant::now();
+            drop(reservation);
+            assert!(started.elapsed() < std::time::Duration::from_millis(200));
+            let after = chrono::Utc::now().timestamp_millis();
+            let initial = read_state(&dir).unwrap();
+            assert!(initial
+                .entries
+                .iter()
+                .any(|e| e.profile == "gb" && e.state == "login_sent"));
+            dropped_tx.send(()).unwrap();
+            let deadline = Instant::now() + std::time::Duration::from_secs(3);
+            let mut applied = false;
+            while Instant::now() < deadline {
+                let state = read_state(&dir).unwrap();
+                applied = if logged_out {
+                    !state.entries.iter().any(|e| e.profile == "gb")
+                } else {
+                    state.entries.iter().any(|e| {
+                        e.profile == "gb"
+                            && e.state == "ended"
+                            && e.ended_ms.is_some_and(|t| before <= t && t <= after)
+                    })
+                };
+                if applied {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            assert!(
+                applied,
+                "pending end was not retried without a Registry operation"
+            );
+            holder.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn retry_once_keeps_retrying_while_an_operation_holds_taken_pending() {
+        let _guard = crate::process_guard::flock();
+        let (_temp, registry, _) = fixture();
+        let mut reservation = registry.reserve(&key_for("r1", "order")).unwrap();
+        reservation.mark_login_sent().unwrap();
+        let end = PendingEnd {
+            id: reservation.id.clone(),
+            residual: false,
+            ended_ms: NOW,
+        };
+        std::mem::forget(reservation);
+
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(registry.0.dir.join("registry.lock"))
+            .unwrap();
+        flock(&lock, FlockOperation::LockExclusive).unwrap();
+        assert!(retry_once(&registry));
+        registry.0.pending.lock().unwrap().push(end.clone());
+        flock(&lock, FlockOperation::Unlock).unwrap();
+
+        assert!(!retry_once(&registry));
+        assert!(registry.0.pending.lock().unwrap().is_empty());
+        assert!(!read_state(&registry.0.dir)
+            .unwrap()
+            .entries
+            .iter()
+            .any(|entry| entry.id == end.id));
+    }
+
+    #[test]
+    fn retry_once_stops_on_an_unavailable_registry_and_keeps_pending() {
+        let _guard = crate::process_guard::flock();
+        let (_temp, registry, _) = fixture();
+        registry.0.pending.lock().unwrap().push(PendingEnd {
+            id: "x".into(),
+            residual: false,
+            ended_ms: NOW,
+        });
+        fs::write(registry.0.dir.join("sessions.json"), b"{").unwrap();
+
+        assert!(!retry_once(&registry));
+        assert_eq!(registry.0.pending.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn retry_once_stops_when_its_alive_file_is_gone() {
+        let _guard = crate::process_guard::flock();
+        let (_temp, registry, _) = fixture();
+        registry.0.pending.lock().unwrap().push(PendingEnd {
+            id: "x".into(),
+            residual: false,
+            ended_ms: NOW,
+        });
+        fs::remove_file(registry.alive_path()).unwrap();
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(registry.0.dir.join("registry.lock"))
+            .unwrap();
+        flock(&lock, FlockOperation::LockExclusive).unwrap();
+
+        assert!(!retry_once(&registry));
+        assert_eq!(registry.0.pending.lock().unwrap().len(), 1);
+        flock(&lock, FlockOperation::Unlock).unwrap();
+    }
+
+    #[test]
+    fn lock_refusal_marks_only_contention_as_busy() {
+        let _guard = crate::process_guard::flock();
+        assert_eq!(
+            lock_refusal(rustix::io::Errno::AGAIN),
+            unavailable(LOCK_BUSY)
+        );
+        assert_eq!(
+            lock_refusal(rustix::io::Errno::NOLCK),
+            unavailable("cannot lock registry")
+        );
+    }
+
+    #[test]
+    fn opened_registry_does_not_retry_pending_ends() {
+        let _guard = crate::process_guard::flock();
+        let (temp, registry, _) = fixture();
+        let dir = temp.path().join("registry");
+        let mut reservation = registry.reserve(&key_for("no-retry", "order")).unwrap();
+        reservation.mark_login_sent().unwrap();
+        reservation.mark_logged_out();
+        let lock_path = dir.join("registry.lock");
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let lock = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(lock_path)
+                .unwrap();
+            flock(&lock, FlockOperation::LockExclusive).unwrap();
+            locked_tx.send(()).unwrap();
+            release_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            flock(&lock, FlockOperation::Unlock).unwrap();
+        });
+        locked_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        drop(reservation);
+        assert_eq!(registry.0.pending.lock().unwrap().len(), 1);
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        assert_eq!(registry.0.pending.lock().unwrap().len(), 1);
+        assert!(read_state(&dir)
+            .unwrap()
+            .entries
+            .iter()
+            .any(|e| e.profile == "no-retry" && e.state == "login_sent"));
+    }
+
     fn refusal(result: Result<Reservation, Refusal>) -> Refusal {
         match result {
             Err(error) => error,
@@ -582,6 +1012,7 @@ mod tests {
 
     #[test]
     fn refusal_display_and_anyhow_downcast_are_stable() {
+        let _guard = crate::process_guard::flock();
         let cases = [
             (
                 Refusal::SameProfilePlantLive,
@@ -611,6 +1042,7 @@ mod tests {
 
     #[test]
     fn owner_alive_uses_open_handle_permissions() {
+        let _guard = crate::process_guard::flock();
         let (_temp, registry, _) = fixture();
         let reservation = login(&registry, &key("owner"));
         let alive_path = registry
@@ -629,6 +1061,7 @@ mod tests {
 
     #[test]
     fn registry_owner_file_is_removed_and_ended_sessions_obey_residual_cap() {
+        let _guard = crate::process_guard::flock();
         let temp = directory();
         let dir = temp.path().join("registry");
         let clock = Arc::new(AtomicI64::new(NOW));
@@ -644,10 +1077,11 @@ mod tests {
         let b_path = dir.join("alive").join(format!("{}.lock", b.0.owner_name));
         assert!(b_path.exists());
         let b_reservation = login(&b, &key_for("b", "order"));
+        let _cap3_filler = login(&b, &key_for("cap3-filler-owner-file", "order"));
         assert_eq!(
             refusal(b.reserve(&key_for("c", "order"))),
             Refusal::PlantCapReached {
-                live: 1,
+                live: 2,
                 residual: 1
             }
         );
@@ -658,6 +1092,7 @@ mod tests {
 
     #[test]
     fn clock_is_read_after_the_registry_lock() {
+        let _guard = crate::process_guard::flock();
         let temp = directory();
         let dir = temp.path().join("registry");
         let clock = Arc::new(AtomicI64::new(NOW));
@@ -737,11 +1172,12 @@ mod tests {
             clock_rx.recv_timeout(std::time::Duration::from_secs(1)),
             Ok(t1)
         );
+        let _cap3_filler = login(&registry, &key("cap3-filler-clock"));
         clock.store(t1 + 15 * 60 * 1000 - 1, Ordering::SeqCst);
         assert_eq!(
             refusal(registry.reserve(&key("b"))),
             Refusal::PlantCapReached {
-                live: 1,
+                live: 2,
                 residual: 1
             }
         );
@@ -752,6 +1188,7 @@ mod tests {
 
     #[test]
     fn semantic_registry_validation_refuses_invalid_entries_without_rewriting() {
+        let _guard = crate::process_guard::flock();
         let valid_entry = serde_json::json!({
             "id": "valid-id",
             "user": "user-a",
@@ -859,9 +1296,10 @@ mod tests {
     }
 
     #[test]
-    fn per_plant_cap_matrix_is_ticker_one_others_two() {
-        // RITHMIC_SESSION_PLAN.md:248: TICKER=1, ORDER=2; :252: PNL/HISTORY=2.
-        let expected = [("ticker", 1), ("order", 2), ("pnl", 2), ("history", 2)];
+    fn per_plant_cap_matrix_is_ticker_one_order_three_others_two() {
+        let _guard = crate::process_guard::flock();
+        // RITHMIC_SESSION_PLAN.md:248, 252 (owner 2026-11-28); ORDER 3: :318-319 (owner 2026-11-29, G-A).
+        let expected = [("ticker", 1), ("order", 3), ("pnl", 2), ("history", 2)];
         let witnessed: std::collections::BTreeSet<_> = expected
             .iter()
             .map(|(plant, cap)| {
@@ -891,6 +1329,7 @@ mod tests {
 
     #[test]
     fn ticker_residual_holds_the_single_slot_until_window() {
+        let _guard = crate::process_guard::flock();
         let (_temp, registry, clock) = fixture();
         let ended = NOW + 10;
         let reservation = login(&registry, &key_for("first", "ticker"));
@@ -910,6 +1349,7 @@ mod tests {
 
     #[test]
     fn unknown_plant_is_refused_before_registry_io() {
+        let _guard = crate::process_guard::flock();
         let (_temp, registry, _) = fixture();
         let path = registry.0.dir.join("sessions.json");
         for label in ["", "TICKER", "Ticker", "md", "ticker "] {
@@ -970,8 +1410,9 @@ mod tests {
 
     #[test]
     fn closed_live_residual_matrix_matches_cap_formula() {
-        for live_count in 0..=2 {
-            for residual_count in 0..=2 {
+        let _guard = crate::process_guard::flock();
+        for live_count in 0..=3 {
+            for residual_count in 0..=3 {
                 let (_temp, registry, clock) = fixture();
                 let mut guards = Vec::new();
                 for i in 0..live_count {
@@ -986,7 +1427,7 @@ mod tests {
                     NOW,
                 );
                 clock.store(NOW, Ordering::SeqCst);
-                let expected_allow = live_count + residual_count + 1 <= 2; // design lines 116-117, 126, 130-134
+                let expected_allow = live_count + residual_count + 1 <= 3; // design lines 116-117, 126, 130-134, G-A :318-319
                 let result = registry.reserve(&key_for("candidate", "order"));
                 if expected_allow {
                     assert!(
@@ -1013,13 +1454,14 @@ mod tests {
 
     #[test]
     fn residual_window_boundaries_are_exact() {
+        let _guard = crate::process_guard::flock();
         for (age, counts) in [
             (15 * 60 * 1000 - 1, true),
             (15 * 60 * 1000, false),
             (15 * 60 * 1000 + 1, false),
         ] {
             let (_temp, registry, clock) = fixture();
-            seed_ended(&registry, &clock, &key("seed"), 2, NOW - age);
+            seed_ended(&registry, &clock, &key("seed"), 3, NOW - age);
             clock.store(NOW, Ordering::SeqCst);
             // Restore NOW after seeding without running a cleanup operation at that time.
             let result = registry.reserve(&key("new"));
@@ -1031,7 +1473,7 @@ mod tests {
                     },
                     Refusal::PlantCapReached {
                         live: 0,
-                        residual: 2,
+                        residual: 3,
                     }
                 );
             } else {
@@ -1042,6 +1484,7 @@ mod tests {
 
     #[test]
     fn same_profile_plant_live_precedes_an_available_cap() {
+        let _guard = crate::process_guard::flock();
         let (_temp, registry, _) = fixture();
         let _first = login(&registry, &key("same"));
         assert!(matches!(
@@ -1052,15 +1495,20 @@ mod tests {
 
     #[test]
     fn different_profile_counts_toward_cap() {
+        let _guard = crate::process_guard::flock();
         let (_temp, registry, clock) = fixture();
         let owner1 = open_at(registry.0.dir.clone(), &clock);
         let owner2 = open_at(registry.0.dir.clone(), &clock);
         let _first = login(&owner1, &key_for("one", "order"));
         let _second = login(&owner2, &key_for("two", "order"));
+        let _cap3_filler = login(
+            &registry,
+            &key_for("cap3-filler-different-profile", "order"),
+        );
         assert!(matches!(
             registry.reserve(&key_for("three", "order")),
             Err(Refusal::PlantCapReached {
-                live: 2,
+                live: 3,
                 residual: 0
             })
         ));
@@ -1068,6 +1516,7 @@ mod tests {
 
     #[test]
     fn different_plant_is_independent() {
+        let _guard = crate::process_guard::flock();
         let (_temp, registry, clock) = fixture();
         let owner1 = open_at(registry.0.dir.clone(), &clock);
         let owner2 = open_at(registry.0.dir.clone(), &clock);
@@ -1080,6 +1529,7 @@ mod tests {
 
     #[test]
     fn different_system_is_independent() {
+        let _guard = crate::process_guard::flock();
         let (_temp, registry, clock) = fixture();
         let owner1 = open_at(registry.0.dir.clone(), &clock);
         let owner2 = open_at(registry.0.dir.clone(), &clock);
@@ -1092,6 +1542,7 @@ mod tests {
 
     #[test]
     fn different_user_is_independent() {
+        let _guard = crate::process_guard::flock();
         let (_temp, registry, clock) = fixture();
         let owner1 = open_at(registry.0.dir.clone(), &clock);
         let owner2 = open_at(registry.0.dir.clone(), &clock);
@@ -1104,6 +1555,7 @@ mod tests {
 
     #[test]
     fn corrupt_registry_precedes_same_profile_live() {
+        let _guard = crate::process_guard::flock();
         let (_temp, registry, _) = fixture();
         let _live = login(&registry, &key("same"));
         fs::write(registry.0.dir.join("sessions.json"), b"{").unwrap();
@@ -1115,6 +1567,7 @@ mod tests {
 
     #[test]
     fn same_profile_precedes_cap_reached() {
+        let _guard = crate::process_guard::flock();
         let (_temp, registry, clock) = fixture();
         let owner1 = open_at(registry.0.dir.clone(), &clock);
         let owner2 = open_at(registry.0.dir.clone(), &clock);
@@ -1128,6 +1581,7 @@ mod tests {
 
     #[test]
     fn drop_end_matrix_sent_by_logged_out() {
+        let _guard = crate::process_guard::flock();
         // Design: RITHMIC_SESSION_PLAN.md:249; no confirmed logout retains residual.
         let expected = [
             (false, false, true),
@@ -1187,6 +1641,7 @@ mod tests {
 
     #[test]
     fn pending_logged_out_end_leaves_no_residual() {
+        let _guard = crate::process_guard::flock();
         for logged_out in [true, false] {
             let (_temp, registry, _) = fixture();
             let mut reservation = registry.reserve(&key_for("a", "ticker")).unwrap();
@@ -1243,6 +1698,7 @@ mod tests {
 
     #[test]
     fn reservation_drop_before_and_after_login_sent() {
+        let _guard = crate::process_guard::flock();
         let (_temp, registry, clock) = fixture();
         let reserved = registry.reserve(&key("reserved")).unwrap();
         let reserved_id = reserved.id.clone();
@@ -1271,10 +1727,11 @@ mod tests {
             .unwrap();
         let live_owner = open_at(registry.0.dir.clone(), &clock);
         let _live = login(&live_owner, &key("existing-live"));
+        let _cap3_filler = login(&registry, &key("cap3-filler-reservation-drop"));
         assert!(matches!(
             registry.reserve(&key("fourth")),
             Err(Refusal::PlantCapReached {
-                live: 1,
+                live: 2,
                 residual: 1
             })
         ));
@@ -1283,6 +1740,7 @@ mod tests {
 
     #[test]
     fn group_writable_directory_fails_closed() {
+        let _guard = crate::process_guard::flock();
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path().join("registry");
         fs::create_dir(&dir).unwrap();
@@ -1297,6 +1755,7 @@ mod tests {
 
     #[test]
     fn group_writable_sessions_file_fails_closed() {
+        let _guard = crate::process_guard::flock();
         let (_temp, registry, _) = fixture();
         fs::write(registry.0.dir.join("sessions.json"), b"{\"entries\":[]}").unwrap();
         fs::set_permissions(
@@ -1329,6 +1788,7 @@ mod tests {
 
     #[test]
     fn missing_registry_directory_fails_closed() {
+        let _guard = crate::process_guard::flock();
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("absent");
         let (_other, _registry, clock) = fixture();
@@ -1342,6 +1802,7 @@ mod tests {
 
     #[test]
     fn unreadable_registry_directory_fails_closed() {
+        let _guard = crate::process_guard::flock();
         let (_temp, registry, _) = fixture();
         fs::set_permissions(&registry.0.dir, fs::Permissions::from_mode(0o000)).unwrap();
         let result = registry.reserve(&key("x"));
@@ -1351,6 +1812,7 @@ mod tests {
 
     #[test]
     fn dead_reserved_is_removed_and_dead_login_sent_starts_residual_on_first_observation() {
+        let _guard = crate::process_guard::flock();
         let (_temp, registry, clock) = fixture();
         let missing_alive = "dead-owner-absent";
         registry
@@ -1400,18 +1862,41 @@ mod tests {
             .unwrap();
         assert_eq!(dead.ended_ms, Some(NOW + 10));
         std::mem::forget(first);
+        let _cap3_filler = login(&registry, &key("cap3-filler-dead-reserved"));
         clock.store(NOW + 20, Ordering::SeqCst);
         assert!(matches!(
             registry.reserve(&key("blocked")),
-            Err(Refusal::PlantCapReached { residual: 1, .. })
+            Err(Refusal::PlantCapReached {
+                live: 2,
+                residual: 1
+            })
         ));
     }
 
     #[test]
     fn refused_reserve_persists_dead_owner_residual_start() {
+        let _guard = crate::process_guard::flock();
         let (_temp, registry, clock) = fixture();
         let owner = open_at(registry.0.dir.clone(), &clock);
         let _live = login(&owner, &key("live"));
+        registry
+            .with_state(|state, _| {
+                state.entries.push(Entry {
+                    id: "dead-login-sent-refusal-cap3-filler".into(),
+                    user: "user-a".into(),
+                    system: "system-a".into(),
+                    plant: "order".into(),
+                    profile: "dead-cap3-filler".into(),
+                    pid: 999_996,
+                    alive: "dead-owner-refusal-cap3-filler-absent".into(),
+                    state: "login_sent".into(),
+                    reserved_ms: NOW,
+                    login_sent_ms: Some(NOW),
+                    ended_ms: None,
+                });
+                Ok(())
+            })
+            .unwrap();
         registry
             .with_state(|state, _| {
                 state.entries.push(Entry {
@@ -1439,7 +1924,7 @@ mod tests {
             },
             Refusal::PlantCapReached {
                 live: 1,
-                residual: 1
+                residual: 2
             }
         );
         clock.store(at + 15 * 60 * 1000 - 1, Ordering::SeqCst);
@@ -1450,7 +1935,7 @@ mod tests {
             },
             Refusal::PlantCapReached {
                 live: 1,
-                residual: 1
+                residual: 2
             }
         );
         clock.store(at + 15 * 60 * 1000, Ordering::SeqCst);
@@ -1459,6 +1944,7 @@ mod tests {
 
     #[test]
     fn pending_unsent_end_is_applied_and_leaves_no_residual() {
+        let _guard = crate::process_guard::flock();
         let (_temp, registry, clock) = fixture();
         let owner = open_at(registry.0.dir.clone(), &clock);
         let _live = login(&owner, &key("live"));
@@ -1476,6 +1962,7 @@ mod tests {
 
     #[test]
     fn pending_end_survives_a_registry_unavailable_operation() {
+        let _guard = crate::process_guard::flock();
         let (_temp, registry, clock) = fixture();
         let dropped = login(&registry, &key("dropped"));
         let lock = OpenOptions::new()
@@ -1489,16 +1976,19 @@ mod tests {
 
         let bad_owner = open_at(registry.0.dir.clone(), &clock);
         let _bad_live = login(&bad_owner, &key("unavailable"));
+        let _cap3_filler = login(&bad_owner, &key("cap3-filler-pending-end"));
         let bad_alive = registry
             .0
             .dir
             .join("alive")
             .join(format!("{}.lock", bad_owner.0.owner_name));
         fs::set_permissions(&bad_alive, fs::Permissions::from_mode(0o660)).unwrap();
+        assert_eq!(registry.0.pending.lock().unwrap().len(), 1);
         assert!(matches!(
             registry.reserve(&key("unavailable-candidate")),
             Err(Refusal::RegistryUnavailable(_))
         ));
+        assert_eq!(registry.0.pending.lock().unwrap().len(), 1);
         fs::set_permissions(&bad_alive, fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(
             match registry.reserve(&key("dropped-candidate")) {
@@ -1506,7 +1996,7 @@ mod tests {
                 Ok(_) => panic!("expected cap refusal"),
             },
             Refusal::PlantCapReached {
-                live: 1,
+                live: 2,
                 residual: 1
             }
         );
@@ -1514,6 +2004,7 @@ mod tests {
 
     #[test]
     fn drop_contention_is_bounded_and_pending_end_applies_next_operation() {
+        let _guard = crate::process_guard::flock();
         let (_temp, registry, clock) = fixture();
         let owner = open_at(registry.0.dir.clone(), &clock);
         let reservation = login(&owner, &key("one"));
@@ -1543,13 +2034,14 @@ mod tests {
         release_tx.send(()).unwrap();
         holder.join().unwrap();
         let second = owner.reserve(&key("second")).unwrap();
+        let _cap3_filler = login(&owner, &key("cap3-filler-drop-contention"));
         assert_eq!(
             match owner.reserve(&key("third")) {
                 Err(error) => error,
                 Ok(_) => panic!("expected cap refusal"),
             },
             Refusal::PlantCapReached {
-                live: 1,
+                live: 2,
                 residual: 1
             }
         );
@@ -1558,6 +2050,7 @@ mod tests {
 
     #[test]
     fn cross_process_session_is_seen_and_residual_after_kill() {
+        let _guard = crate::process_guard::spawn();
         let temp = directory();
         let dir = temp.path().join("registry");
         let clock = Arc::new(AtomicI64::new(NOW));
@@ -1619,10 +2112,13 @@ mod tests {
             Refusal::SameProfilePlantLive
         );
         let q = registry.reserve(&key_for("q", "order")).unwrap();
+        let _cap3_filler = registry
+            .reserve(&key_for("cap3-filler-cross-process", "order"))
+            .unwrap();
         assert_eq!(
             refusal(registry.reserve(&key_for("r", "order"))),
             Refusal::PlantCapReached {
-                live: 2,
+                live: 3,
                 residual: 0
             }
         );
@@ -1634,7 +2130,7 @@ mod tests {
         assert_eq!(
             refusal(registry.reserve(&key_for("b", "order"))),
             Refusal::PlantCapReached {
-                live: 1,
+                live: 2,
                 residual: 1
             }
         );
@@ -1647,7 +2143,7 @@ mod tests {
         assert_eq!(
             refusal(registry.reserve(&key_for("before-two", "order"))),
             Refusal::PlantCapReached {
-                live: 1,
+                live: 2,
                 residual: 1
             }
         );
@@ -1658,7 +2154,7 @@ mod tests {
         assert_eq!(
             refusal(registry.reserve(&key_for("after-three", "order"))),
             Refusal::PlantCapReached {
-                live: 2,
+                live: 3,
                 residual: 0
             }
         );
@@ -1667,6 +2163,7 @@ mod tests {
 
     #[test]
     fn cross_process_child_holds_session() {
+        let _guard = crate::process_guard::flock();
         // This test is only a re-exec target; without the parent-provided directory it returns immediately.
         let Ok(dir) = std::env::var("FLUXTRADE_TEST_SESSION_REGISTRY_CHILD_DIR") else {
             return;
@@ -1688,10 +2185,12 @@ mod tests {
 
     #[test]
     fn pending_sent_end_keeps_drop_time() {
+        let _guard = crate::process_guard::flock();
         let (_temp, registry, clock) = fixture();
         let live_owner = open_at(registry.0.dir.clone(), &clock);
         let _live = login(&live_owner, &key_for("live", "order"));
         let sent = login(&registry, &key_for("sent", "order"));
+        let _cap3_filler = login(&registry, &key_for("cap3-filler-pending-sent", "order"));
         let lock_path = registry.0.dir.join("registry.lock");
         let (locked_tx, locked_rx) = std::sync::mpsc::sync_channel(1);
         let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
@@ -1722,7 +2221,7 @@ mod tests {
         assert_eq!(
             refusal(registry.reserve(&key_for("apply", "order"))),
             Refusal::PlantCapReached {
-                live: 1,
+                live: 2,
                 residual: 1
             }
         );
@@ -1730,7 +2229,7 @@ mod tests {
         assert_eq!(
             refusal(registry.reserve(&key_for("z", "order"))),
             Refusal::PlantCapReached {
-                live: 1,
+                live: 2,
                 residual: 1
             }
         );
@@ -1740,17 +2239,19 @@ mod tests {
 
     #[test]
     fn sent_drop_residual_counts_from_drop_time() {
+        let _guard = crate::process_guard::flock();
         let (_temp, registry, clock) = fixture();
         let live_owner = open_at(registry.0.dir.clone(), &clock);
         let _live = login(&live_owner, &key("live"));
         let sent = login(&registry, &key("sent"));
+        let _cap3_filler = login(&registry, &key("cap3-filler-sent-drop"));
         clock.store(NOW + 10 * 60 * 1000, Ordering::SeqCst);
         drop(sent);
         clock.store(NOW + 25 * 60 * 1000 - 1, Ordering::SeqCst);
         assert_eq!(
             refusal(registry.reserve(&key("before-expiry"))),
             Refusal::PlantCapReached {
-                live: 1,
+                live: 2,
                 residual: 1
             }
         );
@@ -1760,6 +2261,7 @@ mod tests {
 
     #[test]
     fn same_profile_ended_session_does_not_block() {
+        let _guard = crate::process_guard::flock();
         let (_temp, registry, _) = fixture();
         let sent = login(&registry, &key("p"));
         drop(sent);

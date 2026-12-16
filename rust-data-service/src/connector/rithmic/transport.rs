@@ -23,6 +23,9 @@ use tokio_tungstenite::{
 };
 use tracing::{info, warn};
 
+// Owner 2026-11-29: measured 0.51 s logout+close round trip + 1.4 s for three TCP retransmits; under docker's 10 s stop grace.
+pub(crate) const LOGOUT_BUDGET: Duration = Duration::from_secs(2);
+
 type RithmicSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 #[cfg(test)]
 pub(crate) use super::capture::{
@@ -459,7 +462,7 @@ enum IncomingMessage {
     Closed,
 }
 
-pub(crate) struct RithmicConnection {
+pub(crate) struct ConnectionCore {
     socket: RithmicSocket,
     session: RithmicSession,
     login_ledger: super::login_ledger::LoginGuard,
@@ -472,6 +475,200 @@ pub(crate) struct RithmicConnection {
     capture: super::capture::CaptureHandle,
     #[cfg(test)]
     fail_next_send: bool,
+}
+
+/// A connection whose RequestLogout write was attempted; `finish` waits for ResponseLogout and closes.
+pub(crate) struct LoggingOut {
+    connection: ConnectionCore,
+    deadline: Instant,
+    sent: bool,
+}
+
+/// Only `send_logout` and `Drop` take the core out, and both consume the wrapper.
+pub(crate) struct RithmicConnection(Option<ConnectionCore>);
+
+impl std::ops::Deref for RithmicConnection {
+    type Target = ConnectionCore;
+    fn deref(&self) -> &ConnectionCore {
+        self.0
+            .as_ref()
+            .expect("Rithmic connection core is present until consumed")
+    }
+}
+
+impl std::ops::DerefMut for RithmicConnection {
+    fn deref_mut(&mut self) -> &mut ConnectionCore {
+        self.0
+            .as_mut()
+            .expect("Rithmic connection core is present until consumed")
+    }
+}
+
+/// Plan :407 (R2f): dropping a live connection decides the logout. The entry ends now, so the same
+/// profile can reconnect at once; RequestLogout and Close run on the finisher. Panicking, or no
+/// finisher built: nothing is sent and Reservation::drop keeps the residual.
+impl Drop for RithmicConnection {
+    fn drop(&mut self) {
+        let Some(mut core) = self.0.take() else {
+            return;
+        };
+        if std::thread::panicking() {
+            return;
+        }
+        let Some(finisher) = super::logout_finisher::started() else {
+            return;
+        };
+        core.session_reservation.end_provisionally();
+        finisher.spawn_tracked(async move {
+            core.send_logout(LOGOUT_BUDGET).await.finish().await;
+        });
+    }
+}
+
+impl RithmicConnection {
+    pub(crate) async fn close(self, budget: Duration) -> bool {
+        self.send_logout(budget).await.finish().await
+    }
+
+    pub(crate) async fn send_logout(mut self, budget: Duration) -> LoggingOut {
+        let core = self
+            .0
+            .take()
+            .expect("Rithmic connection core is present until consumed");
+        core.send_logout(budget).await
+    }
+}
+
+impl ConnectionCore {
+    /// R2h: sent from the live connection, so a failure or cancel after login_ok drops it into the Drop logout.
+    async fn send_initial_heartbeat(&mut self, frame: Vec<u8>) -> Result<()> {
+        ensure_provider_io_allowed(self.maintenance_active.as_ref())?;
+        #[cfg(test)]
+        super::login_ledger::wait_before_heartbeat_for_test().await;
+        send_binary(&mut self.socket, frame, self.response_timeout).await?;
+        self.heartbeat_deadline = deadline_after(self.response_timeout)?;
+        Ok(())
+    }
+
+    /// Q2=B: once RequestLogout is written the registry entry ends at once (residual until ResponseLogout).
+    async fn send_logout(mut self, budget: Duration) -> LoggingOut {
+        let budget = budget.min(LOGOUT_BUDGET);
+        let deadline = deadline_after(budget).unwrap_or_else(|_| Instant::now());
+        let mut sent = false;
+        if let Ok(frame) = self.session.begin_logout() {
+            let wait = deadline.saturating_duration_since(Instant::now());
+            match send_binary(&mut self.socket, frame, wait).await {
+                Ok(()) => {
+                    self.login_ledger.logout("logout_sent", None);
+                    self.session_reservation.end_provisionally();
+                    sent = true;
+                }
+                Err(_) => self
+                    .login_ledger
+                    .logout("logout_failed", Some("write_failed")),
+            }
+        }
+        LoggingOut {
+            connection: self,
+            deadline,
+            sent,
+        }
+    }
+}
+
+impl LoggingOut {
+    pub(crate) async fn finish(self) -> bool {
+        let LoggingOut {
+            connection: mut this,
+            deadline,
+            sent,
+        } = self;
+        let remaining = || deadline.saturating_duration_since(Instant::now());
+        let mut logged_out = false;
+
+        if sent {
+            loop {
+                let wait = remaining();
+                if wait.is_zero() {
+                    this.login_ledger.logout("logout_timeout", None);
+                    break;
+                }
+                match timeout(wait, this.socket.next()).await {
+                    Ok(Some(Ok(message))) => match classify_message(message) {
+                        Ok(IncomingMessage::Payload(payload))
+                            if matches!(codec::template_id(&payload), Ok(13)) =>
+                        {
+                            match this.session.accept_logout(&payload) {
+                                Ok(()) => {
+                                    this.session_reservation.mark_logged_out();
+                                    this.session_reservation.end_now();
+                                    this.login_ledger.logout("logout_ok", None);
+                                    logged_out = true;
+                                }
+                                Err(_) => {
+                                    this.login_ledger.logout("logout_failed", Some("rejected"));
+                                }
+                            }
+                            break;
+                        }
+                        Ok(IncomingMessage::Payload(_)) | Ok(IncomingMessage::Ignore) => {}
+                        Ok(IncomingMessage::ReplyPong(payload)) => {
+                            if await_write(
+                                this.socket.send(Message::Pong(payload.into())),
+                                remaining(),
+                                "Rithmic Pong write",
+                            )
+                            .await
+                            .is_err()
+                            {
+                                this.login_ledger
+                                    .logout("logout_failed", Some("receive_failed"));
+                                break;
+                            }
+                        }
+                        Ok(IncomingMessage::Closed) | Err(_) => {
+                            this.login_ledger
+                                .logout("logout_failed", Some("receive_failed"));
+                            break;
+                        }
+                    },
+                    Ok(None) | Ok(Some(Err(_))) => {
+                        this.login_ledger
+                            .logout("logout_failed", Some("receive_failed"));
+                        break;
+                    }
+                    Err(_) => {
+                        this.login_ledger.logout("logout_timeout", None);
+                        break;
+                    }
+                }
+            }
+        }
+
+        let wait = remaining();
+        let close_sent = await_write(
+            this.socket.send(Message::Close(Some(
+                tokio_tungstenite::tungstenite::protocol::CloseFrame {
+                    code:
+                        tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Normal,
+                    reason: "".into(),
+                },
+            ))),
+            wait,
+            "Rithmic close write",
+        )
+        .await
+        .is_ok();
+        if close_sent {
+            while !remaining().is_zero() {
+                match timeout(remaining(), this.socket.next()).await {
+                    Ok(Some(Ok(Message::Close(_)))) | Ok(None) | Ok(Some(Err(_))) | Err(_) => break,
+                    Ok(Some(Ok(_))) => continue,
+                }
+            }
+        }
+        logged_out
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -508,6 +705,7 @@ pub(crate) struct ReconnectRuntimeConfig<N> {
     policy: ReconnectPolicy,
     maintenance_now: N,
     maintenance_poll_delay: Duration,
+    stop: Option<tokio::sync::watch::Receiver<bool>>,
 }
 
 impl<N> ReconnectRuntimeConfig<N> {
@@ -521,7 +719,13 @@ impl<N> ReconnectRuntimeConfig<N> {
             policy,
             maintenance_now,
             maintenance_poll_delay: MAINTENANCE_POLL_DELAY,
+            stop: None,
         }
+    }
+
+    pub(crate) fn with_stop(mut self, stop: tokio::sync::watch::Receiver<bool>) -> Self {
+        self.stop = Some(stop);
+        self
     }
 
     #[cfg(test)]
@@ -587,6 +791,7 @@ where
         policy,
         maintenance_now,
         maintenance_poll_delay,
+        mut stop,
     } = runtime;
     let maintenance_now = Arc::new(maintenance_now);
     let mut backoffs = ReconnectBackoffs::new(policy);
@@ -594,6 +799,9 @@ where
     let mut stable_connection_observed = false;
 
     loop {
+        if stop_requested(&stop) {
+            return Ok(());
+        }
         if maintenance_active(maintenance_now()) {
             maintenance_recovery.observe_maintenance();
             info!(
@@ -608,7 +816,9 @@ where
                 delay_seconds = delay.as_secs_f64(),
                 "Rithmic maintenance retry scheduled"
             );
-            tokio::time::sleep(delay).await;
+            if wait_for_stop(&mut stop, tokio::time::sleep(delay)).await {
+                return Ok(());
+            }
             continue;
         }
         let guard_clock = Arc::clone(&maintenance_now);
@@ -622,18 +832,26 @@ where
         .await
         {
             Ok(mut connection) => {
-                let mut startup_pending = true;
-                let mut heartbeat_confirmations = 0_u32;
-                'connected: loop {
+                let outcome: Result<RetryCause> = async {
+                    let mut startup_pending = true;
+                    let mut heartbeat_confirmations = 0_u32;
+                    Ok('connected: loop {
+                    if stop_requested(&stop) {
+                        break 'connected RetryCause::Transport;
+                    }
                     if maintenance_active(maintenance_now()) {
                         info!("Rithmic maintenance started; closing active provider session");
                         break 'connected RetryCause::Maintenance;
                     }
                     match connection
-                        .next_event_guarded(|| maintenance_active(maintenance_now()))
+                        .next_event_guarded_with_stop(
+                            || maintenance_active(maintenance_now()),
+                            &mut stop,
+                        )
                         .await
                     {
-                        Ok(ConnectionEvent::HeartbeatConfirmed) => {
+                        Ok(None) => break 'connected RetryCause::Transport,
+                        Ok(Some(ConnectionEvent::HeartbeatConfirmed)) => {
                             heartbeat_confirmations = heartbeat_confirmations.saturating_add(1);
                             if startup_pending {
                                 if maintenance_active(maintenance_now()) {
@@ -642,6 +860,9 @@ where
                                 prepare_connection(ConnectionPreparation::Startup)
                                     .context("Rithmic startup preparation failed")?;
                                 for payload in &startup_payloads {
+                                    if stop_requested(&stop) {
+                                        break 'connected RetryCause::Transport;
+                                    }
                                     if maintenance_active(maintenance_now()) {
                                         break 'connected RetryCause::Maintenance;
                                     }
@@ -665,7 +886,7 @@ where
                                 backoffs.connection_stable();
                             }
                         }
-                        Ok(ConnectionEvent::Payload(payload)) => {
+                        Ok(Some(ConnectionEvent::Payload(payload))) => {
                             match handle_payload_with_diagnostics(payload, &mut handle_payload) {
                                 Ok(outcome) => observe_payload_outcome(
                                     outcome,
@@ -700,7 +921,15 @@ where
                             }
                         }
                     }
+                    })
                 }
+                .await;
+                connection.close(LOGOUT_BUDGET).await;
+                let retry_cause = outcome?;
+                if stop_requested(&stop) {
+                    return Ok(());
+                }
+                retry_cause
             }
             Err(_error) if maintenance_active(maintenance_now()) => RetryCause::Maintenance,
             Err(error) => match classify_connection_error(
@@ -720,7 +949,6 @@ where
                 .context("Rithmic maintenance preparation failed")?;
             continue;
         }
-
         let delay = backoffs.next_delay(retry_cause);
         prepare_connection(ConnectionPreparation::Retry)
             .context("Rithmic retry preparation failed")?;
@@ -731,10 +959,14 @@ where
                 provider_io = "quiescent",
                 "Rithmic post-maintenance verification exhausted; provider I/O quiescent until service restart"
             );
-            std::future::pending::<()>().await;
+            if wait_for_stop(&mut stop, std::future::pending::<()>()).await {
+                return Ok(());
+            }
             unreachable!("pending maintenance recovery unexpectedly completed");
         }
-        tokio::time::sleep(delay).await;
+        if wait_for_stop(&mut stop, tokio::time::sleep(delay)).await {
+            return Ok(());
+        }
     }
 }
 
@@ -777,6 +1009,36 @@ where
 enum RetryCause {
     Transport,
     Maintenance,
+}
+
+fn stop_requested(stop: &Option<tokio::sync::watch::Receiver<bool>>) -> bool {
+    stop.as_ref()
+        .is_some_and(|receiver| *receiver.borrow() || receiver.has_changed().is_err())
+}
+
+async fn wait_for_stop<F: std::future::Future>(
+    stop: &mut Option<tokio::sync::watch::Receiver<bool>>,
+    future: F,
+) -> bool {
+    let Some(receiver) = stop.as_mut() else {
+        future.await;
+        return false;
+    };
+    if *receiver.borrow() {
+        return true;
+    }
+    tokio::select! {
+        _ = future => false,
+        _ = receiver.wait_for(|stopped| *stopped) => true,
+    }
+}
+
+pub(super) async fn stop_changed(stop: &mut Option<tokio::sync::watch::Receiver<bool>>) {
+    if let Some(receiver) = stop.as_mut() {
+        let _ = receiver.wait_for(|stopped| *stopped).await;
+    } else {
+        std::future::pending::<()>().await;
+    }
 }
 
 struct ReconnectBackoffs {
@@ -1000,35 +1262,26 @@ pub(super) async fn connect_with_maintenance_guard_and_capture(
         }
     };
 
-    let heartbeat_deadline = async {
-        ensure_provider_io_allowed(maintenance_active.as_ref())?;
-        #[cfg(test)]
-        super::login_ledger::wait_before_heartbeat_for_test().await;
-        send_binary(&mut socket, login_exchange, response_timeout).await?;
-        deadline_after(response_timeout)
-    }
-    .await;
-    let heartbeat_deadline = match heartbeat_deadline {
-        Ok(deadline) => deadline,
-        Err(error) => {
-            return Err(mark_connect_phase(error, ConnectPhase::InitialHeartbeat));
-        }
-    };
-
-    Ok(RithmicConnection {
+    // The deadline is a stale placeholder until the heartbeat is sent; next_event never runs before then.
+    let mut connection = RithmicConnection(Some(ConnectionCore {
         socket,
         session,
         login_ledger,
         session_reservation,
         response_timeout,
-        heartbeat_deadline,
+        heartbeat_deadline: Instant::now(),
         awaiting_heartbeat: true,
         maintenance_active,
         capture_connection_id: super::capture::next_connection_id(),
         capture,
         #[cfg(test)]
         fail_next_send: false,
-    })
+    }));
+    connection
+        .send_initial_heartbeat(login_exchange)
+        .await
+        .map_err(|error| mark_connect_phase(error, ConnectPhase::InitialHeartbeat))?;
+    Ok(connection)
 }
 
 fn session_reservation_target(
@@ -1044,13 +1297,12 @@ fn session_reservation_target(
             ConnectPhase::DiscoveryWebsocket,
         ));
     };
-    let registry =
-        Registry::open(dir, Arc::new(|| Utc::now().timestamp_millis())).map_err(|refusal| {
-            mark_connect_phase(
-                anyhow::Error::new(refusal),
-                ConnectPhase::DiscoveryWebsocket,
-            )
-        })?;
+    let registry = Registry::shared(dir).map_err(|refusal| {
+        mark_connect_phase(
+            anyhow::Error::new(refusal),
+            ConnectPhase::DiscoveryWebsocket,
+        )
+    })?;
     registry.reserve(&key).map_err(|refusal| {
         mark_connect_phase(
             anyhow::Error::new(refusal),
@@ -1069,7 +1321,7 @@ where
     Ok(())
 }
 
-impl RithmicConnection {
+impl ConnectionCore {
     #[cfg(test)]
     pub(crate) fn fail_next_send_for_test(&mut self) {
         self.fail_next_send = true;
@@ -1151,6 +1403,19 @@ impl RithmicConnection {
             .await
     }
 
+    async fn next_event_guarded_with_stop<N>(
+        &mut self,
+        maintenance_active: N,
+        stop: &mut Option<tokio::sync::watch::Receiver<bool>>,
+    ) -> Result<Option<ConnectionEvent>>
+    where
+        N: Fn() -> bool,
+    {
+        let capture = self.capture.clone();
+        self.next_event_guarded_with_optional_stop(maintenance_active, &capture, Some(stop))
+            .await
+    }
+
     async fn next_event_guarded_with_capture<N>(
         &mut self,
         maintenance_active: N,
@@ -1159,11 +1424,33 @@ impl RithmicConnection {
     where
         N: Fn() -> bool,
     {
+        self.next_event_guarded_with_optional_stop(maintenance_active, capture, None)
+            .await
+            .map(|event| event.expect("no stop receiver on legacy read path"))
+    }
+
+    async fn next_event_guarded_with_optional_stop<N>(
+        &mut self,
+        maintenance_active: N,
+        capture: &super::capture::CaptureHandle,
+        mut stop: Option<&mut Option<tokio::sync::watch::Receiver<bool>>>,
+    ) -> Result<Option<ConnectionEvent>>
+    where
+        N: Fn() -> bool,
+    {
         loop {
             ensure_provider_io_allowed(&maintenance_active)?;
-            let message = tokio::select! {
-                message = self.socket.next() => Some(message),
-                () = sleep_until(self.heartbeat_deadline) => None,
+            let message = if let Some(stop) = stop.as_deref_mut() {
+                tokio::select! {
+                    message = self.socket.next() => Some(message),
+                    () = sleep_until(self.heartbeat_deadline) => None,
+                    () = stop_changed(stop) => return Ok(None),
+                }
+            } else {
+                tokio::select! {
+                    message = self.socket.next() => Some(message),
+                    () = sleep_until(self.heartbeat_deadline) => None,
+                }
             };
             ensure_provider_io_allowed(&maintenance_active)?;
 
@@ -1208,9 +1495,9 @@ impl RithmicConnection {
                             self.awaiting_heartbeat = false;
                             self.heartbeat_deadline =
                                 deadline_after(self.session.heartbeat_interval()?)?;
-                            return Ok(ConnectionEvent::HeartbeatConfirmed);
+                            return Ok(Some(ConnectionEvent::HeartbeatConfirmed));
                         }
-                        return Ok(ConnectionEvent::Payload(payload));
+                        return Ok(Some(ConnectionEvent::Payload(payload)));
                     }
                     IncomingMessage::ReplyPong(payload) => {
                         ensure!(
@@ -1379,6 +1666,18 @@ mod capture_sink_matrix;
 #[cfg(test)]
 #[path = "transport/login_ledger_tests.rs"]
 mod login_ledger_tests;
+#[cfg(test)]
+#[path = "transport/logout_tests.rs"]
+mod logout_tests;
+#[cfg(test)]
+#[path = "transport/oneshot_logout_tests.rs"]
+mod oneshot_logout_tests;
+#[cfg(test)]
+#[path = "transport/reconnect_logout_tests.rs"]
+mod reconnect_logout_tests;
+#[cfg(test)]
+#[path = "transport/stop_logout_tests.rs"]
+mod stop_logout_tests;
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -1418,6 +1717,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn reconnect_connection_guard_blocks_gate_closing_after_loop_check() {
+        let _guard = crate::process_guard::flock();
         let temp = tempfile::tempdir().unwrap();
         let ledger = temp.path().join("login.jsonl");
         super::super::login_ledger::set_test_path(ledger.clone());
@@ -1471,6 +1771,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn reconnect_connection_guard_allows_always_open_clock() {
+        let _guard = crate::process_guard::flock();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
         let runtime = ReconnectRuntimeConfig::new(
@@ -1691,6 +1992,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn runtime_observes_maintenance_then_quiesces_after_three_real_connect_failures() {
+        let _guard = crate::process_guard::flock();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
         drop(listener);
@@ -1738,6 +2040,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn cold_start_keeps_retrying_after_three_real_connect_failures() {
+        let _guard = crate::process_guard::flock();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
         drop(listener);
@@ -1774,6 +2077,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn maintenance_after_handshake_runs_retry_preparation_before_quiescing() {
+        let _guard = crate::process_guard::flock();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
         let maintenance = Arc::new(AtomicBool::new(false));
@@ -1872,6 +2176,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn schedules_heartbeats_and_returns_non_control_payloads() {
+        let _guard = crate::process_guard::flock();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
 
@@ -1942,6 +2247,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn unsolicited_heartbeat_does_not_confirm_or_refresh_deadline() {
+        let _guard = crate::process_guard::flock();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
@@ -1973,6 +2279,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn established_connection_suppresses_all_provider_io_when_maintenance_starts() {
+        let _guard = crate::process_guard::flock();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
@@ -2056,6 +2363,57 @@ pub(crate) mod tests {
             let _ = connected_tx.send(());
             let _ = wake_rx.await;
             send_test_payload(&mut socket, 12).await;
+            if expect_disconnect {
+                let closed = timeout(Duration::from_secs(2), async {
+                    let request_message = tokio::select! {
+                        accepted = listener.accept() => {
+                            let (stream, _) = accepted.unwrap();
+                            panic!("{test_name}: unexpected reconnect: {stream:?}");
+                        }
+                        event = socket.next() => event,
+                    };
+                    let Message::Binary(payload) = request_message.unwrap().unwrap() else {
+                        panic!("{test_name}: expected RequestLogout")
+                    };
+                    let request: protocol::RequestLogout = codec::decode(&payload).unwrap();
+                    assert_eq!(request.template_id, 12);
+                    socket
+                        .send(Message::Binary(
+                            codec::encode(&protocol::ResponseLogout {
+                                template_id: 13,
+                                rp_code: vec!["0".to_string()],
+                                ..Default::default()
+                            })
+                            .unwrap()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                    let close_message = tokio::select! {
+                        accepted = listener.accept() => {
+                            let (stream, _) = accepted.unwrap();
+                            panic!("{test_name}: unexpected reconnect: {stream:?}");
+                        }
+                        event = socket.next() => event,
+                    };
+                    match close_message.unwrap().unwrap() {
+                        Message::Close(Some(frame)) => assert_eq!(u16::from(frame.code), 1000),
+                        other => panic!("{test_name}: expected Close 1000, got {other:?}"),
+                    }
+                })
+                .await
+                .is_ok();
+                if !closed {
+                    return false;
+                }
+                assert!(
+                    timeout(Duration::from_millis(20), listener.accept())
+                        .await
+                        .is_err(),
+                    "{test_name}: listener accepted a reconnect during two poll delays"
+                );
+                return true;
+            }
             let closed = timeout(Duration::from_secs(2), async {
                 loop {
                     tokio::select! {
@@ -2143,6 +2501,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn connected_session_leaves_at_cme_closed_instant_outside_rithmic_maintenance() {
+        let _guard = crate::process_guard::flock();
         connected_cme_closed_session_leaves_without_reconnect(
             "2026-09-21T21:05:00Z",
             true,
@@ -2153,6 +2512,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn connected_session_stays_at_cme_open_instant_outside_rithmic_maintenance() {
+        let _guard = crate::process_guard::flock();
         connected_cme_closed_session_leaves_without_reconnect(
             "2026-09-21T20:59:00Z",
             false,
@@ -2163,6 +2523,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn missing_heartbeat_response_times_out() {
+        let _guard = crate::process_guard::flock();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
@@ -2253,6 +2614,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn reconnects_after_transport_failure_and_forwards_payload() {
+        let _guard = crate::process_guard::flock();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
@@ -2326,6 +2688,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn ticker_reconnect_after_transport_failure_is_refused_within_residual() {
+        let _guard = crate::process_guard::flock();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
@@ -2386,6 +2749,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn burst_payloads_are_handled_inline_without_backpressure() {
+        let _guard = crate::process_guard::flock();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
@@ -2442,6 +2806,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn handler_failure_is_terminal_and_stops_following_payload() {
+        let _guard = crate::process_guard::flock();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
@@ -2665,6 +3030,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn scripted_connect_rejection_keeps_phase_and_does_not_start_login() {
+        let _guard = crate::process_guard::flock();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
         let (inspect_tx, inspect_rx) = oneshot::channel();
@@ -2715,6 +3081,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn discovery_websocket_failure_has_typed_phase() {
+        let _guard = crate::process_guard::flock();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         drop(listener);
@@ -2731,6 +3098,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn login_websocket_failure_has_typed_phase() {
+        let _guard = crate::process_guard::flock();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
@@ -2765,6 +3133,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn login_exchange_failure_has_typed_phase_and_safe_kind() {
+        let _guard = crate::process_guard::flock();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
@@ -2817,6 +3186,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn initial_heartbeat_deadline_failure_has_typed_phase() {
+        let _guard = crate::process_guard::flock();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { serve_handshake(&listener, 30.0).await });
@@ -2833,6 +3203,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn production_connect_closed_gate_never_opens_discovery_or_writes_ledger() {
+        let _guard = crate::process_guard::flock();
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("ledger.jsonl");
         super::super::login_ledger::set_test_path(path.clone());
@@ -2855,6 +3226,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn production_connect_open_gate_reaches_discovery_socket() {
+        let _guard = crate::process_guard::flock();
         set_test_now(utc("2026-09-21T16:00:00Z"));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
@@ -2871,6 +3243,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn connect_maintenance_diagnostics_do_not_open_provider_socket() {
+        let _guard = crate::process_guard::flock();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
         let guard = test_maintenance_guard_from_bool(|| true);
@@ -2895,7 +3268,17 @@ pub(crate) mod tests {
         );
     }
 
-    pub(super) async fn serve_handshake(
+    pub(crate) async fn serve_handshake(
+        listener: &TcpListener,
+        heartbeat_interval: f64,
+    ) -> WebSocketStream<TcpStream> {
+        let mut login = serve_login_reply(listener, heartbeat_interval).await;
+        assert_template(login.next().await.unwrap().unwrap(), 18);
+        login
+    }
+
+    /// Serves discovery and the login reply, and leaves the initial heartbeat unread.
+    pub(crate) async fn serve_login_reply(
         listener: &TcpListener,
         heartbeat_interval: f64,
     ) -> WebSocketStream<TcpStream> {
@@ -2941,11 +3324,10 @@ pub(crate) mod tests {
             ))
             .await
             .unwrap();
-        assert_template(login.next().await.unwrap().unwrap(), 18);
         login
     }
 
-    pub(super) async fn send_heartbeat_response(socket: &mut WebSocketStream<TcpStream>) {
+    pub(crate) async fn send_heartbeat_response(socket: &mut WebSocketStream<TcpStream>) {
         socket
             .send(Message::Binary(
                 codec::encode(&protocol::ResponseHeartbeat {
@@ -2974,7 +3356,7 @@ pub(crate) mod tests {
             .unwrap();
     }
 
-    pub(super) fn assert_template(message: Message, expected: i32) {
+    pub(crate) fn assert_template(message: Message, expected: i32) {
         let Message::Binary(payload) = message else {
             panic!("expected binary Rithmic message");
         };

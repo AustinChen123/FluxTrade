@@ -162,9 +162,14 @@ impl LiveRuntime {
         candle_tx: mpsc::Sender<model::Candlestick>,
         user_tx: mpsc::Sender<model::UserStreamEvent>,
         aggregation_source_tx: mpsc::Sender<AggregationSourceEvent>,
+        stop: tokio::sync::watch::Receiver<bool>,
     ) {
         #[cfg(not(feature = "rithmic"))]
         let _ = aggregation_source_tx;
+        #[cfg(not(feature = "rithmic"))]
+        let _ = stop;
+        #[cfg(feature = "rithmic")]
+        let mut stop = Some(stop);
         for exchange_name in std::mem::take(&mut self.enabled_exchanges) {
             let trade_tx = trade_tx.clone();
             let candle_tx = candle_tx.clone();
@@ -217,8 +222,10 @@ impl LiveRuntime {
                         .take()
                         .expect("Rithmic configuration loaded");
                     let aggregation_source_tx = aggregation_source_tx.clone();
+                    let stop = stop.take().expect("unique Rithmic connector");
                     join_set.spawn(async move {
-                        let result = super::rithmic::live::run(config, aggregation_source_tx).await;
+                        let result =
+                            super::rithmic::live::run(config, aggregation_source_tx, stop).await;
                         (TaskId::Connector("rithmic".to_string()), result)
                     });
                     info!("Supervised task spawned: connector:rithmic");

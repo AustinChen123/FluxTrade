@@ -170,14 +170,16 @@ pub(crate) fn configure(
 pub(crate) async fn run(
     config: LiveConfig,
     aggregation_source_tx: mpsc::Sender<AggregationSourceEvent>,
+    stop: watch::Receiver<bool>,
 ) -> Result<()> {
-    run_with_clock(config, aggregation_source_tx, chrono::Utc::now).await
+    run_with_clock(config, aggregation_source_tx, chrono::Utc::now, stop).await
 }
 
 async fn run_with_clock<N>(
     config: LiveConfig,
     aggregation_source_tx: mpsc::Sender<AggregationSourceEvent>,
     maintenance_now: N,
+    mut external_stop: watch::Receiver<bool>,
 ) -> Result<()>
 where
     N: Fn() -> chrono::DateTime<chrono::Utc> + Send + Sync + 'static,
@@ -201,6 +203,7 @@ where
     let lifecycle_handler = Arc::clone(&handler);
     let payload_handler = Arc::clone(&handler);
 
+    let (stop_tx, stop_rx) = watch::channel(false);
     let transport = transport::run_with_reconnect(
         &config.runtime.url,
         config.runtime.login,
@@ -209,14 +212,20 @@ where
             prepare_live_connection(&lifecycle_handler, &forward_tx, &product_id, preparation)
         },
         move |payload| handle_live_payload(&payload_handler, &payload),
-        transport::ReconnectRuntimeConfig::new(RESPONSE_TIMEOUT, config.policy, maintenance_now),
+        transport::ReconnectRuntimeConfig::new(RESPONSE_TIMEOUT, config.policy, maintenance_now)
+            .with_stop(stop_rx),
     );
+    tokio::pin!(transport);
 
-    tokio::select! {
-        result = transport => result,
+    let result = tokio::select! {
+        result = &mut transport => return result,
         result = forward_events(forward_rx, aggregation_source_tx) => result,
         result = enforce_front_month_deadline(front_month_gate_rx) => result,
-    }
+        _ = external_stop.wait_for(|stopped| *stopped) => Ok(()),
+    };
+    let _ = stop_tx.send(true);
+    let _ = transport.await;
+    result
 }
 
 fn handle_live_payload(
@@ -527,6 +536,230 @@ mod tests {
             Ok(_) => panic!("live options must fail"),
             Err(error) => error.to_string(),
         }
+    }
+
+    fn teardown_config(url: String) -> LiveConfig {
+        let (registry, profile) = transport::tests::fresh_test_registry();
+        LiveConfig {
+            runtime: RuntimeConfig {
+                url,
+                login: LoginParameters::new(
+                    "test-user".to_string(),
+                    "test-password".to_string(),
+                    "test-system".to_string(),
+                    "FluxTrade".to_string(),
+                    "0.1.0".to_string(),
+                    Plant::Ticker,
+                )
+                .unwrap()
+                .with_session_registry(registry, profile),
+            },
+            startup: vec![
+                front_month::request_with_updates("live-front-month", "MNQ", "CME", true).unwrap(),
+                market::last_trade_request("CME", "MNQU6", SubscriptionAction::Subscribe).unwrap(),
+            ],
+            policy: ReconnectPolicy::new(Duration::from_millis(10), Duration::from_millis(50))
+                .unwrap(),
+            product_id: "RITHMIC:MNQ-202609".to_string(),
+            root_symbol: "MNQ".to_string(),
+            exchange: "CME".to_string(),
+            symbol: "MNQU6".to_string(),
+        }
+    }
+
+    async fn expect_live_logout(socket: &mut WebSocketStream<TcpStream>) {
+        loop {
+            match socket.next().await.unwrap().unwrap() {
+                Message::Binary(payload) => match codec::template_id(&payload).unwrap() {
+                    12 => break,
+                    18 => send(socket, heartbeat_response()).await,
+                    113 | 150 | 100 => {}
+                    other => panic!("unexpected pre-logout template {other}"),
+                },
+                Message::Ping(payload) => send(socket, payload.to_vec()).await,
+                Message::Pong(_) => {}
+                other => panic!("unexpected message before logout {other:?}"),
+            }
+        }
+        send(
+            socket,
+            codec::encode(&protocol::ResponseLogout {
+                template_id: 13,
+                rp_code: vec!["0".into()],
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+        .await;
+        match socket.next().await.unwrap().unwrap() {
+            Message::Close(Some(frame)) => assert_eq!(u16::from(frame.code), 1000),
+            other => panic!("expected Close 1000, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn live_front_month_deadline_logs_out_before_returning() {
+        let _guard = crate::process_guard::flock();
+        timeout(Duration::from_secs(30), async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("ws://{}", listener.local_addr().unwrap());
+            let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
+            let server = tokio::spawn(async move {
+                let mut socket = serve_handshake(&listener).await;
+                send(&mut socket, heartbeat_response()).await;
+                assert_template(socket.next().await.unwrap().unwrap(), 113);
+                expect_live_logout(&mut socket).await;
+                closed_tx.send(()).unwrap();
+            });
+            let (event_tx, _event_rx) = mpsc::channel(4);
+            let (_stop_tx, stop_rx) = watch::channel(false);
+            let result = run_with_clock(
+                teardown_config(url),
+                event_tx,
+                || {
+                    chrono::DateTime::parse_from_rfc3339("2026-09-21T16:00:00Z")
+                        .unwrap()
+                        .with_timezone(&Utc)
+                },
+                stop_rx,
+            )
+            .await;
+            assert!(result
+                .unwrap_err()
+                .to_string()
+                .contains("front-month verification timed out"));
+            timeout(Duration::from_secs(1), closed_rx)
+                .await
+                .unwrap()
+                .unwrap();
+            server.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn live_closed_aggregation_destination_logs_out_before_returning() {
+        let _guard = crate::process_guard::flock();
+        timeout(Duration::from_secs(30), async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("ws://{}", listener.local_addr().unwrap());
+            let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
+            let server = tokio::spawn(async move {
+                let mut socket = serve_handshake(&listener).await;
+                send(&mut socket, heartbeat_response()).await;
+                assert_template(socket.next().await.unwrap().unwrap(), 113);
+                send(&mut socket, front_month_response("MNQU6")).await;
+                assert_template(socket.next().await.unwrap().unwrap(), 100);
+                send(
+                    &mut socket,
+                    codec::encode(&protocol::ResponseMarketDataUpdate {
+                        template_id: 101,
+                        rp_code: vec!["0".into()],
+                        ..Default::default()
+                    })
+                    .unwrap(),
+                )
+                .await;
+                send(&mut socket, last_trade(1_800_000_001)).await;
+                send(&mut socket, last_trade(1_800_000_061)).await;
+                expect_live_logout(&mut socket).await;
+                closed_tx.send(()).unwrap();
+            });
+            let (event_tx, mut event_rx) = mpsc::channel(4);
+            let (_stop_tx, stop_rx) = watch::channel(false);
+            let connector = tokio::spawn(run_with_clock(
+                teardown_config(url),
+                event_tx,
+                || {
+                    chrono::DateTime::parse_from_rfc3339("2026-09-21T16:00:00Z")
+                        .unwrap()
+                        .with_timezone(&Utc)
+                },
+                stop_rx,
+            ));
+            assert!(matches!(
+                timeout(Duration::from_secs(2), event_rx.recv())
+                    .await
+                    .unwrap(),
+                Some(AggregationSourceEvent::ResetProduct(_))
+            ));
+            drop(event_rx);
+            let result = connector.await.unwrap();
+            assert!(result
+                .unwrap_err()
+                .to_string()
+                .contains("Rithmic aggregation event destination is closed"));
+            timeout(Duration::from_secs(1), closed_rx)
+                .await
+                .unwrap()
+                .unwrap();
+            server.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    async fn live_external_stop_case(drop_sender: bool) {
+        timeout(Duration::from_secs(30), async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("ws://{}", listener.local_addr().unwrap());
+            let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+            let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
+            let server = tokio::spawn(async move {
+                let mut socket = serve_handshake(&listener).await;
+                send(&mut socket, heartbeat_response()).await;
+                assert_template(socket.next().await.unwrap().unwrap(), 113);
+                ready_tx.send(()).unwrap();
+                expect_live_logout(&mut socket).await;
+                closed_tx.send(()).unwrap();
+            });
+            let (event_tx, _event_rx) = mpsc::channel(4);
+            let (stop_tx, stop_rx) = watch::channel(false);
+            let connector = tokio::spawn(run_with_clock(
+                teardown_config(url),
+                event_tx,
+                || {
+                    chrono::DateTime::parse_from_rfc3339("2026-09-21T12:00:00Z")
+                        .unwrap()
+                        .with_timezone(&Utc)
+                },
+                stop_rx,
+            ));
+            timeout(Duration::from_secs(5), ready_rx)
+                .await
+                .unwrap()
+                .unwrap();
+            if drop_sender {
+                drop(stop_tx);
+            } else {
+                stop_tx.send(true).unwrap();
+            }
+            assert!(timeout(Duration::from_secs(5), connector)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_ok());
+            timeout(Duration::from_secs(1), closed_rx)
+                .await
+                .unwrap()
+                .unwrap();
+            server.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn live_external_stop_logs_out_before_returning() {
+        let _guard = crate::process_guard::flock();
+        live_external_stop_case(false).await;
+    }
+
+    #[tokio::test]
+    async fn live_dropped_external_stop_sender_counts_as_stop() {
+        let _guard = crate::process_guard::flock();
+        live_external_stop_case(true).await;
     }
 
     #[test]
@@ -871,6 +1104,7 @@ mod tests {
 
     #[tokio::test]
     async fn reconnect_replays_subscription_and_discards_pre_disconnect_partial_minute() {
+        let _guard = crate::process_guard::flock();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
@@ -928,11 +1162,17 @@ mod tests {
             symbol: "MNQU6".to_string(),
         };
         let (event_tx, mut event_rx) = mpsc::channel(4);
-        let connector = tokio::spawn(run_with_clock(config, event_tx, || {
-            chrono::DateTime::parse_from_rfc3339("2026-09-21T12:00:00Z")
-                .unwrap()
-                .with_timezone(&chrono::Utc)
-        }));
+        let (_stop_tx, stop_rx) = watch::channel(false);
+        let connector = tokio::spawn(run_with_clock(
+            config,
+            event_tx,
+            || {
+                chrono::DateTime::parse_from_rfc3339("2026-09-21T12:00:00Z")
+                    .unwrap()
+                    .with_timezone(&chrono::Utc)
+            },
+            stop_rx,
+        ));
 
         let first = timeout(Duration::from_secs(2), event_rx.recv())
             .await
@@ -959,6 +1199,7 @@ mod tests {
 
     #[tokio::test]
     async fn whole_second_trade_survives_full_live_path_before_later_fatal_payload() {
+        let _guard = crate::process_guard::flock();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
         let (fatal_tx, fatal_rx) = tokio::sync::oneshot::channel();
@@ -1024,11 +1265,17 @@ mod tests {
             symbol: "MNQU6".to_string(),
         };
         let (event_tx, mut event_rx) = mpsc::channel(4);
-        let connector = tokio::spawn(run_with_clock(config, event_tx, || {
-            chrono::DateTime::parse_from_rfc3339("2026-09-21T12:00:00Z")
-                .unwrap()
-                .with_timezone(&chrono::Utc)
-        }));
+        let (_stop_tx, stop_rx) = watch::channel(false);
+        let connector = tokio::spawn(run_with_clock(
+            config,
+            event_tx,
+            || {
+                chrono::DateTime::parse_from_rfc3339("2026-09-21T12:00:00Z")
+                    .unwrap()
+                    .with_timezone(&chrono::Utc)
+            },
+            stop_rx,
+        ));
 
         let reset = timeout(Duration::from_secs(2), event_rx.recv())
             .await

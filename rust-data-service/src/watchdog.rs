@@ -226,6 +226,54 @@ pub struct Watchdog {
     heartbeat_monitor: HeartbeatMonitor,
     planned_restart_grace: PlannedRestartGrace,
     environment: RuntimeEnvironment,
+    mitigation_latched: bool,
+}
+
+fn mitigation_allowed(
+    latched: &mut bool,
+    trigger: bool,
+    observation: &HeartbeatObservation,
+) -> bool {
+    if matches!(observation, HeartbeatObservation::Healthy { .. }) {
+        *latched = false;
+        return false;
+    }
+    if trigger && !*latched {
+        *latched = true;
+        return true;
+    }
+    false
+}
+
+enum MitigationOutcome {
+    SkippedNonLive,
+    VerifiedFlat,
+    Failed(anyhow::Error),
+}
+
+fn emergency_alert(outcome: MitigationOutcome) -> String {
+    let payload = match outcome {
+        MitigationOutcome::Failed(error) => serde_json::json!({
+            "event": "emergency_stop",
+            "severity": "P0",
+            "tier": "needs_you",
+            "mitigation": "failed",
+            "detail": format!("{error:#}"),
+        }),
+        MitigationOutcome::VerifiedFlat => serde_json::json!({
+            "event": "emergency_stop",
+            "severity": "info",
+            "tier": "auto_handled",
+            "mitigation": "verified_flat",
+        }),
+        MitigationOutcome::SkippedNonLive => serde_json::json!({
+            "event": "emergency_stop",
+            "severity": "info",
+            "tier": "auto_handled",
+            "mitigation": "skipped_non_live",
+        }),
+    };
+    payload.to_string()
 }
 
 impl Watchdog {
@@ -241,6 +289,7 @@ impl Watchdog {
             heartbeat_monitor: HeartbeatMonitor::default(),
             planned_restart_grace: PlannedRestartGrace::default(),
             environment,
+            mitigation_latched: false,
         })
     }
 
@@ -324,7 +373,8 @@ impl Watchdog {
                 }
                 _ => {}
             }
-            let trigger = decision.trigger;
+            let trigger =
+                mitigation_allowed(&mut self.mitigation_latched, decision.trigger, &observation);
 
             if trigger {
                 error!("🚨 WATCHDOG TRIGGERED: Python heartbeat failure!");
@@ -337,32 +387,40 @@ impl Watchdog {
 
                 // 2. KILL (Cancel Orders)
                 // This is the most critical part
-                let kill_result = if self.environment.allows_external_kill() {
+                let mitigation_outcome = if self.environment.allows_external_kill() {
                     let result = self
                         .mitigation
                         .run()
                         .await
                         .context("Watchdog failed to execute external kill switch");
-                    if result.is_ok() {
-                        info!("Watchdog: Kill switch executed successfully.");
+                    match result {
+                        Ok(()) => {
+                            info!("Watchdog: Kill switch executed successfully.");
+                            MitigationOutcome::VerifiedFlat
+                        }
+                        Err(error) => MitigationOutcome::Failed(error),
                     }
-                    result
                 } else {
                     info!(
                         environment = self.environment.identity(),
                         "Watchdog skipped external kill outside live environment"
                     );
-                    Ok(())
+                    MitigationOutcome::SkippedNonLive
                 };
 
                 // 3. Alert
+                let payload = emergency_alert(mitigation_outcome);
+                if payload.contains("\"severity\":\"P0\"") {
+                    error!(alert = %payload, "P0 alert: emergency mitigation failed");
+                } else {
+                    info!(alert = %payload, "Watchdog emergency alert");
+                }
                 let alert_result = conn
-                    .publish::<_, _, ()>(&alert_key, "⚠️ Emergency Stop Triggered")
+                    .publish::<_, _, ()>(&alert_key, &payload)
                     .await
                     .context("Watchdog failed to publish alert");
 
                 lockdown_result?;
-                kill_result?;
                 alert_result?;
 
                 // Sleep a bit to avoid rapid firing loop
@@ -379,6 +437,133 @@ impl Watchdog {
 mod tests {
     use super::*;
     use tokio::time::timeout;
+
+    #[test]
+    fn latch_blocks_retrigger_until_healthy() {
+        let mut latched = false;
+        let stale = HeartbeatObservation::TriggerStale { age_ms: 6_000 };
+        assert_eq!(
+            [
+                mitigation_allowed(&mut latched, true, &stale),
+                mitigation_allowed(&mut latched, true, &stale),
+                mitigation_allowed(&mut latched, true, &stale),
+            ],
+            [true, false, false]
+        );
+        assert!(!mitigation_allowed(
+            &mut latched,
+            true,
+            &HeartbeatObservation::TriggerMissing { count: 6 }
+        ));
+        assert!(!mitigation_allowed(
+            &mut latched,
+            true,
+            &HeartbeatObservation::TriggerInvalid { count: 6 }
+        ));
+    }
+
+    #[test]
+    fn healthy_clears_latch() {
+        let mut latched = false;
+        let stale = HeartbeatObservation::TriggerStale { age_ms: 6_000 };
+        assert!(mitigation_allowed(&mut latched, true, &stale));
+        assert!(!mitigation_allowed(
+            &mut latched,
+            false,
+            &HeartbeatObservation::Healthy { newly_armed: false }
+        ));
+        assert!(mitigation_allowed(&mut latched, true, &stale));
+
+        let mut latched = false;
+        assert!(mitigation_allowed(&mut latched, true, &stale));
+        assert!(!mitigation_allowed(
+            &mut latched,
+            false,
+            &HeartbeatObservation::Missing { count: 1 }
+        ));
+        assert!(!mitigation_allowed(&mut latched, true, &stale));
+    }
+
+    #[test]
+    fn stale_trigger_respects_latch() {
+        let mut monitor = HeartbeatMonitor::default();
+        let mut latched = false;
+        let stale = monitor.observe(Some("1000"), 10_000);
+        let first =
+            decide_heartbeat_action(&stale, &PlannedRestartGrace::default(), Instant::now());
+        let second_observation = monitor.observe(Some("1000"), 10_000);
+        let second = decide_heartbeat_action(
+            &second_observation,
+            &PlannedRestartGrace::default(),
+            Instant::now(),
+        );
+        let fresh = monitor.observe(Some("10000"), 10_000);
+        let fresh_decision =
+            decide_heartbeat_action(&fresh, &PlannedRestartGrace::default(), Instant::now());
+        let stale_again = monitor.observe(Some("1000"), 10_000);
+        let last = decide_heartbeat_action(
+            &stale_again,
+            &PlannedRestartGrace::default(),
+            Instant::now(),
+        );
+        assert_eq!(
+            [
+                mitigation_allowed(&mut latched, first.trigger, &stale),
+                mitigation_allowed(&mut latched, second.trigger, &second_observation),
+                mitigation_allowed(&mut latched, fresh_decision.trigger, &fresh),
+                mitigation_allowed(&mut latched, last.trigger, &stale_again),
+            ],
+            [true, false, false, true]
+        );
+    }
+
+    #[test]
+    fn alert_reports_failed_mitigation_as_p0() {
+        let cases = [
+            (
+                MitigationOutcome::Failed(anyhow::anyhow!("boom")),
+                "P0",
+                "needs_you",
+                "failed",
+            ),
+            (
+                MitigationOutcome::VerifiedFlat,
+                "info",
+                "auto_handled",
+                "verified_flat",
+            ),
+            (
+                MitigationOutcome::SkippedNonLive,
+                "info",
+                "auto_handled",
+                "skipped_non_live",
+            ),
+        ];
+        for (outcome, severity, tier, mitigation) in cases {
+            let payload = emergency_alert(outcome);
+            let value: serde_json::Value = serde_json::from_str(&payload).unwrap();
+            let expected_keys = if mitigation == "failed" {
+                vec!["detail", "event", "mitigation", "severity", "tier"]
+            } else {
+                vec!["event", "mitigation", "severity", "tier"]
+            };
+            let mut actual_keys = value
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>();
+            actual_keys.sort_unstable();
+            assert_eq!(actual_keys, expected_keys);
+            assert_eq!(value["event"], "emergency_stop");
+            assert_eq!(value["severity"], severity);
+            assert_eq!(value["tier"], tier);
+            assert_eq!(value["mitigation"], mitigation);
+            if mitigation == "failed" {
+                assert!(value["detail"].as_str().unwrap().contains("boom"));
+            }
+        }
+    }
 
     #[test]
     fn missing_heartbeat_waits_until_the_first_fresh_observation() {

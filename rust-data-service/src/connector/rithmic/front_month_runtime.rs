@@ -3,7 +3,7 @@ use super::{
     session::Plant,
     transport::{self, ConnectionEvent},
 };
-use anyhow::{ensure, Context, Result};
+use anyhow::{anyhow, ensure, Context, Result};
 use std::time::Duration;
 
 const REQUEST_KEY: &str = "front-month";
@@ -15,6 +15,7 @@ pub(crate) async fn run(
     exchange: &str,
     exclusive_session: bool,
     wait: Duration,
+    mut stop: Option<tokio::sync::watch::Receiver<bool>>,
 ) -> Result<String> {
     ensure!(
         exclusive_session,
@@ -27,32 +28,47 @@ pub(crate) async fn run(
     let request = front_month::request(REQUEST_KEY, root_symbol, exchange)?;
     let runtime = config::load(profile, Plant::Ticker)?;
 
-    tokio::time::timeout(wait, async {
-        let mut connection =
-            transport::connect(&runtime.url, runtime.login, RESPONSE_TIMEOUT).await?;
-        let event = connection.next_event().await?;
-        ensure!(
-            event == ConnectionEvent::HeartbeatConfirmed,
-            "Rithmic TICKER payload arrived before heartbeat confirmation"
-        );
-        connection.send_payload(request).await?;
+    let deadline = tokio::time::Instant::now() + wait;
+    let mut connection = tokio::time::timeout(
+        wait,
+        transport::connect(&runtime.url, runtime.login, RESPONSE_TIMEOUT),
+    )
+    .await
+    .context("Rithmic front-month request timed out")??;
+    let result = tokio::select! {
+        biased;
+        () = transport::stop_changed(&mut stop) => Err(anyhow!("Rithmic one-shot interrupted by shutdown signal")),
+        outcome = tokio::time::timeout(
+            deadline.saturating_duration_since(tokio::time::Instant::now()),
+            async {
+            let event = connection.next_event().await?;
+            ensure!(
+                event == ConnectionEvent::HeartbeatConfirmed,
+                "Rithmic TICKER payload arrived before heartbeat confirmation"
+            );
+            connection.send_payload(request).await?;
 
-        loop {
-            match connection.next_event().await? {
-                ConnectionEvent::HeartbeatConfirmed => {}
-                ConnectionEvent::Payload(payload) => {
-                    return front_month::decode_response(
-                        &payload,
-                        REQUEST_KEY,
-                        root_symbol,
-                        exchange,
-                    );
+            loop {
+                match connection.next_event().await? {
+                    ConnectionEvent::HeartbeatConfirmed => {}
+                    ConnectionEvent::Payload(payload) => {
+                        return front_month::decode_response(
+                            &payload,
+                            REQUEST_KEY,
+                            root_symbol,
+                            exchange,
+                        );
+                    }
                 }
             }
-        }
-    })
-    .await
-    .context("Rithmic front-month request timed out")?
+            },
+        ) => match outcome {
+            Ok(result) => result,
+            Err(_) => Err(anyhow!("Rithmic front-month request timed out")),
+        },
+    };
+    connection.close(transport::LOGOUT_BUDGET).await;
+    result
 }
 
 #[cfg(test)]
@@ -62,10 +78,10 @@ mod tests {
     #[tokio::test]
     async fn preflight_rejects_unsafe_or_incomplete_requests_before_credentials() {
         for result in [
-            run("profile", "NQ", "CME", false, Duration::from_secs(1)).await,
-            run("profile", "NQ", "CME", true, Duration::ZERO).await,
-            run("profile", "", "CME", true, Duration::from_secs(1)).await,
-            run("profile", "NQ", "", true, Duration::from_secs(1)).await,
+            run("profile", "NQ", "CME", false, Duration::from_secs(1), None).await,
+            run("profile", "NQ", "CME", true, Duration::ZERO, None).await,
+            run("profile", "", "CME", true, Duration::from_secs(1), None).await,
+            run("profile", "NQ", "", true, Duration::from_secs(1), None).await,
         ] {
             assert!(result.is_err());
         }

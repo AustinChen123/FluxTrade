@@ -1564,6 +1564,8 @@ def test_composed_startup_failure_is_admitted_once_by_engine(
         logger=MagicMock(),
         diagnostic_dispatcher=dispatcher,
     )
+    assert owners.ledger_recovery is not None
+    owners.ledger_recovery._maintenance_active = lambda: False
     summary = owners.reconcile_startup(lambda: {})
     assert summary is not None
     engine = StrategyEngine.__new__(StrategyEngine)

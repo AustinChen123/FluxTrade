@@ -11,6 +11,7 @@ use tokio::net::TcpListener;
 
 #[tokio::test]
 async fn blocked_capture_writer_does_not_change_business_or_pending_disposition() {
+    let _guard = crate::process_guard::flock();
     if env!("CARGO_CRATE_NAME") != "fluxtrade_core" {
         return;
     }

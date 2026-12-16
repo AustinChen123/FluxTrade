@@ -219,6 +219,7 @@ async fn body_caps_timeouts_connection_and_invalid_day() {
 
 #[test]
 fn proxy_environment_is_ignored_in_isolated_process() {
+    let _guard = crate::process_guard::spawn();
     const MARKER: &str = "FLUXTRADE_TEST_KLINE_PROXY_CHILD";
     if std::env::var_os(MARKER).is_some() {
         tokio::runtime::Runtime::new().unwrap().block_on(async {
