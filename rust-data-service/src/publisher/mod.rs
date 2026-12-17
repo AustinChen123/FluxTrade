@@ -873,3 +873,6 @@ mod tests {
 }
 #[cfg(test)]
 mod a2_key;
+
+#[cfg(all(test, feature = "a2-services"))]
+mod a2_account;

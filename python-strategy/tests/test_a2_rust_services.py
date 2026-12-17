@@ -2,6 +2,7 @@ import os
 import subprocess
 from collections.abc import Iterator
 from pathlib import Path
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 import pytest
@@ -14,12 +15,18 @@ from src.core.database_url import build_postgres_url
 pytestmark = pytest.mark.integration
 ROOT = Path(__file__).resolve().parents[2]
 
-if os.getenv("FLUXTRADE_RUN_POSTGRES_MIGRATION_TESTS") != "1":
-    pytest.skip("requires isolated PostgreSQL migration tests", allow_module_level=True)
-
 
 @pytest.fixture
-def migrated_pg(name: str) -> Iterator[dict[str, str]]:
+def service_env(name: str) -> Iterator[dict[str, str]]:
+    if name.startswith("publisher::a2_account::"):
+        url = os.getenv("FLUXTRADE_REDIS_INTEGRATION_URL")
+        if not url:
+            pytest.skip("requires isolated Redis")
+        publisher_url = urlsplit(url)._replace(path="/2").geturl()
+        yield dict(os.environ, DATA_PUBLISHER_TEST_REDIS_URL=publisher_url)
+        return
+    if os.getenv("FLUXTRADE_RUN_POSTGRES_MIGRATION_TESTS") != "1":
+        pytest.skip("requires isolated PostgreSQL migration tests")
     product_case = name.startswith("historical::a2_product::")
     name = f"a2_{uuid4().hex}"
     url = build_postgres_url(dict(os.environ, POSTGRES_DB="postgres")).set(
@@ -59,6 +66,10 @@ def migrated_pg(name: str) -> Iterator[dict[str, str]]:
         admin.dispose()
 
 
+class VenueOverwrite(AssertionError):
+    pass
+
+
 class SpotArchiveFailure(AssertionError):
     pass
 
@@ -78,6 +89,20 @@ class MaskedObservation(AssertionError):
 @pytest.mark.parametrize(
     "name",
     [
+        "publisher::a2_account::balance_zero",
+        "publisher::a2_account::position_normal",
+        pytest.param(
+            "publisher::a2_account::balance_venues",
+            marks=pytest.mark.xfail(
+                strict=True, raises=VenueOverwrite, reason="AUDIT-D-21: balance overwritten"
+            ),
+        ),
+        pytest.param(
+            "publisher::a2_account::position_venues",
+            marks=pytest.mark.xfail(
+                strict=True, raises=VenueOverwrite, reason="AUDIT-D-21: position overwritten"
+            ),
+        ),
         "historical::a2_family::futures_rest_only",
         "historical::a2_grid::same_batch_1m",
         pytest.param(
@@ -119,7 +144,7 @@ class MaskedObservation(AssertionError):
     ],
 )
 def test_rust_service(
-    name: str, migrated_pg: dict[str, str], request: pytest.FixtureRequest
+    name: str, service_env: dict[str, str], request: pytest.FixtureRequest
 ) -> None:
     args = [
         "cargo",
@@ -136,13 +161,19 @@ def test_rust_service(
     result = subprocess.run(
         [*args, "--exact", name],
         cwd=ROOT / "rust-data-service",
-        env=migrated_pg,
+        env=service_env,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
     )
     print(result.stdout)
     assert "running 1 test" in result.stdout.splitlines()
+    if result.returncode == 101 and "D-21 venue readback" in result.stdout:
+        lines = result.stdout.splitlines()
+        assert f"test {name} ... FAILED" in lines
+        assert '  left: Some("29")' in lines
+        assert ' right: Some("17")' in lines
+        raise VenueOverwrite(result.stdout)
     if result.returncode == 101 and "E-18 persisted observed 1m OHLCV" in result.stdout:
         lines = result.stdout.splitlines()
         first = "(0, [101, 105, 99, 102, 17])"

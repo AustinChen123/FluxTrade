@@ -302,6 +302,13 @@ impl BinanceConnector {
 
     #[allow(dead_code)]
     pub async fn subscribe_user_stream(&self, tx: mpsc::Sender<UserStreamEvent>) -> Result<()> {
+        #[cfg(test)]
+        let api_key = if a2_amount::PORT.get().is_some() {
+            "fixture".to_owned()
+        } else {
+            env::var("BINANCE_API_KEY").context("BINANCE_API_KEY not set")?
+        };
+        #[cfg(not(test))]
         let api_key = env::var("BINANCE_API_KEY").context("BINANCE_API_KEY not set")?;
         let listen_key = self.get_listen_key(&api_key).await?;
         info!("{LISTEN_KEY_ACQUIRED_MESSAGE}");
@@ -316,6 +323,11 @@ impl BinanceConnector {
 
         // Connect to WS
         let url = format!("wss://fstream.binance.com/ws/{}", listen_key);
+        #[cfg(test)]
+        let url = a2_amount::PORT
+            .get()
+            .map(|port| format!("ws://127.0.0.1:{port}"))
+            .unwrap_or(url);
         let ws_manager = WebSocketManager::new(&url);
         let exchange_id = self.exchange_id.clone();
 
@@ -950,3 +962,6 @@ mod a2_shutdown;
 
 #[cfg(test)]
 mod a2_refresh;
+
+#[cfg(test)]
+mod a2_amount;

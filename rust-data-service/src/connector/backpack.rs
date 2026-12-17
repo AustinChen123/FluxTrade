@@ -329,11 +329,7 @@ impl BackpackConnector {
 
     #[allow(dead_code)]
     pub async fn subscribe_user_stream(&self, tx: mpsc::Sender<UserStreamEvent>) -> Result<()> {
-        let api_key = std::env::var("EXCHANGE_API_KEY").context("EXCHANGE_API_KEY not set")?;
-        let secret = std::env::var("EXCHANGE_SECRET").context("EXCHANGE_SECRET not set")?;
-
-        let url = "wss://ws.backpack.exchange/";
-        let ws_manager = WebSocketManager::new(url);
+        let (api_key, secret, ws_manager) = user_stream_settings()?;
         let connector_id = self.exchange_id.clone();
 
         info!("Subscribing to Backpack User Stream");
@@ -727,6 +723,21 @@ impl ExchangeConnector for BackpackConnector {
     }
 }
 
+fn user_stream_settings() -> Result<(String, String, WebSocketManager)> {
+    #[cfg(test)]
+    if let Some(port) = a2_amount::PORT.get() {
+        return Ok((
+            "fixture".to_owned(),
+            BASE64.encode([7; 32]),
+            WebSocketManager::new(&format!("ws://127.0.0.1:{port}")),
+        ));
+    }
+    let api_key = std::env::var("EXCHANGE_API_KEY").context("EXCHANGE_API_KEY not set")?;
+    let secret = std::env::var("EXCHANGE_SECRET").context("EXCHANGE_SECRET not set")?;
+    let url = "wss://ws.backpack.exchange/";
+    Ok((api_key, secret, WebSocketManager::new(url)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1117,3 +1128,6 @@ mod tests {
 
 #[cfg(test)]
 mod a2_shutdown;
+
+#[cfg(test)]
+mod a2_amount;
