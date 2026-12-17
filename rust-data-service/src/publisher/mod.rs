@@ -871,3 +871,5 @@ mod tests {
         assert!(!error.to_string().contains("publisher-payload-sentinel"));
     }
 }
+#[cfg(test)]
+mod a2_key;
