@@ -944,3 +944,6 @@ mod tests {
         assert_eq!(trade.side, "sell");
     }
 }
+
+#[cfg(test)]
+mod a2_shutdown;

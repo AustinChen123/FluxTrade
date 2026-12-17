@@ -1114,3 +1114,6 @@ mod tests {
         assert_eq!(trade.timestamp, 1769116699772i64);
     }
 }
+
+#[cfg(test)]
+mod a2_shutdown;

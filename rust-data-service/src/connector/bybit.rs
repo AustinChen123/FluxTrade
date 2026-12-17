@@ -749,3 +749,6 @@ mod tests {
 }
 #[cfg(test)]
 pub(crate) mod a2_interval;
+
+#[cfg(test)]
+mod a2_shutdown;
