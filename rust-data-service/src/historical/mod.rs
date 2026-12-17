@@ -697,3 +697,5 @@ async fn ensure_product_exists(
 mod a2_db;
 #[cfg(all(test, feature = "a2-services"))]
 mod a2_family;
+#[cfg(all(test, feature = "a2-services"))]
+mod a2_product;

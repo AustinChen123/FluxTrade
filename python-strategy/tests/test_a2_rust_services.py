@@ -19,7 +19,8 @@ if os.getenv("FLUXTRADE_RUN_POSTGRES_MIGRATION_TESTS") != "1":
 
 
 @pytest.fixture
-def migrated_pg() -> Iterator[dict[str, str]]:
+def migrated_pg(name: str) -> Iterator[dict[str, str]]:
+    product_case = name.startswith("historical::a2_product::")
     name = f"a2_{uuid4().hex}"
     url = build_postgres_url(dict(os.environ, POSTGRES_DB="postgres")).set(
         drivername="postgresql+psycopg2"
@@ -37,6 +38,13 @@ def migrated_pg() -> Iterator[dict[str, str]]:
             )
             cfg.attributes["expected_isolated_database"] = name
             command.upgrade(cfg, "head")
+            if product_case:
+                engine = sa.create_engine(db)
+                try:
+                    with engine.begin() as conn:
+                        conn.execute(sa.text("DELETE FROM product"))
+                finally:
+                    engine.dispose()
             yield dict(
                 os.environ,
                 POSTGRES_DB=name,
@@ -55,10 +63,23 @@ class SpotArchiveFailure(AssertionError):
     pass
 
 
+class BackpackBaseFailure(AssertionError):
+    pass
+
+
 @pytest.mark.parametrize(
     "name",
     [
         "historical::a2_family::futures_rest_only",
+        "historical::a2_product::binance_btcusdt_perp",
+        pytest.param(
+            "historical::a2_product::backpack_btc_usdc_perp",
+            marks=pytest.mark.xfail(
+                strict=True,
+                raises=BackpackBaseFailure,
+                reason="AUDIT-D-14: Backpack base retains underscore",
+            ),
+        ),
         pytest.param(
             "historical::a2_family::perp_month_boundary",
             marks=pytest.mark.xfail(
@@ -94,6 +115,11 @@ def test_rust_service(
     )
     print(result.stdout)
     assert "running 1 test" in result.stdout.splitlines()
+    if result.returncode == 101 and "D-14 Backpack product" in result.stdout:
+        lines = result.stdout.splitlines()
+        assert '  left: [("BACKPACK:BTC_USDC-PERP", "BACKPACK", "BTC_", "USDC")]' in lines
+        assert ' right: [("BACKPACK:BTC_USDC-PERP", "BACKPACK", "BTC", "USDC")]' in lines
+        raise BackpackBaseFailure(result.stdout)
     if (
         result.returncode == 101
         and "D-13 PERP archive source and persisted ms OHLCV" in result.stdout
