@@ -947,3 +947,6 @@ mod tests {
 
 #[cfg(test)]
 mod a2_shutdown;
+
+#[cfg(test)]
+mod a2_refresh;
