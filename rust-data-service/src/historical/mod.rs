@@ -87,6 +87,8 @@ pub async fn run_backfill(
 
     // 5. Hybrid Logic: Determine S3 vs REST
     let now = Utc::now();
+    #[cfg(all(test, feature = "a2-services"))]
+    let now = a2_grid::NOW.try_with(|t| *t).unwrap_or(now);
     let first_day_current_month = NaiveDate::from_ymd_opt(now.year(), now.month(), 1)
         .ok_or_else(|| anyhow!("Invalid current month date"))?;
     let s3_boundary_ts = Utc
@@ -697,5 +699,7 @@ async fn ensure_product_exists(
 mod a2_db;
 #[cfg(all(test, feature = "a2-services"))]
 mod a2_family;
+#[cfg(all(test, feature = "a2-services"))]
+mod a2_grid;
 #[cfg(all(test, feature = "a2-services"))]
 mod a2_product;

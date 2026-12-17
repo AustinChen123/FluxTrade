@@ -67,10 +67,24 @@ class BackpackBaseFailure(AssertionError):
     pass
 
 
+class OffGridFailure(AssertionError):
+    pass
+
+
 @pytest.mark.parametrize(
     "name",
     [
         "historical::a2_family::futures_rest_only",
+        "historical::a2_grid::same_batch_1m",
+        "historical::a2_grid::split_batches_30m",
+        pytest.param(
+            "historical::a2_grid::same_batch_30m",
+            marks=pytest.mark.xfail(
+                strict=True,
+                raises=OffGridFailure,
+                reason="AUDIT-D-16: adjacent 30m bars produce 29 off-grid rows",
+            ),
+        ),
         "historical::a2_product::binance_btcusdt_perp",
         pytest.param(
             "historical::a2_product::backpack_btc_usdc_perp",
@@ -115,6 +129,11 @@ def test_rust_service(
     )
     print(result.stdout)
     assert "running 1 test" in result.stdout.splitlines()
+    if result.returncode == 101 and "D-16 persisted grid" in result.stdout:
+        lines = result.stdout.splitlines()
+        assert f"  left: {list(range(0, 1_800_001, 60_000))}" in lines
+        assert " right: [0, 1800000]" in lines
+        raise OffGridFailure(result.stdout)
     if result.returncode == 101 and "D-14 Backpack product" in result.stdout:
         lines = result.stdout.splitlines()
         assert '  left: [("BACKPACK:BTC_USDC-PERP", "BACKPACK", "BTC_", "USDC")]' in lines

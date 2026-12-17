@@ -49,12 +49,41 @@ async fn serve(
     listener: TcpListener,
     boundary: i64,
     suffix: String,
-    mut stop: tokio::sync::oneshot::Receiver<()>,
+    stop: tokio::sync::oneshot::Receiver<()>,
 ) -> Result<Vec<String>> {
-    let config = Arc::new(tls()?);
     let spot = archive(boundary - 60000, "101,105,99,102,17")?;
     let futures = archive(boundary - 60000, "201,205,199,202,27")?;
     let rest = format!(r#"[[{boundary},"301","305","299","302","37"]]"#);
+    serve_script(listener, stop, move |host, path| {
+        match host {
+            "data.binance.vision" if path == format!("/data/spot/{suffix}") => &spot[..],
+            "data.binance.vision" if path == format!("/data/futures/um/{suffix}") => &futures[..],
+            "fapi.binance.com" if path.starts_with("/fapi/v1/klines?") => rest.as_bytes(),
+            _ => panic!("unexpected {host}{path}"),
+        }
+        .to_vec()
+    })
+    .await
+}
+
+pub(super) async fn local_client() -> Result<(TcpListener, std::net::SocketAddr, Client)> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let client = Client::builder()
+        .no_proxy()
+        .danger_accept_invalid_certs(true)
+        .resolve("data.binance.vision", addr)
+        .resolve("fapi.binance.com", addr)
+        .build()?;
+    Ok((listener, addr, client))
+}
+
+pub(super) async fn serve_script(
+    listener: TcpListener,
+    mut stop: tokio::sync::oneshot::Receiver<()>,
+    mut respond: impl FnMut(&str, &str) -> Vec<u8>,
+) -> Result<Vec<String>> {
+    let config = Arc::new(tls()?);
     let mut requests = Vec::new();
     loop {
         let socket = tokio::select! {
@@ -75,21 +104,14 @@ async fn serve(
                 }
             }
             let host = stream.conn.server_name().unwrap();
-            let body = match host {
-                "data.binance.vision" if path == format!("/data/spot/{suffix}") => &spot[..],
-                "data.binance.vision" if path == format!("/data/futures/um/{suffix}") => {
-                    &futures[..]
-                }
-                "fapi.binance.com" if path.starts_with("/fapi/v1/klines?") => rest.as_bytes(),
-                _ => panic!("unexpected {host}{path}"),
-            };
+            let body = respond(host, &path);
             requests.push(format!("{host}{path}"));
             write!(
                 stream,
                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                 body.len()
             )?;
-            stream.write_all(body)?;
+            stream.write_all(&body)?;
             stream.flush()?;
             Ok(())
         })?;
@@ -131,14 +153,7 @@ async fn check(monthly: bool) -> Result<()> {
         .timestamp_millis();
     let previous = first.pred_opt().unwrap().format("%Y-%m").to_string();
     let suffix = format!("monthly/klines/BTCUSDT/1m/BTCUSDT-1m-{previous}.zip");
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let addr = listener.local_addr()?;
-    let client = Client::builder()
-        .no_proxy()
-        .danger_accept_invalid_certs(true)
-        .resolve("data.binance.vision", addr)
-        .resolve("fapi.binance.com", addr)
-        .build()?;
+    let (listener, addr, client) = local_client().await?;
     let (tx, rx) = tokio::sync::oneshot::channel();
     let start = if monthly { boundary - 60000 } else { boundary };
     let end = boundary + 59999;
