@@ -71,11 +71,25 @@ class OffGridFailure(AssertionError):
     pass
 
 
+class MaskedObservation(AssertionError):
+    pass
+
+
 @pytest.mark.parametrize(
     "name",
     [
         "historical::a2_family::futures_rest_only",
         "historical::a2_grid::same_batch_1m",
+        pytest.param(
+            "historical::a2_observed::same_batch_then_real",
+            marks=pytest.mark.xfail(
+                strict=True,
+                raises=MaskedObservation,
+                reason="AUDIT-E-18: synthetic gap masks later observed 1m bar",
+            ),
+        ),
+        "historical::a2_observed::split_batches_then_real",
+        "historical::a2_observed::real_zero_volume",
         "historical::a2_grid::split_batches_30m",
         pytest.param(
             "historical::a2_grid::same_batch_30m",
@@ -129,6 +143,13 @@ def test_rust_service(
     )
     print(result.stdout)
     assert "running 1 test" in result.stdout.splitlines()
+    if result.returncode == 101 and "E-18 persisted observed 1m OHLCV" in result.stdout:
+        lines = result.stdout.splitlines()
+        first = "(0, [101, 105, 99, 102, 17])"
+        last = "(120000, [301, 305, 299, 302, 37])"
+        assert f"  left: [{first}, (60000, [102, 102, 102, 102, 0]), {last}]" in lines
+        assert f" right: [{first}, (60000, [201, 205, 199, 202, 27]), {last}]" in lines
+        raise MaskedObservation(result.stdout)
     if result.returncode == 101 and "D-16 persisted grid" in result.stdout:
         lines = result.stdout.splitlines()
         assert f"  left: {list(range(0, 1_800_001, 60_000))}" in lines

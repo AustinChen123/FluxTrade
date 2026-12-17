@@ -702,4 +702,6 @@ mod a2_family;
 #[cfg(all(test, feature = "a2-services"))]
 mod a2_grid;
 #[cfg(all(test, feature = "a2-services"))]
+mod a2_observed;
+#[cfg(all(test, feature = "a2-services"))]
 mod a2_product;
