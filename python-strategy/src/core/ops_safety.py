@@ -21,7 +21,7 @@ import logging
 import threading
 from typing import Any, Callable, ContextManager
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
 from src.core.audit_service import write_system_event
@@ -223,8 +223,8 @@ class OpsSafetyService:
             event_subtype="engine_boot_state",
         )
 
-    def latest_engine_boot_state(self) -> dict[str, str] | None:
-        payload = self._latest_state_payload("engine_boot_state")
+    def latest_engine_boot_state(self, *, startup: bool = False) -> dict[str, str] | None:
+        payload = self._latest_state_payload("engine_boot_state", startup=startup)
         if payload is None:
             return None
         state = payload.get("state")
@@ -233,17 +233,25 @@ class OpsSafetyService:
             return None
         return {"state": state, "boot_id": boot_id}
 
-    def _latest_state_payload(self, event_subtype: str) -> dict | None:
+    def _latest_state_payload(
+        self, event_subtype: str, *, startup: bool = False
+    ) -> dict | None:
+        query = (
+            select(SystemEvent)
+            .where(
+                SystemEvent.event_type == "ops",
+                SystemEvent.event_subtype == event_subtype,
+            )
+            .order_by(SystemEvent.id.desc())
+            .limit(1)
+        )
         with self._db_session_factory() as session:
-            event = session.execute(
-                select(SystemEvent)
-                .where(
-                    SystemEvent.event_type == "ops",
-                    SystemEvent.event_subtype == event_subtype,
-                )
-                .order_by(SystemEvent.id.desc())
-                .limit(1)
-            ).scalar_one_or_none()
+            if startup and (bind := session.get_bind()).dialect.name == "postgresql":
+                with Session(bind.engine) as reader:
+                    reader.execute(text("SET LOCAL statement_timeout = '3000ms'"))
+                    event = reader.execute(query).scalar_one_or_none()
+            else:
+                event = session.execute(query).scalar_one_or_none()
         if not isinstance(event, SystemEvent) or not isinstance(event.payload, dict):
             return None
         return event.payload

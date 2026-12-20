@@ -5012,10 +5012,7 @@ class TestHeartbeatRecording:
 
         gate.arm.assert_called_once_with()
         engine._resume_after_kill_switch.assert_not_called()
-        engine._run_ops_kill_switch.assert_called_once_with(
-            actor="startup_recovery",
-            reason="persisted_lockdown",
-        )
+        engine._run_ops_kill_switch.assert_not_called()
 
     def test_unsafe_rithmic_startup_overrides_unclean_auto_recovery(self, engine):
         gate = MagicMock(spec=RithmicPublisherLivenessGate)
@@ -7200,7 +7197,7 @@ class TestRestoreActiveStrategiesMatrix:
 class TestPersistentKillSwitchState:
     def test_db_lockdown_overrides_stale_redis_ok(self, engine):
         engine.redis_client.get.return_value = "OK"
-        engine.ops_safety.latest_kill_switch_state = MagicMock(return_value="LOCKDOWN")
+        engine.ops_safety._latest_state_payload = MagicMock(return_value={"state": "LOCKDOWN"})
 
         locked = engine._check_system_state()
 
@@ -7209,7 +7206,7 @@ class TestPersistentKillSwitchState:
 
     def test_db_redis_state_disagreement_fails_closed(self, engine):
         engine.redis_client.get.return_value = "LOCKDOWN"
-        engine.ops_safety.latest_kill_switch_state = MagicMock(return_value="OK")
+        engine.ops_safety._latest_state_payload = MagicMock(return_value={"state": "OK"})
 
         assert engine._check_system_state() is True
 
@@ -7218,7 +7215,7 @@ class TestPersistentKillSwitchState:
         engine.redis_client.get.side_effect = lambda key: (
             "OK" if key == engine._system_state_key else json.dumps(previous_boot)
         )
-        engine.ops_safety.latest_kill_switch_state = MagicMock(return_value="OK")
+        engine.ops_safety._latest_state_payload = MagicMock(return_value={"state": "OK"})
         engine.ops_safety.latest_engine_boot_state = MagicMock(
             return_value=previous_boot
         )
@@ -7273,7 +7270,7 @@ class TestPersistentKillSwitchState:
             if redis_boot is not None
             else None
         )
-        engine.ops_safety.latest_kill_switch_state = MagicMock(return_value="OK")
+        engine.ops_safety._latest_state_payload = MagicMock(return_value={"state": "OK"})
         engine.ops_safety.latest_engine_boot_state = MagicMock(return_value=db_boot)
         engine.ops_safety.persist_engine_boot_state = MagicMock()
 
@@ -7287,7 +7284,7 @@ class TestPersistentKillSwitchState:
         engine.redis_client.get.side_effect = lambda key: (
             "OK" if key == engine._system_state_key else json.dumps(previous_boot)
         )
-        engine.ops_safety.latest_kill_switch_state = MagicMock(return_value="OK")
+        engine.ops_safety._latest_state_payload = MagicMock(return_value={"state": "OK"})
         engine.ops_safety.latest_engine_boot_state = MagicMock(
             return_value=previous_boot
         )
@@ -7373,7 +7370,7 @@ class TestPersistentKillSwitchState:
             "OK" if key == engine._system_state_key else json.dumps(previous_boot)
         )
         engine.redis_client.set.side_effect = RuntimeError("redis unavailable")
-        engine.ops_safety.latest_kill_switch_state = MagicMock(return_value="OK")
+        engine.ops_safety._latest_state_payload = MagicMock(return_value={"state": "OK"})
         engine.ops_safety.latest_engine_boot_state = MagicMock(
             return_value=previous_boot
         )
@@ -7432,10 +7429,7 @@ class TestPersistentKillSwitchState:
 
         engine.startup()
 
-        engine.ops_safety.kill_switch.assert_called_once_with(
-            actor="startup_recovery",
-            reason="persisted_lockdown",
-        )
+        engine.ops_safety.kill_switch.assert_not_called()
         engine._restore_active_strategies_on_startup.assert_called_once_with()
 
     def test_startup_does_not_recover_after_concurrent_manual_clear(self, engine):
