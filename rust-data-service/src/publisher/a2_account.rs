@@ -73,21 +73,29 @@ async fn distinguish(position: bool) {
     let a = readback(position, &[first]).await;
     let b = readback(position, &[second]).await;
     let both = readback(position, &[first, second]).await;
-    for (single, other, expected) in [(&a, &b, "17"), (&b, &a, "29")] {
+    let crossed = readback(
+        position,
+        &[first, second, ("BINANCE", 29), ("BACKPACK", 17)],
+    )
+    .await;
+    for (single, other, expected, updated) in [(&a, &b, "17", "29"), (&b, &a, "29", "17")] {
         let observed = single
             .iter()
             .filter(|(_, v)| *v == expected)
             .filter_map(|(key, _)| {
-                both.get(key)
-                    .map(|v| (v.as_str(), !other.contains_key(key)))
+                both.get(key).map(|v| {
+                    let followed = crossed.get(key).is_some_and(|v| v == updated);
+                    (v.as_str(), !other.contains_key(key), followed)
+                })
             })
-            .max_by_key(|&(value, distinct)| (value == expected, distinct));
+            .max_by_key(|&(value, distinct, followed)| (value == expected, distinct, followed));
         assert_eq!(
             observed.map(|row| row.0),
             Some(expected),
             "D-21 venue readback"
         );
         assert!(observed.unwrap().1, "D-21 venue attribution");
+        assert!(observed.unwrap().2, "D-21 same venue update");
     }
 }
 
@@ -105,8 +113,11 @@ async fn position_venues() {
 
 #[tokio::test]
 async fn balance_zero() {
+    let before = readback(false, &[("BINANCE", 17)]).await;
     let rows = readback(false, &[("BINANCE", 17), ("BINANCE", 0)]).await;
-    assert!(rows.values().any(|value| value == "0"));
+    assert!(before
+        .iter()
+        .any(|(key, value)| value == "17" && rows.get(key).is_some_and(|v| v == "0")));
 }
 
 #[tokio::test]

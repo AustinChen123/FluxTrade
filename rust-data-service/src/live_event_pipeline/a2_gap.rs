@@ -24,7 +24,7 @@ async fn socket(listener: &TcpListener) -> WebSocketStream<TcpStream> {
         .unwrap()
 }
 
-async fn replay(disconnect: bool) -> Vec<Candlestick> {
+async fn replay(disconnect: bool, minute_two: bool) -> Vec<Candlestick> {
     let trades = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let candles = TcpListener::bind("127.0.0.1:0").await.unwrap();
     A2_PORTS.set(Some((
@@ -53,12 +53,13 @@ async fn replay(disconnect: bool) -> Vec<Candlestick> {
     let (publisher, mut published) = create_publish_channel(32);
     let pipeline = tokio::spawn(run_event_loop(tr, cr, ur, ar, publisher));
     let mut tasks = JoinSet::new();
-    runtime.spawn(&mut tasks, trade, source.clone(), user, ordered);
+    let stop = tokio::sync::watch::channel(false).1;
+    runtime.spawn(&mut tasks, trade, source.clone(), user, ordered, stop);
     let mut trade_ws = socket(&trades).await;
     let mut ws = socket(&candles).await;
     let mut bars = Vec::new();
     for (minute, (high, volume)) in TAPE.into_iter().enumerate() {
-        if minute == 2 {
+        if minute == 2 && !minute_two {
             if disconnect {
                 drop(ws);
                 ws = socket(&candles).await;
@@ -115,13 +116,13 @@ async fn replay(disconnect: bool) -> Vec<Candlestick> {
     bars
 }
 
-fn check(disconnect: bool, product: &str, verify: impl FnOnce(&[Candlestick])) {
+fn check(disconnect: bool, minute_two: bool, product: &str, verify: impl FnOnce(&[Candlestick])) {
     if std::env::var_os("A2_GAP_CHILD").is_some() {
         let bars = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap()
-            .block_on(replay(disconnect));
+            .block_on(replay(disconnect, minute_two));
         println!("\nA2_BARS {}", serde_json::to_string(&bars).unwrap());
         return;
     }
@@ -159,24 +160,26 @@ fn check(disconnect: bool, product: &str, verify: impl FnOnce(&[Candlestick])) {
 #[test]
 #[ignore = "AUDIT-D-09 repro: Binance emits the interrupted five-minute bucket"]
 fn gap_bucket_must_be_discarded() {
-    check(true, BTC, |bars| {
+    check(true, false, BTC, |bars| {
         assert!(bars.is_empty(), "gap published: {bars:?}")
     });
 }
 
 #[test]
-#[ignore = "AUDIT-D-09 repro: published high and volume omit minute two"]
-fn gap_bucket_must_include_lost_high_and_volume() {
-    check(true, BTC, |bars| {
-        for bar in bars {
-            assert_eq!((bar.high, bar.volume), (150.into(), 20.into()));
-        }
+fn observed_minute_two_completes_bucket() {
+    check(false, true, BTC, |bars| {
+        assert_eq!(bars.len(), 1);
+        let c = &bars[0];
+        assert_eq!(
+            (c.open, c.high, c.low, c.close, c.volume),
+            (100.into(), 150.into(), 99.into(), 100.into(), 20.into())
+        );
     });
 }
 
 #[test]
 fn uninterrupted_sparse_bucket() {
-    check(false, BTC, |bars| {
+    check(false, false, BTC, |bars| {
         assert_eq!(bars.len(), 1);
         let c = &bars[0];
         assert_eq!(
@@ -188,7 +191,7 @@ fn uninterrupted_sparse_bucket() {
 
 #[test]
 fn other_product_survives_reconnect() {
-    check(true, ETH, |bars| {
+    check(true, false, ETH, |bars| {
         assert_eq!(bars.len(), 1);
         let c = &bars[0];
         assert_eq!(

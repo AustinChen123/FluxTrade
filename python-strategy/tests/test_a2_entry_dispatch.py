@@ -77,7 +77,7 @@ def _exercise(migrated_pg):
         unrealized_pnl=Decimal(0),
     )
     clock = MockClock()
-    keys = []
+    sent = []
     with patch("src.core.order_manager.create_redis_client"):
         execution = ExecutionEngine(
             db_session=None,
@@ -88,26 +88,26 @@ def _exercise(migrated_pg):
             is_backtest=False,
         )
 
-    def execute(signal, bar):
-        keys.append(signal.metadata["client_order_id"])
-        return execution.execute_signal(signal, bar)
-
     service = SignalExecutionService(
         clock=clock,
         default_entry_quantity=lambda: QTY,
         check_risk=lambda signal, current_price: (True, "accepted"),
         route_authoritative_exit=lambda *args: (False, False),
-        execute_signal=execute,
+        execute_signal=execution.execute_signal,
         execute_authoritative_exit_signal=Mock(),
         portfolio_id_for_sleeve=Mock(),
         audit_external_orders=lambda: True,
         db_session_factory=normal,
         event_logger=logging.getLogger(__name__),
     )
+    def handle(signal, bar):
+        sent.append((signal.strategy_id, signal.metadata["client_order_id"]))
+        return service.process(signal, bar)
+
     processor = SignalProcessor(
         registry,
         execution,
-        signal_handler=service.process,
+        signal_handler=handle,
         entry_admission_handler=admit,
     )
     apply_new = processor.on_candle
@@ -170,14 +170,15 @@ def _exercise(migrated_pg):
     )
     assert application.was_applied(candle)
     assert admissions == ["entry22"] * 2
-    a, b = keys[-2:]
-    assert a != b and keys == [a] * len(failed) + [a, b]
+    replayed = ledger()
+    apply_new(candle)
+    assert sorted(name for name, _ in set(sent)) == ["entry22", "exit22"], sent
+    a, b = dict(sent)["exit22"], dict(sent)["entry22"]
+    assert a != b
     expected = ("exit22", PRODUCT, "sell", Decimal(2), a)
     assert failed in ([], [expected])
     recovered = [expected, ("entry22", PRODUCT, "buy", Decimal(2), b)]
-    assert ledger() == recovered
-    apply_new(candle)
-    assert keys == [a] * len(failed) + [a, b, a, b]
+    assert replayed == recovered
     assert ledger() == recovered
     assert before in ([], [expected])
     return len(before)

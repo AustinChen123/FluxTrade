@@ -59,7 +59,8 @@ macro_rules! a2_shutdown_tests {
                     Err(anyhow::anyhow!("terminal")),
                 )
             });
-            let error = supervise(group).await.unwrap_err();
+            let (sender, _) = tokio::sync::watch::channel(false);
+            let error = supervise(group, sender).await.unwrap_err();
             assert_eq!(error.root_cause().to_string(), "terminal");
         }
 

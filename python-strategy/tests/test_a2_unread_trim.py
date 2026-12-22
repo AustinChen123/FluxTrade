@@ -1,4 +1,5 @@
 import json
+import logging
 import os
 from typing import Any
 from unittest.mock import patch
@@ -122,19 +123,60 @@ def _consume(consumer):
     strict=True,
     raises=pytest.RaisesExc(
         AssertionError,
-        match=r"\Aunread gap expected=0 silent deliveries, actual=1 ids=\['s'\](?:\n|\Z)",
+        match=r"\Aunread gap not signalled first, events=\['delivery:s'\](?:\n|\Z)",
     ),
     reason="AUDIT-D-06: existing group silently delivers the survivor after unread trim",
 )
-def test_unread_prefix_loss(stream):
-    client, key, consumer, delivered = stream
+def test_unread_prefix_loss(stream, caplog):
+    client, key, consumer, _ = stream
     _trim(client, key, consumer, pending=False)
-    assert not consumer._durable_registry_loaded
-    _consume(consumer)
-    expected = 0
-    assert len(delivered) == expected, (
-        f"unread gap expected={expected} silent deliveries, actual={len(delivered)} ids={delivered}"
+    events = _observe(stream, caplog)
+    assert events[:1] == ["gap"], f"unread gap not signalled first, events={events}"
+
+
+def test_contiguous_backlog_is_not_a_gap(stream, caplog):
+    client, key, consumer, _ = stream
+    _trim(client, key, consumer, pending=False)
+    info = client.xinfo_stream(key)
+    client.xgroup_setid(
+        key,
+        consumer.group_name,
+        info["first-entry"][0],
+        entries_read=info["entries-added"] - info["length"] + 1,
     )
+    assert _observe(stream, caplog) == ["delivery:s"]
+
+
+def _observe(stream, caplog):
+    client, key, consumer, delivered = stream
+    assert not consumer._durable_registry_loaded
+    events = []
+    receive = consumer.callback
+
+    def note(*raised):
+        texts = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+        texts += client.smembers(consumer._quarantine_key)
+        texts += raised
+        if "gap" not in events and any(key in t for t in texts):
+            events.append("gap")
+
+    def observe(message):
+        note()
+        events.append(f"delivery:{message.id}")
+        receive(message)
+
+    consumer.configure_callbacks(
+        on_message_callback=observe,
+        channel_provider=lambda: [key],
+        pending_replay_callback=observe,
+    )
+    try:
+        _consume(consumer)
+    except Exception as error:
+        note(str(error))
+    else:
+        note()
+    return events
 
 
 def test_first_subscription_at_tail(stream):
