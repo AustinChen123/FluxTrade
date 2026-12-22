@@ -90,8 +90,6 @@ class YahooFinanceDataSource(IDataSource):
     ):
         self._ticker = ticker
         self._product_id = product_id
-        self._timeframe = timeframe
-        self._df: pd.DataFrame | None = None
 
     def _download(self, timeframe: str, start_ms: int, end_ms: int) -> pd.DataFrame:
         """Download data from Yahoo Finance, with lazy import."""

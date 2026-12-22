@@ -17,7 +17,6 @@ from .publication import _canonical
 MAX_DECISION_BATCH_PARTICIPANTS = 256
 MAX_DECISION_BATCH_BYTES = 1024 * 1024
 MAX_DECISION_BATCH_NODES = 65536
-MAX_DECISION_BATCH_DEPTH = 16
 
 
 def _batch_bytes(value: dict[str, Any]) -> bytes:

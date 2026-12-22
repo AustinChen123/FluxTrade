@@ -214,11 +214,6 @@ export function SpiderOrdersPanel({ strategyId, locale, t, onClose }: SpiderOrde
       const page = decodeSpiderTradesPage(value, strategyId, orderId, parent.view_version);
       if (!responseMatchesQuery(page, filters, range, offset)) throw new Error("invalid_response");
       if (requestId !== tradesSequence.current) return;
-      if (page.view_version !== parent.view_version) {
-        invalidateView();
-        setProblem({ kind: "changed", code: "spider_order_view_changed" });
-        return;
-      }
       setSelectedOrderId(orderId);
       setTradesPage(page);
       setStale(false);

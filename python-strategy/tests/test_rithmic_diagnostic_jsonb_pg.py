@@ -1,65 +1,60 @@
-"""Cross-language Rithmic diagnostic persistence against disposable PostgreSQL."""
+"""Offline Rithmic diagnostics and PostgreSQL JSONB persistence."""
 
 from __future__ import annotations
 
-import os
+import json
 import logging
 import threading
 import time
-from uuid import uuid4
 
 import pytest
-from sqlalchemy import create_engine, text
-from sqlalchemy.orm import sessionmaker
+from sqlalchemy import text
 
-from tests.test_rithmic_diagnostic_pg_support import (
-    NoopAdapter,
-    create_diagnostic_schema,
-    postgres_url,
-)
-
+from tests import test_rithmic_diagnostic_pg_support as support
+from src.core.safe_diagnostics import diagnostic_from_exception
 from src.core.adapters.rithmic_runtime_recovery import RithmicRuntimeRecoveryService
 from src.core.adapters.rithmic_ledger_recovery import RithmicLedgerRecoveryService
 from src.core.adapters.rithmic_order_event_stream import RithmicOrderEventStreamService
 
-pytestmark = pytest.mark.skipif(
-    os.getenv("FLUXTRADE_RUN_POSTGRES_MIGRATION_TESTS") != "1",
-    reason="set FLUXTRADE_RUN_POSTGRES_MIGRATION_TESTS=1 to use disposable PostgreSQL",
-)
+pytestmark = support.pytestmark
+
+if support.PG_ENABLED:
+    migrated_pg = support.migrated_pg
+    diagnostic_pg = support.diagnostic_pg
 
 
-def test_rust_binding_diagnostic_is_committed_as_postgres_jsonb() -> None:
+def test_rust_binding_profile_lease_diagnostic() -> None:
     import fluxtrade_core
 
+    if not hasattr(fluxtrade_core, "shutdown_rithmic_capture"):
+        pytest.skip("requires fluxtrade_core built with the rithmic feature")
+    snapshot = getattr(fluxtrade_core, "rithmic_ledger_snapshot")
+    with pytest.raises(RuntimeError) as caught:
+        snapshot("", None)
+    diagnostic = diagnostic_from_exception(caught.value)
+    assert diagnostic is not None
+    assert diagnostic.as_dict()["source_stage"] == "profile_lease"
+    assert diagnostic.as_dict()["stable_error_code"] == "profile_lease_failed"
+
+
+def test_diagnostic_jsonb_recovers_after_rejected_insert(diagnostic_pg: support.MigratedPG) -> None:
     from src.core.ops_diagnostic_dispatcher import OpsDiagnosticDispatcher
-    from src.core.safe_diagnostics import diagnostic_from_exception
 
-    url = postgres_url()
-    admin_engine = create_engine(url, pool_pre_ping=True, connect_args={"connect_timeout": 3})
-    schema = f"f4diag_{uuid4().hex}"
-    worker_engine = None
+    engine, factory = diagnostic_pg
+    profile_error = RuntimeError("offline profile lease failure")
+    profile_envelope = {
+        "schema_version": 1,
+        "source_stage": "profile_lease",
+        "stable_error_code": "profile_lease_failed",
+        "retryable": False,
+    }
+    setattr(profile_error, "safe_diagnostic", profile_envelope)
+    diagnostic = diagnostic_from_exception(profile_error)
+    assert diagnostic is not None
+    dispatcher = OpsDiagnosticDispatcher(
+        session_factory=factory, health_interval_seconds=60
+    )
     try:
-        create_diagnostic_schema(admin_engine, schema)
-        worker_engine = create_engine(
-            url,
-            pool_pre_ping=True,
-            connect_args={
-                "connect_timeout": 3,
-                "options": f"-csearch_path={schema}",
-            },
-        )
-        rithmic_ledger_snapshot = getattr(fluxtrade_core, "rithmic_ledger_snapshot")
-        with pytest.raises(RuntimeError) as caught:
-            rithmic_ledger_snapshot("", None)
-        diagnostic = diagnostic_from_exception(caught.value)
-        assert diagnostic is not None
-        assert diagnostic.as_dict()["source_stage"] == "profile_lease"
-        assert diagnostic.as_dict()["stable_error_code"] == "profile_lease_failed"
-
-        factory = sessionmaker(bind=worker_engine, expire_on_commit=False)
-        dispatcher = OpsDiagnosticDispatcher(
-            session_factory=factory, health_interval_seconds=60
-        )
         numeric_error = RuntimeError("numeric projection")
         numeric_tuple = {
             "schema_version": 1,
@@ -121,16 +116,13 @@ def test_rust_binding_diagnostic_is_committed_as_postgres_jsonb() -> None:
         setattr(missing_quantity_error, "safe_diagnostic", missing_quantity_tuple)
         missing_quantity = diagnostic_from_exception(missing_quantity_error)
         recovery_error = RuntimeError("terminal recovery projection")
-        setattr(
-            recovery_error,
-            "safe_diagnostic",
-            {
-                "schema_version": 1,
-                "source_stage": "order_snapshot",
-                "stable_error_code": "order_snapshot_failed",
-                "retryable": True,
-            },
-        )
+        recovery_envelope = {
+            "schema_version": 1,
+            "source_stage": "order_snapshot",
+            "stable_error_code": "order_snapshot_failed",
+            "retryable": True,
+        }
+        setattr(recovery_error, "safe_diagnostic", recovery_envelope)
         recovery = diagnostic_from_exception(recovery_error)
         assert numeric is not None and quantity is not None
         assert missing_quantity is not None and zero_quantity is not None
@@ -159,7 +151,7 @@ def test_rust_binding_diagnostic_is_committed_as_postgres_jsonb() -> None:
             raise recovery_error
 
         recovery_service = RithmicRuntimeRecoveryService(
-            adapter=NoopAdapter(),
+            adapter=support.NoopAdapter(),
             profile="profile",
             account_id="ACCOUNT_SENTINEL",
             halt_for_reconcile=lambda **_kwargs: True,
@@ -176,17 +168,14 @@ def test_rust_binding_diagnostic_is_committed_as_postgres_jsonb() -> None:
         )
         assert recovery_service.run_once() is False
         terminal_error = RuntimeError("terminal stream failure with ACCOUNT_SECRET")
-        setattr(
-            terminal_error,
-            "safe_diagnostic",
-            {
-                "schema_version": 1,
-                "source_stage": "order_event",
-                "stable_error_code": "rithmic_order_event_failed",
-                "safe_cause": "unclassified",
-                "retryable": False,
-            },
-        )
+        terminal_envelope = {
+            "schema_version": 1,
+            "source_stage": "order_event",
+            "stable_error_code": "rithmic_order_event_failed",
+            "safe_cause": "unclassified",
+            "retryable": False,
+        }
+        setattr(terminal_error, "safe_diagnostic", terminal_envelope)
 
         class TerminalAdapter:
             def start_order_event_stream(self) -> None:
@@ -249,51 +238,60 @@ def test_rust_binding_diagnostic_is_committed_as_postgres_jsonb() -> None:
             and time.monotonic() < deadline
         ):
             time.sleep(0.01)
-        dispatcher.stop()
-        assert dispatcher.counters["accepted"] == 9
-        assert dispatcher.counters["committed"] == 8
-        assert dispatcher.counters["dropped"] == 1
-
-        with admin_engine.connect() as connection:
-            rows = connection.execute(
-                text(
-                    f'SELECT event_type, event_subtype, payload, '
-                    f'jsonb_typeof(payload) FROM "{schema}".system_events ORDER BY id'
-                )
-            ).all()
-        assert len(rows) == 8
-        for row, expected in zip(
-            rows,
-            (
-                diagnostic,
-                numeric,
-                quantity,
-                missing_quantity,
-                zero_quantity,
-                recovery,
-                terminal_diagnostic,
-                startup_diagnostic,
-            ),
-            strict=True,
-        ):
-            assert row.event_type == "ops"
-            assert row.event_subtype == "rithmic_diagnostic"
-            assert row.jsonb_typeof == "object"
-            assert row.payload == {"safe_diagnostic": expected.as_dict()}
-        assert rows[1].payload["safe_diagnostic"] == numeric_tuple
-        assert rows[2].payload["safe_diagnostic"] == quantity_tuple
-        assert rows[2].payload["safe_diagnostic"]["raw_bits"] == 4_294_967_294
-        assert rows[3].payload["safe_diagnostic"] == missing_quantity_tuple
-        assert "raw_bits" not in rows[3].payload["safe_diagnostic"]
-        assert rows[4].payload["safe_diagnostic"] == zero_quantity_tuple
-        assert rows[5].payload["safe_diagnostic"]["source_stage"] == "order_snapshot"
-        assert rows[6].payload == {"safe_diagnostic": terminal_diagnostic.as_dict()}
-        assert rows[7].payload == {
-            "safe_diagnostic": startup_envelope
-        }
     finally:
-        if worker_engine is not None:
-            worker_engine.dispose()
-        with admin_engine.begin() as connection:
-            connection.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
-        admin_engine.dispose()
+        dispatcher.stop()
+    assert dispatcher.counters["accepted"] == 9
+    assert dispatcher.counters["committed"] == 8
+    assert dispatcher.counters["dropped"] == 1
+
+    with engine.connect() as connection:
+        rows = connection.execute(
+            text(
+                'SELECT event_type, event_subtype, payload, '
+                'jsonb_typeof(payload) FROM system_events ORDER BY id'
+            )
+        ).all()
+    assert len(rows) == 8
+    for row, expected, envelope in zip(
+        rows,
+        (
+            diagnostic,
+            numeric,
+            quantity,
+            missing_quantity,
+            zero_quantity,
+            recovery,
+            terminal_diagnostic,
+            startup_diagnostic,
+        ),
+        (
+            profile_envelope,
+            numeric_tuple,
+            quantity_tuple,
+            missing_quantity_tuple,
+            zero_quantity_tuple,
+            recovery_envelope,
+            terminal_envelope,
+            startup_envelope,
+        ),
+        strict=True,
+    ):
+        assert row.event_type == "ops"
+        assert row.event_subtype == "rithmic_diagnostic"
+        assert row.jsonb_typeof == "object"
+        assert json.dumps(row.payload, sort_keys=True) == json.dumps(
+            {"safe_diagnostic": envelope}, sort_keys=True
+        )
+        assert row.payload == {"safe_diagnostic": expected.as_dict()}
+    assert rows[0].payload == {"safe_diagnostic": profile_envelope}
+    assert rows[1].payload["safe_diagnostic"] == numeric_tuple
+    assert rows[2].payload["safe_diagnostic"] == quantity_tuple
+    assert rows[2].payload["safe_diagnostic"]["raw_bits"] == 4_294_967_294
+    assert rows[3].payload["safe_diagnostic"] == missing_quantity_tuple
+    assert "raw_bits" not in rows[3].payload["safe_diagnostic"]
+    assert rows[4].payload["safe_diagnostic"] == zero_quantity_tuple
+    assert rows[5].payload["safe_diagnostic"]["source_stage"] == "order_snapshot"
+    assert rows[6].payload == {"safe_diagnostic": terminal_diagnostic.as_dict()}
+    assert rows[7].payload == {
+        "safe_diagnostic": startup_envelope
+    }

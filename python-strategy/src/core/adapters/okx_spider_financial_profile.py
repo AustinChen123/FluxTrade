@@ -19,7 +19,6 @@ from src.core.adapters.okx_spider_transport import _decode_batch_request
 from src.core.backtest.spider_run_artifacts import canonical_bytes, decode_canonical
 
 _DOMAIN = "OKX_SPIDER_FINANCIAL_PROFILE_V1"
-_MAX_FINANCIAL_AGE_MS = 10_000
 _MAX_FEE_AGE_MS = 60_000
 _UNAVAILABLE = {"CAPTURE_FAILED", "BUDGET_EXHAUSTED"}
 _RECORD_KEYS = {"endpoint", "params", "received_at_ms", "response"}

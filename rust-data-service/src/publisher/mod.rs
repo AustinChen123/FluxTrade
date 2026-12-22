@@ -871,3 +871,8 @@ mod tests {
         assert!(!error.to_string().contains("publisher-payload-sentinel"));
     }
 }
+#[cfg(test)]
+mod a2_key;
+
+#[cfg(all(test, feature = "a2-services"))]
+mod a2_account;

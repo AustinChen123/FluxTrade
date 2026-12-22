@@ -7413,14 +7413,6 @@ class SpiderRuntimeOwner:
                 return None
         return outcomes
 
-    def _independent_result(
-        self, scope: RuntimeScopeKey, operation_id: str
-    ) -> CommandResult:
-        readback = self.readback(scope, operation_id)
-        if readback is None:
-            return self._result(scope, "UNKNOWN", operation_id, "SPIDER_INSTALL_READBACK_UNKNOWN")
-        return self._result(scope, "ACCEPTED", operation_id, "PROVIDER_PROFILE_UNAVAILABLE", readback)
-
     @staticmethod
     def _result(
         scope: RuntimeScopeKey,

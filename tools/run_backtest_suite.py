@@ -92,7 +92,7 @@ def run_suite(args):
         sys.exit(1)
 
     if not start_ts or not end_ts:
-        print(f"No data found for {product_id}. Run fetch_real_data.py first.")
+        print(f"No data found for {product_id}.")
         sys.exit(1)
 
     start_dt = datetime.fromtimestamp(start_ts / 1000, tz=timezone.utc)

@@ -74,6 +74,8 @@ pub async fn run_backfill(
 
     // 4. Setup Downloader
     let client = Client::new();
+    #[cfg(all(test, feature = "a2-services"))]
+    let client = a2_family::CLIENT.try_with(Clone::clone).unwrap_or(client);
     let downloader: Arc<dyn HistoricalDownloader + Send + Sync> =
         match exchange.to_lowercase().as_str() {
             "binance" => Arc::new(BinanceDownloader::new(client)),
@@ -85,6 +87,8 @@ pub async fn run_backfill(
 
     // 5. Hybrid Logic: Determine S3 vs REST
     let now = Utc::now();
+    #[cfg(all(test, feature = "a2-services"))]
+    let now = a2_grid::NOW.try_with(|t| *t).unwrap_or(now);
     let first_day_current_month = NaiveDate::from_ymd_opt(now.year(), now.month(), 1)
         .ok_or_else(|| anyhow!("Invalid current month date"))?;
     let s3_boundary_ts = Utc
@@ -420,6 +424,8 @@ fn parse_date(date_str: &str) -> Result<DateTime<Utc>> {
 }
 
 struct BinanceDownloader {
+    #[cfg(all(test, feature = "a2-services"))]
+    port: Option<u16>,
     client: Client,
     base_url: String,
 }
@@ -428,6 +434,8 @@ impl BinanceDownloader {
     fn new(client: Client) -> Self {
         Self {
             client,
+            #[cfg(all(test, feature = "a2-services"))]
+            port: a2_family::PORT.try_with(|port| *port).ok(),
             base_url: "https://fapi.binance.com".to_string(),
         }
     }
@@ -448,6 +456,8 @@ impl HistoricalDownloader for BinanceDownloader {
         let symbol = symbol_part.replace("-PERP", "");
 
         let url = format!("{}/fapi/v1/klines", self.base_url);
+        #[cfg(all(test, feature = "a2-services"))]
+        let url = a2_family::local_url(url, self.port);
 
         let params = [
             ("symbol", symbol.as_str()),
@@ -509,6 +519,8 @@ impl HistoricalDownloader for BinanceDownloader {
             month = month
         );
 
+        #[cfg(all(test, feature = "a2-services"))]
+        let url = a2_family::local_url(url, self.port);
         info!("Fetching S3 Archive: {}", url);
 
         let resp = self.client.get(&url).send().await?;
@@ -682,3 +694,14 @@ async fn ensure_product_exists(
     info!("Product verified/registered: {}", product_id);
     Ok(())
 }
+
+#[cfg(all(test, feature = "a2-services"))]
+mod a2_db;
+#[cfg(all(test, feature = "a2-services"))]
+mod a2_family;
+#[cfg(all(test, feature = "a2-services"))]
+mod a2_grid;
+#[cfg(all(test, feature = "a2-services"))]
+mod a2_observed;
+#[cfg(all(test, feature = "a2-services"))]
+mod a2_product;
