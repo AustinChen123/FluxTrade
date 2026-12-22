@@ -11,7 +11,7 @@ from src.core.execution import ExecutionEngine
 from src.core.generic_order_event_stream import GenericOrderEventStream
 from src.core.interfaces.exchange import ExchangeOrderEvent
 from src.core.models import OrderSide, OrderStatus
-from tests.conftest import MockClock, MockExchangeAdapter, MockOrderRepository
+from conftest import MockClock, MockExchangeAdapter, MockOrderRepository
 from tests.test_ops_safety import PRODUCT_ID, _make_null_db_session_factory, _make_order
 
 FIRST = Decimal("1.25")

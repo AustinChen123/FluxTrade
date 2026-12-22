@@ -7,7 +7,7 @@ import pytest
 from src.core.execution import ExecutionEngine
 from src.core.interfaces.exchange import ExchangeOrderEvent
 from src.core.models import OrderSide, OrderStatus, SignalType
-from tests.conftest import MockClock, MockExchangeAdapter, MockOrderRepository
+from conftest import MockClock, MockExchangeAdapter, MockOrderRepository
 from tests.test_ops_safety import (
     PRODUCT_ID,
     STRATEGY_ID,
