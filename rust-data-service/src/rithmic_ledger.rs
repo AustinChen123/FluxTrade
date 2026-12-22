@@ -11,8 +11,31 @@ mod capture;
 #[path = "connector/rithmic/ledger.rs"]
 pub(crate) mod ledger;
 
+#[path = "connector/rithmic/login_ledger.rs"]
+pub(crate) mod login_ledger;
+
+#[path = "connector/rithmic/session_registry.rs"]
+#[allow(dead_code)] // R1b-2 wires reservations into the shared connect path.
+pub(crate) mod session_registry;
+
 #[path = "connector/rithmic/ledger_runtime.rs"]
 pub(crate) mod ledger_runtime;
+
+#[cfg(test)]
+#[path = "connector/rithmic/history.rs"]
+mod history;
+
+#[cfg(test)]
+#[path = "connector/rithmic/history_runtime.rs"]
+pub(crate) mod history_runtime;
+
+#[cfg(test)]
+#[path = "connector/rithmic/front_month.rs"]
+mod front_month;
+
+#[cfg(test)]
+#[path = "connector/rithmic/front_month_runtime.rs"]
+pub(crate) mod front_month_runtime;
 
 #[allow(dead_code)]
 pub(crate) fn initialize_capture_owner() {
@@ -56,6 +79,10 @@ pub(crate) mod market;
 
 #[path = "connector/rithmic/profile_lock.rs"]
 pub(crate) mod profile_lock;
+
+#[path = "connector/rithmic/logout_finisher.rs"]
+#[allow(dead_code)]
+pub(crate) mod logout_finisher;
 
 #[allow(dead_code, clippy::enum_variant_names, clippy::tabs_in_doc_comments)]
 pub(crate) mod protocol {

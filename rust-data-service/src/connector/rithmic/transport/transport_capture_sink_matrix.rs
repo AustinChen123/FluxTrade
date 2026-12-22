@@ -11,6 +11,7 @@ use tokio::time::Instant;
 
 #[tokio::test]
 async fn real_loopback_socket_to_owner_jsonl_matrix_covers_both_directions() {
+    let _guard = crate::process_guard::flock();
     // Both the cdylib and service binary include this private transport module.
     // Keep one unique execution of each socket/writer cell under cargo test.
     if env!("CARGO_CRATE_NAME") != "fluxtrade_core" {

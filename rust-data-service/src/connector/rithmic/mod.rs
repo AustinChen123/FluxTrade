@@ -21,8 +21,17 @@ mod history;
 
 pub(crate) mod history_runtime;
 
+#[cfg(test)]
+#[path = "last_trade_snapshot.rs"]
+pub(crate) mod last_trade_snapshot;
+
 #[allow(dead_code)]
 mod ledger;
+
+mod login_ledger;
+
+#[allow(dead_code)] // R1b-2 wires reservations into the shared connect path.
+mod session_registry;
 
 pub(crate) mod ledger_runtime;
 
@@ -46,6 +55,9 @@ mod order_session;
 pub(crate) mod order_runtime;
 
 mod profile_lock;
+
+#[allow(dead_code)] // first production caller: R2g2
+pub(crate) mod logout_finisher;
 
 pub(crate) mod live;
 

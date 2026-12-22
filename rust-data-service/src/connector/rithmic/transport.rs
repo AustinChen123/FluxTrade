@@ -10,7 +10,11 @@ use chrono::{DateTime, Datelike, Duration as ChronoDuration, TimeZone, Timelike,
 use futures_util::{SinkExt, StreamExt};
 use std::error::Error;
 use std::future::Future;
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use std::time::Duration;
 use tokio::net::TcpStream;
 use tokio::time::{sleep_until, timeout, Instant};
@@ -19,12 +23,47 @@ use tokio_tungstenite::{
 };
 use tracing::{info, warn};
 
+// Owner 2026-11-29: measured 0.51 s logout+close round trip + 1.4 s for three TCP retransmits; under docker's 10 s stop grace.
+pub(crate) const LOGOUT_BUDGET: Duration = Duration::from_secs(2);
+
 type RithmicSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 #[cfg(test)]
 pub(crate) use super::capture::{
     test_owner_writer, Direction as CaptureDirection, TestWriterState,
 };
-pub(crate) type MaintenanceGuard = Arc<dyn Fn() -> bool + Send + Sync>;
+#[derive(Clone)]
+pub(crate) struct MaintenanceGuard(Arc<dyn Fn() -> bool + Send + Sync>);
+
+impl MaintenanceGuard {
+    pub(crate) fn is_active(&self) -> bool {
+        (self.0)()
+    }
+}
+
+impl AsRef<dyn Fn() -> bool + Send + Sync + 'static> for MaintenanceGuard {
+    fn as_ref(&self) -> &(dyn Fn() -> bool + Send + Sync + 'static) {
+        &*self.0
+    }
+}
+
+pub(crate) fn maintenance_guard_from_clock<N>(clock: N) -> MaintenanceGuard
+where
+    N: Fn() -> DateTime<Utc> + Send + Sync + 'static,
+{
+    MaintenanceGuard(Arc::new(move || maintenance_active(clock())))
+}
+
+pub(crate) fn maintenance_guard() -> MaintenanceGuard {
+    maintenance_guard_from_clock(production_now)
+}
+
+#[cfg(test)]
+pub(crate) fn test_maintenance_guard_from_bool<F>(active: F) -> MaintenanceGuard
+where
+    F: Fn() -> bool + Send + Sync + 'static,
+{
+    MaintenanceGuard(Arc::new(active))
+}
 const MAINTENANCE_POLL_DELAY: Duration = Duration::from_secs(15 * 60);
 const POST_MAINTENANCE_VERIFICATION_ATTEMPTS: u8 = 3;
 const DAILY_MAINTENANCE_START_MINUTE: u32 = 17 * 60 + 15;
@@ -152,10 +191,29 @@ pub(crate) fn mark_test_stable_connection(error: anyhow::Error) -> anyhow::Error
 }
 
 pub(crate) fn maintenance_retry_delay(now: DateTime<Utc>) -> Option<Duration> {
-    maintenance_active(now).then_some(MAINTENANCE_POLL_DELAY)
+    if !maintenance_active(now) {
+        return None;
+    }
+    let horizon = now + ChronoDuration::minutes(15);
+    let next_second = now.timestamp().checked_add(1).expect("timestamp in range");
+    let mut instant = Utc
+        .timestamp_opt(next_second, 0)
+        .single()
+        .expect("timestamp in range");
+    while instant <= horizon {
+        if !maintenance_active(instant) {
+            return Some((instant - now).to_std().unwrap_or(Duration::from_secs(1)));
+        }
+        instant += ChronoDuration::seconds(1);
+    }
+    Some(MAINTENANCE_POLL_DELAY)
 }
 
 pub(crate) fn maintenance_active(now: DateTime<Utc>) -> bool {
+    !cme_equity_open(now) || rithmic_maintenance(now)
+}
+
+fn rithmic_maintenance(now: DateTime<Utc>) -> bool {
     let eastern_offset_hours = if eastern_daylight_saving_active(now) {
         -4
     } else {
@@ -171,6 +229,87 @@ pub(crate) fn maintenance_active(now: DateTime<Utc>) -> bool {
         Weekday::Sat => true,
         Weekday::Sun => minute_of_day < SUNDAY_VERIFICATION_START_MINUTE,
     }
+}
+
+// Source: pandas_market_calendars 5.4.0 CME_Equity. Extend before 2028-12.
+fn cme_equity_open(now: DateTime<Utc>) -> bool {
+    let eastern_offset_hours = if eastern_daylight_saving_active(now) {
+        -4
+    } else {
+        -5
+    };
+    let eastern = now + ChronoDuration::hours(eastern_offset_hours);
+    let local_date = eastern.date_naive();
+    let minute = eastern.hour() * 60 + eastern.minute();
+    let trade_date = if minute >= 18 * 60 {
+        local_date + ChronoDuration::days(1)
+    } else {
+        local_date
+    };
+    let first_trade_date = chrono::NaiveDate::from_ymd_opt(2026, 1, 2).unwrap();
+    let last_trade_date = chrono::NaiveDate::from_ymd_opt(2028, 12, 29).unwrap();
+    if trade_date < first_trade_date || trade_date > last_trade_date {
+        if should_emit_horizon_warning(&HORIZON_WARNING_EMITTED) {
+            tracing::warn!(table_end = %last_trade_date, "CME equity calendar horizon closed; extend before table end");
+        }
+        return false;
+    }
+    if !matches!(
+        trade_date.weekday(),
+        Weekday::Mon | Weekday::Tue | Weekday::Wed | Weekday::Thu | Weekday::Fri
+    ) {
+        return false;
+    }
+    let date = trade_date.format("%Y-%m-%d").to_string();
+    if matches!(
+        date.as_str(),
+        "2026-01-01" | "2026-12-25" | "2027-01-01" | "2027-12-24" | "2028-12-25"
+    ) {
+        return false;
+    }
+    let close_minute = match date.as_str() {
+        "2026-01-19" | "2026-02-16" | "2026-05-25" | "2026-06-19" | "2026-07-03" | "2026-09-07"
+        | "2026-11-26" | "2026-11-27" | "2026-12-24" | "2027-01-18" | "2027-02-15"
+        | "2027-05-31" | "2027-06-18" | "2027-07-05" | "2027-09-06" | "2027-11-25"
+        | "2027-11-26" | "2028-01-17" | "2028-02-21" | "2028-05-29" | "2028-06-19"
+        | "2028-07-03" | "2028-07-04" | "2028-09-04" | "2028-11-23" | "2028-11-24" => 13 * 60,
+        "2026-04-03" | "2027-03-26" | "2028-04-14" => 9 * 60 + 15,
+        _ => 17 * 60,
+    };
+    if minute >= 18 * 60 {
+        true
+    } else if local_date == trade_date {
+        minute < close_minute
+    } else {
+        false
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_NOW: std::cell::Cell<DateTime<Utc>> = std::cell::Cell::new(Utc.with_ymd_and_hms(2026, 9, 21, 16, 0, 0).unwrap());
+}
+
+static HORIZON_WARNING_EMITTED: AtomicBool = AtomicBool::new(false);
+
+fn should_emit_horizon_warning(emitted: &AtomicBool) -> bool {
+    !emitted.swap(true, Ordering::Relaxed)
+}
+
+fn production_now() -> DateTime<Utc> {
+    #[cfg(test)]
+    {
+        return TEST_NOW.with(std::cell::Cell::get);
+    }
+    #[cfg(not(test))]
+    {
+        Utc::now()
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_now(now: DateTime<Utc>) {
+    TEST_NOW.with(|clock| clock.set(now));
 }
 
 fn eastern_daylight_saving_active(now: DateTime<Utc>) -> bool {
@@ -323,9 +462,11 @@ enum IncomingMessage {
     Closed,
 }
 
-pub(crate) struct RithmicConnection {
+pub(crate) struct ConnectionCore {
     socket: RithmicSocket,
     session: RithmicSession,
+    login_ledger: super::login_ledger::LoginGuard,
+    session_reservation: super::session_registry::Reservation,
     response_timeout: Duration,
     heartbeat_deadline: Instant,
     awaiting_heartbeat: bool,
@@ -334,6 +475,200 @@ pub(crate) struct RithmicConnection {
     capture: super::capture::CaptureHandle,
     #[cfg(test)]
     fail_next_send: bool,
+}
+
+/// A connection whose RequestLogout write was attempted; `finish` waits for ResponseLogout and closes.
+pub(crate) struct LoggingOut {
+    connection: ConnectionCore,
+    deadline: Instant,
+    sent: bool,
+}
+
+/// Only `send_logout` and `Drop` take the core out, and both consume the wrapper.
+pub(crate) struct RithmicConnection(Option<ConnectionCore>);
+
+impl std::ops::Deref for RithmicConnection {
+    type Target = ConnectionCore;
+    fn deref(&self) -> &ConnectionCore {
+        self.0
+            .as_ref()
+            .expect("Rithmic connection core is present until consumed")
+    }
+}
+
+impl std::ops::DerefMut for RithmicConnection {
+    fn deref_mut(&mut self) -> &mut ConnectionCore {
+        self.0
+            .as_mut()
+            .expect("Rithmic connection core is present until consumed")
+    }
+}
+
+/// Plan :407 (R2f): dropping a live connection decides the logout. The entry ends now, so the same
+/// profile can reconnect at once; RequestLogout and Close run on the finisher. Panicking, or no
+/// finisher built: nothing is sent and Reservation::drop keeps the residual.
+impl Drop for RithmicConnection {
+    fn drop(&mut self) {
+        let Some(mut core) = self.0.take() else {
+            return;
+        };
+        if std::thread::panicking() {
+            return;
+        }
+        let Some(finisher) = super::logout_finisher::started() else {
+            return;
+        };
+        core.session_reservation.end_provisionally();
+        finisher.spawn_tracked(async move {
+            core.send_logout(LOGOUT_BUDGET).await.finish().await;
+        });
+    }
+}
+
+impl RithmicConnection {
+    pub(crate) async fn close(self, budget: Duration) -> bool {
+        self.send_logout(budget).await.finish().await
+    }
+
+    pub(crate) async fn send_logout(mut self, budget: Duration) -> LoggingOut {
+        let core = self
+            .0
+            .take()
+            .expect("Rithmic connection core is present until consumed");
+        core.send_logout(budget).await
+    }
+}
+
+impl ConnectionCore {
+    /// R2h: sent from the live connection, so a failure or cancel after login_ok drops it into the Drop logout.
+    async fn send_initial_heartbeat(&mut self, frame: Vec<u8>) -> Result<()> {
+        ensure_provider_io_allowed(self.maintenance_active.as_ref())?;
+        #[cfg(test)]
+        super::login_ledger::wait_before_heartbeat_for_test().await;
+        send_binary(&mut self.socket, frame, self.response_timeout).await?;
+        self.heartbeat_deadline = deadline_after(self.response_timeout)?;
+        Ok(())
+    }
+
+    /// Q2=B: once RequestLogout is written the registry entry ends at once (residual until ResponseLogout).
+    async fn send_logout(mut self, budget: Duration) -> LoggingOut {
+        let budget = budget.min(LOGOUT_BUDGET);
+        let deadline = deadline_after(budget).unwrap_or_else(|_| Instant::now());
+        let mut sent = false;
+        if let Ok(frame) = self.session.begin_logout() {
+            let wait = deadline.saturating_duration_since(Instant::now());
+            match send_binary(&mut self.socket, frame, wait).await {
+                Ok(()) => {
+                    self.login_ledger.logout("logout_sent", None);
+                    self.session_reservation.end_provisionally();
+                    sent = true;
+                }
+                Err(_) => self
+                    .login_ledger
+                    .logout("logout_failed", Some("write_failed")),
+            }
+        }
+        LoggingOut {
+            connection: self,
+            deadline,
+            sent,
+        }
+    }
+}
+
+impl LoggingOut {
+    pub(crate) async fn finish(self) -> bool {
+        let LoggingOut {
+            connection: mut this,
+            deadline,
+            sent,
+        } = self;
+        let remaining = || deadline.saturating_duration_since(Instant::now());
+        let mut logged_out = false;
+
+        if sent {
+            loop {
+                let wait = remaining();
+                if wait.is_zero() {
+                    this.login_ledger.logout("logout_timeout", None);
+                    break;
+                }
+                match timeout(wait, this.socket.next()).await {
+                    Ok(Some(Ok(message))) => match classify_message(message) {
+                        Ok(IncomingMessage::Payload(payload))
+                            if matches!(codec::template_id(&payload), Ok(13)) =>
+                        {
+                            match this.session.accept_logout(&payload) {
+                                Ok(()) => {
+                                    this.session_reservation.mark_logged_out();
+                                    this.session_reservation.end_now();
+                                    this.login_ledger.logout("logout_ok", None);
+                                    logged_out = true;
+                                }
+                                Err(_) => {
+                                    this.login_ledger.logout("logout_failed", Some("rejected"));
+                                }
+                            }
+                            break;
+                        }
+                        Ok(IncomingMessage::Payload(_)) | Ok(IncomingMessage::Ignore) => {}
+                        Ok(IncomingMessage::ReplyPong(payload)) => {
+                            if await_write(
+                                this.socket.send(Message::Pong(payload.into())),
+                                remaining(),
+                                "Rithmic Pong write",
+                            )
+                            .await
+                            .is_err()
+                            {
+                                this.login_ledger
+                                    .logout("logout_failed", Some("receive_failed"));
+                                break;
+                            }
+                        }
+                        Ok(IncomingMessage::Closed) | Err(_) => {
+                            this.login_ledger
+                                .logout("logout_failed", Some("receive_failed"));
+                            break;
+                        }
+                    },
+                    Ok(None) | Ok(Some(Err(_))) => {
+                        this.login_ledger
+                            .logout("logout_failed", Some("receive_failed"));
+                        break;
+                    }
+                    Err(_) => {
+                        this.login_ledger.logout("logout_timeout", None);
+                        break;
+                    }
+                }
+            }
+        }
+
+        let wait = remaining();
+        let close_sent = await_write(
+            this.socket.send(Message::Close(Some(
+                tokio_tungstenite::tungstenite::protocol::CloseFrame {
+                    code:
+                        tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Normal,
+                    reason: "".into(),
+                },
+            ))),
+            wait,
+            "Rithmic close write",
+        )
+        .await
+        .is_ok();
+        if close_sent {
+            while !remaining().is_zero() {
+                match timeout(remaining(), this.socket.next()).await {
+                    Ok(Some(Ok(Message::Close(_)))) | Ok(None) | Ok(Some(Err(_))) | Err(_) => break,
+                    Ok(Some(Ok(_))) => continue,
+                }
+            }
+        }
+        logged_out
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -370,6 +705,7 @@ pub(crate) struct ReconnectRuntimeConfig<N> {
     policy: ReconnectPolicy,
     maintenance_now: N,
     maintenance_poll_delay: Duration,
+    stop: Option<tokio::sync::watch::Receiver<bool>>,
 }
 
 impl<N> ReconnectRuntimeConfig<N> {
@@ -383,11 +719,17 @@ impl<N> ReconnectRuntimeConfig<N> {
             policy,
             maintenance_now,
             maintenance_poll_delay: MAINTENANCE_POLL_DELAY,
+            stop: None,
         }
     }
 
+    pub(crate) fn with_stop(mut self, stop: tokio::sync::watch::Receiver<bool>) -> Self {
+        self.stop = Some(stop);
+        self
+    }
+
     #[cfg(test)]
-    fn with_maintenance_poll_delay(mut self, delay: Duration) -> Self {
+    pub(crate) fn with_maintenance_poll_delay(mut self, delay: Duration) -> Self {
         self.maintenance_poll_delay = delay;
         self
     }
@@ -449,6 +791,7 @@ where
         policy,
         maintenance_now,
         maintenance_poll_delay,
+        mut stop,
     } = runtime;
     let maintenance_now = Arc::new(maintenance_now);
     let mut backoffs = ReconnectBackoffs::new(policy);
@@ -456,18 +799,30 @@ where
     let mut stable_connection_observed = false;
 
     loop {
+        if stop_requested(&stop) {
+            return Ok(());
+        }
         if maintenance_active(maintenance_now()) {
             maintenance_recovery.observe_maintenance();
             info!(
                 delay_seconds = maintenance_poll_delay.as_secs_f64(),
                 "Rithmic maintenance active; provider connection suppressed"
             );
-            tokio::time::sleep(maintenance_poll_delay).await;
+            let delay = maintenance_retry_delay(maintenance_now())
+                .map_or(maintenance_poll_delay, |until_open| {
+                    until_open.min(maintenance_poll_delay)
+                });
+            info!(
+                delay_seconds = delay.as_secs_f64(),
+                "Rithmic maintenance retry scheduled"
+            );
+            if wait_for_stop(&mut stop, tokio::time::sleep(delay)).await {
+                return Ok(());
+            }
             continue;
         }
         let guard_clock = Arc::clone(&maintenance_now);
-        let connection_guard: MaintenanceGuard =
-            Arc::new(move || maintenance_active(guard_clock()));
+        let connection_guard = maintenance_guard_from_clock(move || guard_clock());
         let retry_cause = match connect_with_maintenance_guard(
             url,
             login.clone(),
@@ -477,18 +832,26 @@ where
         .await
         {
             Ok(mut connection) => {
-                let mut startup_pending = true;
-                let mut heartbeat_confirmations = 0_u32;
-                'connected: loop {
+                let outcome: Result<RetryCause> = async {
+                    let mut startup_pending = true;
+                    let mut heartbeat_confirmations = 0_u32;
+                    Ok('connected: loop {
+                    if stop_requested(&stop) {
+                        break 'connected RetryCause::Transport;
+                    }
                     if maintenance_active(maintenance_now()) {
                         info!("Rithmic maintenance started; closing active provider session");
                         break 'connected RetryCause::Maintenance;
                     }
                     match connection
-                        .next_event_guarded(|| maintenance_active(maintenance_now()))
+                        .next_event_guarded_with_stop(
+                            || maintenance_active(maintenance_now()),
+                            &mut stop,
+                        )
                         .await
                     {
-                        Ok(ConnectionEvent::HeartbeatConfirmed) => {
+                        Ok(None) => break 'connected RetryCause::Transport,
+                        Ok(Some(ConnectionEvent::HeartbeatConfirmed)) => {
                             heartbeat_confirmations = heartbeat_confirmations.saturating_add(1);
                             if startup_pending {
                                 if maintenance_active(maintenance_now()) {
@@ -497,6 +860,9 @@ where
                                 prepare_connection(ConnectionPreparation::Startup)
                                     .context("Rithmic startup preparation failed")?;
                                 for payload in &startup_payloads {
+                                    if stop_requested(&stop) {
+                                        break 'connected RetryCause::Transport;
+                                    }
                                     if maintenance_active(maintenance_now()) {
                                         break 'connected RetryCause::Maintenance;
                                     }
@@ -520,7 +886,7 @@ where
                                 backoffs.connection_stable();
                             }
                         }
-                        Ok(ConnectionEvent::Payload(payload)) => {
+                        Ok(Some(ConnectionEvent::Payload(payload))) => {
                             match handle_payload_with_diagnostics(payload, &mut handle_payload) {
                                 Ok(outcome) => observe_payload_outcome(
                                     outcome,
@@ -555,7 +921,15 @@ where
                             }
                         }
                     }
+                    })
                 }
+                .await;
+                connection.close(LOGOUT_BUDGET).await;
+                let retry_cause = outcome?;
+                if stop_requested(&stop) {
+                    return Ok(());
+                }
+                retry_cause
             }
             Err(_error) if maintenance_active(maintenance_now()) => RetryCause::Maintenance,
             Err(error) => match classify_connection_error(
@@ -575,7 +949,6 @@ where
                 .context("Rithmic maintenance preparation failed")?;
             continue;
         }
-
         let delay = backoffs.next_delay(retry_cause);
         prepare_connection(ConnectionPreparation::Retry)
             .context("Rithmic retry preparation failed")?;
@@ -586,10 +959,14 @@ where
                 provider_io = "quiescent",
                 "Rithmic post-maintenance verification exhausted; provider I/O quiescent until service restart"
             );
-            std::future::pending::<()>().await;
+            if wait_for_stop(&mut stop, std::future::pending::<()>()).await {
+                return Ok(());
+            }
             unreachable!("pending maintenance recovery unexpectedly completed");
         }
-        tokio::time::sleep(delay).await;
+        if wait_for_stop(&mut stop, tokio::time::sleep(delay)).await {
+            return Ok(());
+        }
     }
 }
 
@@ -632,6 +1009,36 @@ where
 enum RetryCause {
     Transport,
     Maintenance,
+}
+
+fn stop_requested(stop: &Option<tokio::sync::watch::Receiver<bool>>) -> bool {
+    stop.as_ref()
+        .is_some_and(|receiver| *receiver.borrow() || receiver.has_changed().is_err())
+}
+
+async fn wait_for_stop<F: std::future::Future>(
+    stop: &mut Option<tokio::sync::watch::Receiver<bool>>,
+    future: F,
+) -> bool {
+    let Some(receiver) = stop.as_mut() else {
+        future.await;
+        return false;
+    };
+    if *receiver.borrow() {
+        return true;
+    }
+    tokio::select! {
+        _ = future => false,
+        _ = receiver.wait_for(|stopped| *stopped) => true,
+    }
+}
+
+pub(super) async fn stop_changed(stop: &mut Option<tokio::sync::watch::Receiver<bool>>) {
+    if let Some(receiver) = stop.as_mut() {
+        let _ = receiver.wait_for(|stopped| *stopped).await;
+    } else {
+        std::future::pending::<()>().await;
+    }
 }
 
 struct ReconnectBackoffs {
@@ -690,7 +1097,7 @@ pub(crate) async fn connect(
     login: LoginParameters,
     response_timeout: Duration,
 ) -> Result<RithmicConnection> {
-    connect_with_maintenance_guard(url, login, response_timeout, Arc::new(|| false)).await
+    connect_with_maintenance_guard(url, login, response_timeout, maintenance_guard()).await
 }
 
 pub(crate) async fn connect_with_maintenance_guard(
@@ -721,7 +1128,7 @@ pub(crate) async fn connect_with_capture(
         url,
         login,
         response_timeout,
-        Arc::new(|| false),
+        maintenance_guard(),
         capture,
     )
     .await
@@ -734,19 +1141,40 @@ pub(super) async fn connect_with_maintenance_guard_and_capture(
     maintenance_active: MaintenanceGuard,
     capture: super::capture::CaptureHandle,
 ) -> Result<RithmicConnection> {
+    let plant = login.plant_label();
+    let reservation_target = login.session_registry().map(|(dir, profile)| {
+        use super::session_registry::SessionKey;
+        (
+            PathBuf::from(dir),
+            SessionKey {
+                user: login.user().to_owned(),
+                system: login.system_name().to_owned(),
+                plant: plant.to_owned(),
+                profile: profile.to_owned(),
+            },
+        )
+    });
     let mut session = RithmicSession::new(login);
 
     ensure_provider_io_allowed(maintenance_active.as_ref())
         .map_err(|error| mark_connect_phase(error, ConnectPhase::DiscoveryWebsocket))?;
+    let mut session_reservation = session_reservation_target(reservation_target)?;
+    ensure_provider_io_allowed(maintenance_active.as_ref())
+        .map_err(|error| mark_connect_phase(error, ConnectPhase::DiscoveryWebsocket))?;
     let (mut discovery, _) = match timeout(response_timeout, connect_async(url)).await {
-        Ok(Ok(connection)) => connection,
+        Ok(Ok(connection)) => {
+            super::login_ledger::socket(plant, "system_info", Ok(()));
+            connection
+        }
         Ok(Err(error)) => {
+            super::login_ledger::socket(plant, "system_info", Err("websocket_connect_failed"));
             return Err(mark_connect_phase(
                 mark_retryable_transport(error.into()),
                 ConnectPhase::DiscoveryWebsocket,
             ));
         }
         Err(error) => {
+            super::login_ledger::socket(plant, "system_info", Err("websocket_connect_timeout"));
             return Err(mark_connect_phase(
                 mark_retryable_transport(
                     anyhow::Error::new(error).context("Rithmic system-info connection timed out"),
@@ -781,14 +1209,19 @@ pub(super) async fn connect_with_maintenance_guard_and_capture(
     ensure_provider_io_allowed(maintenance_active.as_ref())
         .map_err(|error| mark_connect_phase(error, ConnectPhase::LoginWebsocket))?;
     let (mut socket, _) = match timeout(response_timeout, connect_async(url)).await {
-        Ok(Ok(connection)) => connection,
+        Ok(Ok(connection)) => {
+            super::login_ledger::socket(plant, "login", Ok(()));
+            connection
+        }
         Ok(Err(error)) => {
+            super::login_ledger::socket(plant, "login", Err("websocket_connect_failed"));
             return Err(mark_connect_phase(
                 mark_retryable_transport(error.into()),
                 ConnectPhase::LoginWebsocket,
             ));
         }
         Err(error) => {
+            super::login_ledger::socket(plant, "login", Err("websocket_connect_timeout"));
             return Err(mark_connect_phase(
                 mark_retryable_transport(
                     anyhow::Error::new(error).context("Rithmic login connection timed out"),
@@ -797,39 +1230,84 @@ pub(super) async fn connect_with_maintenance_guard_and_capture(
             ));
         }
     };
+    let mut login_ledger = super::login_ledger::LoginGuard::new(plant);
     let login_exchange = async {
         session.mark_reconnected()?;
         ensure_provider_io_allowed(maintenance_active.as_ref())?;
-        send_binary(&mut socket, session.begin_login()?, response_timeout).await?;
+        let frame = session.begin_login()?;
+        session_reservation
+            .mark_login_sent()
+            .map_err(anyhow::Error::new)?;
+        ensure_provider_io_allowed(maintenance_active.as_ref())?;
+        super::login_ledger::login_sent(plant);
+        send_binary(&mut socket, frame, response_timeout).await?;
         ensure_provider_io_allowed(maintenance_active.as_ref())?;
         let response =
             receive_binary_guarded(&mut socket, response_timeout, maintenance_active.as_ref())
                 .await?;
         session.reject_terminal(&response)?;
-        session.accept_login(&response)
+        let heartbeat = session.accept_login(&response)?;
+        login_ledger.login_ok();
+        Ok::<_, anyhow::Error>(heartbeat)
     }
-    .await
-    .map_err(|error| mark_connect_phase(error, ConnectPhase::LoginExchange))?;
+    .await;
+    let login_exchange = match login_exchange {
+        Ok(value) => value,
+        Err(error) => {
+            if session.state() == super::session::SessionState::Failed {
+                let (reason, code) = super::session::failure_diagnostics(&error);
+                super::login_ledger::rejected(plant, reason, code);
+            }
+            return Err(mark_connect_phase(error, ConnectPhase::LoginExchange));
+        }
+    };
 
-    let heartbeat_deadline = async {
-        ensure_provider_io_allowed(maintenance_active.as_ref())?;
-        send_binary(&mut socket, login_exchange, response_timeout).await?;
-        deadline_after(response_timeout)
-    }
-    .await
-    .map_err(|error| mark_connect_phase(error, ConnectPhase::InitialHeartbeat))?;
-
-    Ok(RithmicConnection {
+    // The deadline is a stale placeholder until the heartbeat is sent; next_event never runs before then.
+    let mut connection = RithmicConnection(Some(ConnectionCore {
         socket,
         session,
+        login_ledger,
+        session_reservation,
         response_timeout,
-        heartbeat_deadline,
+        heartbeat_deadline: Instant::now(),
         awaiting_heartbeat: true,
         maintenance_active,
         capture_connection_id: super::capture::next_connection_id(),
         capture,
         #[cfg(test)]
         fail_next_send: false,
+    }));
+    connection
+        .send_initial_heartbeat(login_exchange)
+        .await
+        .map_err(|error| mark_connect_phase(error, ConnectPhase::InitialHeartbeat))?;
+    Ok(connection)
+}
+
+fn session_reservation_target(
+    target: Option<(PathBuf, super::session_registry::SessionKey)>,
+) -> Result<super::session_registry::Reservation> {
+    use super::session_registry::{Refusal, Registry};
+
+    let Some((dir, key)) = target else {
+        return Err(mark_connect_phase(
+            anyhow::Error::new(Refusal::RegistryUnavailable(
+                "session registry is not configured".into(),
+            )),
+            ConnectPhase::DiscoveryWebsocket,
+        ));
+    };
+    let registry = Registry::shared(dir).map_err(|refusal| {
+        mark_connect_phase(
+            anyhow::Error::new(refusal),
+            ConnectPhase::DiscoveryWebsocket,
+        )
+    })?;
+    registry.reserve(&key).map_err(|refusal| {
+        mark_connect_phase(
+            anyhow::Error::new(refusal),
+            ConnectPhase::DiscoveryWebsocket,
+        )
     })
 }
 
@@ -843,7 +1321,7 @@ where
     Ok(())
 }
 
-impl RithmicConnection {
+impl ConnectionCore {
     #[cfg(test)]
     pub(crate) fn fail_next_send_for_test(&mut self) {
         self.fail_next_send = true;
@@ -908,8 +1386,8 @@ impl RithmicConnection {
     where
         N: Fn() -> bool,
     {
-        let connection_guard = Arc::clone(&self.maintenance_active);
-        self.next_event_guarded_inner(move || connection_guard() || maintenance_active())
+        let connection_guard = self.maintenance_active.clone();
+        self.next_event_guarded_inner(move || connection_guard.is_active() || maintenance_active())
             .await
     }
 
@@ -925,6 +1403,19 @@ impl RithmicConnection {
             .await
     }
 
+    async fn next_event_guarded_with_stop<N>(
+        &mut self,
+        maintenance_active: N,
+        stop: &mut Option<tokio::sync::watch::Receiver<bool>>,
+    ) -> Result<Option<ConnectionEvent>>
+    where
+        N: Fn() -> bool,
+    {
+        let capture = self.capture.clone();
+        self.next_event_guarded_with_optional_stop(maintenance_active, &capture, Some(stop))
+            .await
+    }
+
     async fn next_event_guarded_with_capture<N>(
         &mut self,
         maintenance_active: N,
@@ -933,11 +1424,33 @@ impl RithmicConnection {
     where
         N: Fn() -> bool,
     {
+        self.next_event_guarded_with_optional_stop(maintenance_active, capture, None)
+            .await
+            .map(|event| event.expect("no stop receiver on legacy read path"))
+    }
+
+    async fn next_event_guarded_with_optional_stop<N>(
+        &mut self,
+        maintenance_active: N,
+        capture: &super::capture::CaptureHandle,
+        mut stop: Option<&mut Option<tokio::sync::watch::Receiver<bool>>>,
+    ) -> Result<Option<ConnectionEvent>>
+    where
+        N: Fn() -> bool,
+    {
         loop {
             ensure_provider_io_allowed(&maintenance_active)?;
-            let message = tokio::select! {
-                message = self.socket.next() => Some(message),
-                () = sleep_until(self.heartbeat_deadline) => None,
+            let message = if let Some(stop) = stop.as_deref_mut() {
+                tokio::select! {
+                    message = self.socket.next() => Some(message),
+                    () = sleep_until(self.heartbeat_deadline) => None,
+                    () = stop_changed(stop) => return Ok(None),
+                }
+            } else {
+                tokio::select! {
+                    message = self.socket.next() => Some(message),
+                    () = sleep_until(self.heartbeat_deadline) => None,
+                }
             };
             ensure_provider_io_allowed(&maintenance_active)?;
 
@@ -982,9 +1495,9 @@ impl RithmicConnection {
                             self.awaiting_heartbeat = false;
                             self.heartbeat_deadline =
                                 deadline_after(self.session.heartbeat_interval()?)?;
-                            return Ok(ConnectionEvent::HeartbeatConfirmed);
+                            return Ok(Some(ConnectionEvent::HeartbeatConfirmed));
                         }
-                        return Ok(ConnectionEvent::Payload(payload));
+                        return Ok(Some(ConnectionEvent::Payload(payload)));
                     }
                     IncomingMessage::ReplyPong(payload) => {
                         ensure!(
@@ -1151,13 +1664,30 @@ mod capture_path_tests;
 mod capture_sink_matrix;
 
 #[cfg(test)]
+#[path = "transport/login_ledger_tests.rs"]
+mod login_ledger_tests;
+#[cfg(test)]
+#[path = "transport/logout_tests.rs"]
+mod logout_tests;
+#[cfg(test)]
+#[path = "transport/oneshot_logout_tests.rs"]
+mod oneshot_logout_tests;
+#[cfg(test)]
+#[path = "transport/reconnect_logout_tests.rs"]
+mod reconnect_logout_tests;
+#[cfg(test)]
+#[path = "transport/stop_logout_tests.rs"]
+mod stop_logout_tests;
+
+#[cfg(test)]
 pub(crate) mod tests {
 
     use super::super::session::{Plant, RithmicSession, SessionState};
     use super::super::{codec, protocol};
     use super::*;
+    use std::sync::OnceLock;
     use std::sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex,
     };
     use tokio::net::TcpListener;
@@ -1182,40 +1712,232 @@ pub(crate) mod tests {
     }
 
     fn outside_maintenance() -> DateTime<Utc> {
-        utc("2026-09-21T12:00:00Z")
+        utc("2026-09-21T16:00:00Z")
+    }
+
+    #[tokio::test]
+    async fn reconnect_connection_guard_blocks_gate_closing_after_loop_check() {
+        let _guard = crate::process_guard::flock();
+        let temp = tempfile::tempdir().unwrap();
+        let ledger = temp.path().join("login.jsonl");
+        super::super::login_ledger::set_test_path(ledger.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let clock_calls = Arc::new(AtomicUsize::new(0));
+        let clock_counter = Arc::clone(&clock_calls);
+        let runtime = ReconnectRuntimeConfig::new(
+            Duration::from_secs(1),
+            ReconnectPolicy::new(Duration::from_millis(1), Duration::from_millis(2)).unwrap(),
+            move || {
+                if clock_counter.fetch_add(1, Ordering::SeqCst) == 0 {
+                    utc("2026-09-21T16:00:00Z")
+                } else {
+                    utc("2026-09-19T16:00:00Z")
+                }
+            },
+        );
+        let runtime_task = tokio::spawn(async move {
+            run_with_reconnect(
+                &url,
+                login(),
+                Vec::new(),
+                |_| Ok(()),
+                |_| Ok(PayloadOutcome::Handled),
+                runtime,
+            )
+            .await
+        });
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), listener.accept())
+                .await
+                .is_err(),
+            "the connection guard must reject the socket after the loop-top clock check"
+        );
+        assert!(clock_calls.load(Ordering::SeqCst) >= 2);
+        assert!(
+            !std::fs::read_to_string(&ledger)
+                .unwrap_or_default()
+                .lines()
+                .any(|line| line.contains("login_sent")),
+            "a blocked connection must not write login_sent"
+        );
+        runtime_task.abort();
+        assert!(tokio::time::timeout(Duration::from_secs(1), runtime_task)
+            .await
+            .unwrap()
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn reconnect_connection_guard_allows_always_open_clock() {
+        let _guard = crate::process_guard::flock();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let runtime = ReconnectRuntimeConfig::new(
+            Duration::from_secs(1),
+            ReconnectPolicy::new(Duration::from_millis(1), Duration::from_millis(2)).unwrap(),
+            || utc("2026-09-21T16:00:00Z"),
+        );
+        let runtime_task = tokio::spawn(async move {
+            run_with_reconnect(
+                &url,
+                login(),
+                Vec::new(),
+                |_| Ok(()),
+                |_| Ok(PayloadOutcome::Handled),
+                runtime,
+            )
+            .await
+        });
+
+        let (stream, _) = tokio::time::timeout(Duration::from_secs(1), listener.accept())
+            .await
+            .expect("always-open clock should reach the fake listener")
+            .unwrap();
+        drop(stream);
+        runtime_task.abort();
+        assert!(tokio::time::timeout(Duration::from_secs(1), runtime_task)
+            .await
+            .unwrap()
+            .is_err());
     }
 
     #[test]
     fn maintenance_state_matrix_covers_daylight_and_standard_time() {
         for (timestamp, expected) in [
-            ("2026-09-14T21:14:59Z", false),
+            ("2026-09-14T21:14:59Z", true),
             ("2026-09-14T21:15:00Z", true),
             ("2026-09-14T21:49:59Z", true),
-            ("2026-09-14T21:50:00Z", false),
-            ("2026-09-18T21:14:59Z", false),
+            ("2026-09-14T21:50:00Z", true),
+            ("2026-09-18T20:59:59Z", false),
             ("2026-09-18T21:15:00Z", true),
             ("2026-09-19T12:00:00Z", true),
             ("2026-09-20T16:14:59Z", true),
-            ("2026-09-20T16:15:00Z", false),
-            ("2026-12-14T22:14:59Z", false),
+            ("2026-09-20T16:15:00Z", true),
+            ("2026-12-14T21:59:59Z", false),
             ("2026-12-14T22:15:00Z", true),
-            ("2026-12-14T22:50:00Z", false),
-            ("2026-12-18T22:14:59Z", false),
+            ("2026-12-14T22:50:00Z", true),
+            ("2026-12-18T21:59:59Z", false),
             ("2026-12-18T22:15:00Z", true),
             ("2026-12-20T17:14:59Z", true),
-            ("2026-12-20T17:15:00Z", false),
+            ("2026-12-20T17:15:00Z", true),
         ] {
             assert_eq!(maintenance_active(utc(timestamp)), expected, "{timestamp}");
         }
     }
 
     #[test]
-    fn maintenance_retry_never_requests_provider_io() {
+    fn cme_equity_calendar_oracle_covers_all_305_rows() {
+        let rows = include_str!("transport/cme_equity_boundaries.tsv");
+        let mut count = 0;
+        for row in rows.lines().skip(2) {
+            let fields: Vec<_> = row.split('\t').collect();
+            assert_eq!(fields.len(), 4, "{row}");
+            assert_eq!(
+                cme_equity_open(utc(fields[0])),
+                fields[1] == "open",
+                "{row}"
+            );
+            count += 1;
+        }
+        assert_eq!(count, 305);
+    }
+
+    #[test]
+    fn cme_equity_design_boundaries_cover_dst_standard_maintenance_and_holidays() {
+        for (local, expected) in [
+            ("2026-09-20T17:59:00-04:00", false),
+            ("2026-09-20T18:00:00-04:00", true),
+            ("2026-09-21T16:59:00-04:00", true),
+            ("2026-09-21T17:00:00-04:00", false),
+            ("2026-09-21T17:59:00-04:00", false),
+            ("2026-09-21T18:00:00-04:00", true),
+            ("2026-09-25T17:00:00-04:00", false),
+            ("2026-09-26T12:00:00-04:00", false),
+            ("2026-12-13T17:59:00-05:00", false),
+            ("2026-12-13T18:00:00-05:00", true),
+            ("2026-12-14T16:59:00-05:00", true),
+            ("2026-12-14T17:00:00-05:00", false),
+            ("2026-12-25T12:00:00-05:00", false),
+            ("2026-11-26T12:59:00-05:00", true),
+            ("2026-11-26T13:00:00-05:00", false),
+            ("2029-01-02T11:00:00-05:00", false),
+        ] {
+            let instant = DateTime::parse_from_rfc3339(local)
+                .unwrap()
+                .with_timezone(&Utc);
+            assert_eq!(cme_equity_open(instant), expected, "{local}");
+        }
+        assert!(maintenance_active(utc("2026-12-14T22:15:00Z")));
+        assert!(!maintenance_active(utc("2026-12-14T21:50:00Z")));
+    }
+
+    #[test]
+    fn maintenance_retry_delay_tracks_next_gate_open() {
         assert_eq!(
-            maintenance_retry_delay(utc("2026-09-19T12:00:00Z")),
+            maintenance_retry_delay(utc("2026-09-20T21:59:00Z")),
+            Some(Duration::from_secs(60))
+        );
+        assert_eq!(
+            maintenance_retry_delay(utc("2026-09-19T16:00:00Z")),
             Some(Duration::from_secs(900))
         );
-        assert_eq!(maintenance_retry_delay(utc("2026-09-21T12:00:00Z")), None);
+        assert_eq!(
+            maintenance_retry_delay(utc("2028-12-29T22:00:00Z")),
+            Some(Duration::from_secs(900))
+        );
+        assert_eq!(maintenance_retry_delay(utc("2026-09-21T16:00:00Z")), None);
+    }
+
+    #[test]
+    fn maintenance_retry_delay_is_exact_for_fractional_and_whole_seconds() {
+        assert_eq!(
+            maintenance_retry_delay(utc("2026-09-20T21:59:59.500Z")),
+            Some(Duration::from_millis(500))
+        );
+        assert_eq!(
+            maintenance_retry_delay(utc("2026-09-20T21:59:59Z")),
+            Some(Duration::from_secs(1))
+        );
+    }
+
+    #[test]
+    fn horizon_warning_decision_is_once_across_threads() {
+        let emitted = Arc::new(AtomicBool::new(false));
+        let results = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut threads = Vec::new();
+        for _ in 0..2 {
+            let emitted = Arc::clone(&emitted);
+            let results = Arc::clone(&results);
+            threads.push(std::thread::spawn(move || {
+                results
+                    .lock()
+                    .unwrap()
+                    .push(should_emit_horizon_warning(&emitted));
+            }));
+        }
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        let results = results.lock().unwrap();
+        assert_eq!(results.iter().filter(|value| **value).count(), 1);
+        assert_eq!(results.iter().filter(|value| !**value).count(), 1);
+    }
+
+    #[test]
+    fn maintenance_guard_clock_controls_gate() {
+        let guard = maintenance_guard_from_clock(|| utc("2026-09-19T16:00:00Z"));
+        assert!(guard.is_active());
+    }
+
+    #[test]
+    fn maintenance_retry_never_requests_provider_io() {
+        assert_eq!(
+            maintenance_retry_delay(utc("2026-09-19T16:00:00Z")),
+            Some(Duration::from_secs(900))
+        );
+        assert_eq!(maintenance_retry_delay(utc("2026-09-21T16:00:00Z")), None);
     }
 
     #[test]
@@ -1270,6 +1992,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn runtime_observes_maintenance_then_quiesces_after_three_real_connect_failures() {
+        let _guard = crate::process_guard::flock();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
         drop(listener);
@@ -1292,7 +2015,7 @@ pub(crate) mod tests {
                 |_| Ok(PayloadOutcome::Handled),
                 ReconnectRuntimeConfig::new(Duration::from_millis(50), policy, move || {
                     if runtime_checks.fetch_add(1, Ordering::SeqCst) == 0 {
-                        utc("2026-09-19T12:00:00Z")
+                        utc("2026-09-20T16:00:00Z")
                     } else {
                         outside_maintenance()
                     }
@@ -1317,6 +2040,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn cold_start_keeps_retrying_after_three_real_connect_failures() {
+        let _guard = crate::process_guard::flock();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
         drop(listener);
@@ -1353,6 +2077,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn maintenance_after_handshake_runs_retry_preparation_before_quiescing() {
+        let _guard = crate::process_guard::flock();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
         let maintenance = Arc::new(AtomicBool::new(false));
@@ -1379,7 +2104,7 @@ pub(crate) mod tests {
                 |_| Ok(PayloadOutcome::Handled),
                 ReconnectRuntimeConfig::new(Duration::from_secs(1), policy, move || {
                     if clock_maintenance.load(Ordering::Acquire) {
-                        utc("2026-09-19T12:00:00Z")
+                        utc("2026-09-20T16:00:00Z")
                     } else {
                         outside_maintenance()
                     }
@@ -1451,6 +2176,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn schedules_heartbeats_and_returns_non_control_payloads() {
+        let _guard = crate::process_guard::flock();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
 
@@ -1521,6 +2247,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn unsolicited_heartbeat_does_not_confirm_or_refresh_deadline() {
+        let _guard = crate::process_guard::flock();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
@@ -1552,6 +2279,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn established_connection_suppresses_all_provider_io_when_maintenance_starts() {
+        let _guard = crate::process_guard::flock();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
@@ -1560,7 +2288,7 @@ pub(crate) mod tests {
         });
         let maintenance = Arc::new(AtomicBool::new(false));
         let guard_state = Arc::clone(&maintenance);
-        let guard: MaintenanceGuard = Arc::new(move || guard_state.load(Ordering::Acquire));
+        let guard = test_maintenance_guard_from_bool(move || guard_state.load(Ordering::Acquire));
         let mut connection =
             connect_with_maintenance_guard(&url, login(), Duration::from_secs(1), guard)
                 .await
@@ -1578,8 +2306,224 @@ pub(crate) mod tests {
         server.abort();
     }
 
+    async fn connected_cme_closed_session_leaves_without_reconnect(
+        next_time: &'static str,
+        expect_disconnect: bool,
+        test_name: &'static str,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let (connected_tx, connected_rx) = tokio::sync::oneshot::channel();
+        let (wake_tx, wake_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut discovery = accept_async(stream).await.unwrap();
+            assert_template(discovery.next().await.unwrap().unwrap(), 16);
+            discovery
+                .send(Message::Pong(Vec::new().into()))
+                .await
+                .unwrap();
+            discovery.send(Message::Ping(vec![1].into())).await.unwrap();
+            discovery
+                .send(Message::Binary(
+                    codec::encode(&protocol::ResponseRithmicSystemInfo {
+                        template_id: 17,
+                        rp_code: vec!["0".to_string()],
+                        system_name: vec!["test-system".to_string()],
+                        ..Default::default()
+                    })
+                    .unwrap()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+            assert!(matches!(
+                discovery.next().await.unwrap().unwrap(),
+                Message::Pong(_)
+            ));
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = accept_async(stream).await.unwrap();
+            assert_template(socket.next().await.unwrap().unwrap(), 10);
+            socket
+                .send(Message::Binary(
+                    codec::encode(&protocol::ResponseLogin {
+                        template_id: 11,
+                        rp_code: vec!["0".to_string()],
+                        heartbeat_interval: Some(30.0),
+                        ..Default::default()
+                    })
+                    .unwrap()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+            assert_template(socket.next().await.unwrap().unwrap(), 18);
+            send_heartbeat_response(&mut socket).await;
+            assert_template(socket.next().await.unwrap().unwrap(), 100);
+            let _ = connected_tx.send(());
+            let _ = wake_rx.await;
+            send_test_payload(&mut socket, 12).await;
+            if expect_disconnect {
+                let closed = timeout(Duration::from_secs(2), async {
+                    let request_message = tokio::select! {
+                        accepted = listener.accept() => {
+                            let (stream, _) = accepted.unwrap();
+                            panic!("{test_name}: unexpected reconnect: {stream:?}");
+                        }
+                        event = socket.next() => event,
+                    };
+                    let Message::Binary(payload) = request_message.unwrap().unwrap() else {
+                        panic!("{test_name}: expected RequestLogout")
+                    };
+                    let request: protocol::RequestLogout = codec::decode(&payload).unwrap();
+                    assert_eq!(request.template_id, 12);
+                    socket
+                        .send(Message::Binary(
+                            codec::encode(&protocol::ResponseLogout {
+                                template_id: 13,
+                                rp_code: vec!["0".to_string()],
+                                ..Default::default()
+                            })
+                            .unwrap()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                    let close_message = tokio::select! {
+                        accepted = listener.accept() => {
+                            let (stream, _) = accepted.unwrap();
+                            panic!("{test_name}: unexpected reconnect: {stream:?}");
+                        }
+                        event = socket.next() => event,
+                    };
+                    match close_message.unwrap().unwrap() {
+                        Message::Close(Some(frame)) => assert_eq!(u16::from(frame.code), 1000),
+                        other => panic!("{test_name}: expected Close 1000, got {other:?}"),
+                    }
+                })
+                .await
+                .is_ok();
+                if !closed {
+                    return false;
+                }
+                assert!(
+                    timeout(Duration::from_millis(20), listener.accept())
+                        .await
+                        .is_err(),
+                    "{test_name}: listener accepted a reconnect during two poll delays"
+                );
+                return true;
+            }
+            let closed = timeout(Duration::from_secs(2), async {
+                loop {
+                    tokio::select! {
+                        accepted = listener.accept() => {
+                            let (stream, _) = accepted.unwrap();
+                            panic!("{test_name}: unexpected reconnect: {stream:?}");
+                        }
+                            event = socket.next() => match event {
+                                None | Some(Err(_)) | Some(Ok(Message::Close(_))) => break,
+                                Some(Ok(_)) => {}
+                        }
+                    }
+                }
+            })
+            .await
+            .is_ok();
+            if closed {
+                assert!(
+                    timeout(Duration::from_millis(20), listener.accept())
+                        .await
+                        .is_err(),
+                    "{test_name}: listener accepted a reconnect during two poll delays"
+                );
+            }
+            closed
+        });
+        let clock = Arc::new(std::sync::Mutex::new(utc("2026-09-21T20:00:00Z")));
+        let runtime_clock = Arc::clone(&clock);
+        let policy =
+            ReconnectPolicy::new(Duration::from_millis(1), Duration::from_millis(2)).unwrap();
+        let startup_payload = codec::encode(&protocol::RequestMarketDataUpdate {
+            template_id: 100,
+            ..Default::default()
+        })
+        .unwrap();
+        let runtime = tokio::spawn(async move {
+            run_with_reconnect(
+                &url,
+                login(),
+                vec![startup_payload],
+                |_| Ok(()),
+                |_| Ok(PayloadOutcome::Handled),
+                ReconnectRuntimeConfig::new(Duration::from_secs(1), policy, move || {
+                    *runtime_clock.lock().unwrap()
+                })
+                .with_maintenance_poll_delay(Duration::from_millis(10)),
+            )
+            .await
+        });
+
+        timeout(Duration::from_secs(2), connected_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        *clock.lock().unwrap() = utc(next_time);
+        let _ = wake_tx.send(());
+        if expect_disconnect {
+            assert!(
+                timeout(Duration::from_secs(3), server)
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                "{test_name}: server did not observe socket closure or a reconnect"
+            );
+            assert!(
+                !runtime.is_finished(),
+                "maintenance quiescence should keep the supervisor alive"
+            );
+        } else {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(
+                !runtime.is_finished(),
+                "{test_name}: open CME instant must keep session alive"
+            );
+            assert!(
+                !server.is_finished(),
+                "{test_name}: server observed an unexpected disconnect"
+            );
+            runtime.abort();
+            server.abort();
+        }
+        runtime.abort();
+    }
+
+    #[tokio::test]
+    async fn connected_session_leaves_at_cme_closed_instant_outside_rithmic_maintenance() {
+        let _guard = crate::process_guard::flock();
+        connected_cme_closed_session_leaves_without_reconnect(
+            "2026-09-21T21:05:00Z",
+            true,
+            "CME closed",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn connected_session_stays_at_cme_open_instant_outside_rithmic_maintenance() {
+        let _guard = crate::process_guard::flock();
+        connected_cme_closed_session_leaves_without_reconnect(
+            "2026-09-21T20:59:00Z",
+            false,
+            "CME open",
+        )
+        .await;
+    }
+
     #[tokio::test]
     async fn missing_heartbeat_response_times_out() {
+        let _guard = crate::process_guard::flock();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
@@ -1670,6 +2614,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn reconnects_after_transport_failure_and_forwards_payload() {
+        let _guard = crate::process_guard::flock();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
@@ -1700,7 +2645,7 @@ pub(crate) mod tests {
         let supervisor = tokio::spawn(async move {
             run_with_reconnect(
                 &url,
-                login(),
+                login_for(Plant::Order),
                 vec![startup_payload],
                 move |preparation| {
                     match preparation {
@@ -1742,7 +2687,69 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn ticker_reconnect_after_transport_failure_is_refused_within_residual() {
+        let _guard = crate::process_guard::flock();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let mut socket = serve_handshake(&listener, 30.0).await;
+            send_heartbeat_response(&mut socket).await;
+            assert_template(socket.next().await.unwrap().unwrap(), 100);
+            send_test_payload(&mut socket, 12).await;
+            drop(socket);
+            assert!(
+                timeout(Duration::from_millis(300), listener.accept())
+                    .await
+                    .is_err(),
+                "ticker residual must refuse a second connection"
+            );
+        });
+        let policy =
+            ReconnectPolicy::new(Duration::from_millis(1), Duration::from_millis(10)).unwrap();
+        let payloads = Arc::new(Mutex::new(Vec::new()));
+        let handler_payloads = Arc::clone(&payloads);
+        let startup_payload = codec::encode(&protocol::RequestMarketDataUpdate {
+            template_id: 100,
+            ..Default::default()
+        })
+        .unwrap();
+        let supervisor = tokio::spawn(async move {
+            run_with_reconnect(
+                &url,
+                login(),
+                vec![startup_payload],
+                |_| Ok(()),
+                move |payload| {
+                    handler_payloads.lock().unwrap().push(payload);
+                    Ok(PayloadOutcome::Handled)
+                },
+                ReconnectRuntimeConfig::new(Duration::from_secs(1), policy, outside_maintenance),
+            )
+            .await
+        });
+
+        timeout(Duration::from_secs(2), async {
+            while payloads.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+        server.await.unwrap();
+        supervisor.abort();
+
+        let templates: Vec<_> = payloads
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|payload| codec::template_id(payload).unwrap())
+            .collect();
+        assert_eq!(templates, [12]);
+    }
+
+    #[tokio::test]
     async fn burst_payloads_are_handled_inline_without_backpressure() {
+        let _guard = crate::process_guard::flock();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
@@ -1799,6 +2806,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn handler_failure_is_terminal_and_stops_following_payload() {
+        let _guard = crate::process_guard::flock();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
@@ -1881,14 +2889,44 @@ pub(crate) mod tests {
         assert!(!formatted.contains("also-sensitive"));
     }
 
+    pub(crate) fn fresh_test_registry() -> (PathBuf, String) {
+        static ROOT: OnceLock<tempfile::TempDir> = OnceLock::new();
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        // shortcut: the per-process root is never removed (a few KB per test run); upgrade if test temp files become a problem.
+        let root = ROOT.get_or_init(|| tempfile::tempdir().unwrap());
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        (
+            root.path().join(id.to_string()).join("rithmic-sessions"),
+            format!("raw-test-{id}"),
+        )
+    }
+
     pub(super) fn login() -> LoginParameters {
+        login_for(Plant::Ticker)
+    }
+
+    pub(super) fn login_for(plant: Plant) -> LoginParameters {
+        let (registry, profile) = fresh_test_registry();
         LoginParameters::new(
             "test-user".to_string(),
             "test-password".to_string(),
             "test-system".to_string(),
             "FluxTrade".to_string(),
             "0.1.0".to_string(),
-            Plant::Ticker,
+            plant,
+        )
+        .unwrap()
+        .with_session_registry(registry, profile)
+    }
+
+    pub(super) fn unregistered_login() -> LoginParameters {
+        LoginParameters::new(
+            "test-user".into(),
+            "test-password".into(),
+            "test-system".into(),
+            "FluxTrade".into(),
+            "0.1.0".into(),
+            super::super::session::Plant::Ticker,
         )
         .unwrap()
     }
@@ -1992,6 +3030,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn scripted_connect_rejection_keeps_phase_and_does_not_start_login() {
+        let _guard = crate::process_guard::flock();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
         let (inspect_tx, inspect_rx) = oneshot::channel();
@@ -2042,6 +3081,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn discovery_websocket_failure_has_typed_phase() {
+        let _guard = crate::process_guard::flock();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         drop(listener);
@@ -2058,6 +3098,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn login_websocket_failure_has_typed_phase() {
+        let _guard = crate::process_guard::flock();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
@@ -2092,6 +3133,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn login_exchange_failure_has_typed_phase_and_safe_kind() {
+        let _guard = crate::process_guard::flock();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
@@ -2144,6 +3186,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn initial_heartbeat_deadline_failure_has_typed_phase() {
+        let _guard = crate::process_guard::flock();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { serve_handshake(&listener, 30.0).await });
@@ -2159,10 +3202,51 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn connect_maintenance_diagnostics_do_not_open_provider_socket() {
+    async fn production_connect_closed_gate_never_opens_discovery_or_writes_ledger() {
+        let _guard = crate::process_guard::flock();
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("ledger.jsonl");
+        super::super::login_ledger::set_test_path(path.clone());
+        set_test_now(utc("2026-09-19T16:00:00Z"));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
-        let guard: MaintenanceGuard = Arc::new(|| true);
+        let error = match connect(&url, login(), Duration::from_secs(1)).await {
+            Ok(_) => panic!("closed gate must suppress connect"),
+            Err(error) => error,
+        };
+        assert_eq!(connect_failure_kind(&error), "maintenance");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), listener.accept())
+                .await
+                .is_err()
+        );
+        assert!(!path.exists());
+        set_test_now(utc("2026-09-21T16:00:00Z"));
+    }
+
+    #[tokio::test]
+    async fn production_connect_open_gate_reaches_discovery_socket() {
+        let _guard = crate::process_guard::flock();
+        set_test_now(utc("2026-09-21T16:00:00Z"));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { serve_handshake(&listener, 30.0).await });
+        let result = connect(&url, login(), Duration::from_millis(50)).await;
+        assert!(result.is_ok());
+        drop(result);
+        let socket = tokio::time::timeout(Duration::from_secs(1), server)
+            .await
+            .unwrap()
+            .unwrap();
+        drop(socket);
+    }
+
+    #[tokio::test]
+    async fn connect_maintenance_diagnostics_do_not_open_provider_socket() {
+        let _guard = crate::process_guard::flock();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let guard = test_maintenance_guard_from_bool(|| true);
         let error = match connect_with_maintenance_guard(
             &url,
             login(),
@@ -2184,7 +3268,17 @@ pub(crate) mod tests {
         );
     }
 
-    pub(super) async fn serve_handshake(
+    pub(crate) async fn serve_handshake(
+        listener: &TcpListener,
+        heartbeat_interval: f64,
+    ) -> WebSocketStream<TcpStream> {
+        let mut login = serve_login_reply(listener, heartbeat_interval).await;
+        assert_template(login.next().await.unwrap().unwrap(), 18);
+        login
+    }
+
+    /// Serves discovery and the login reply, and leaves the initial heartbeat unread.
+    pub(crate) async fn serve_login_reply(
         listener: &TcpListener,
         heartbeat_interval: f64,
     ) -> WebSocketStream<TcpStream> {
@@ -2230,11 +3324,10 @@ pub(crate) mod tests {
             ))
             .await
             .unwrap();
-        assert_template(login.next().await.unwrap().unwrap(), 18);
         login
     }
 
-    pub(super) async fn send_heartbeat_response(socket: &mut WebSocketStream<TcpStream>) {
+    pub(crate) async fn send_heartbeat_response(socket: &mut WebSocketStream<TcpStream>) {
         socket
             .send(Message::Binary(
                 codec::encode(&protocol::ResponseHeartbeat {
@@ -2263,7 +3356,7 @@ pub(crate) mod tests {
             .unwrap();
     }
 
-    fn assert_template(message: Message, expected: i32) {
+    pub(crate) fn assert_template(message: Message, expected: i32) {
         let Message::Binary(payload) = message else {
             panic!("expected binary Rithmic message");
         };

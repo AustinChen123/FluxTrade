@@ -1119,6 +1119,12 @@ def test_main_real_engine_restores_then_receives_fill_through_injected_participa
     monkeypatch.setattr(main_module, "configure_metrics", lambda **_kwargs: None)
 
     class RedisProbe:
+        def __init__(self) -> None:
+            self.keys: set[str] = set()
+
+        def exists(self, *keys: str) -> int:
+            return sum(key in self.keys for key in keys)
+
         def hgetall(self, _key: str) -> dict[object, object]:
             return {}
 

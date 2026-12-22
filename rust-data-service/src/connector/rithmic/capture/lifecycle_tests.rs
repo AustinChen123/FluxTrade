@@ -72,6 +72,7 @@ fn assert_template(message: WsMessage, expected: i32) {
 
 #[tokio::test]
 async fn process_owner_captures_loopback_order_pnl_reconnect_while_blocked() {
+    let _guard = crate::process_guard::spawn();
     const ISOLATED_RUN: &str = "FLUXTRADE_CAPTURE_SINGLETON_TEST_CHILD";
     if std::env::var_os(ISOLATED_RUN).is_none() {
         for state in ["blocked", "dead"] {
@@ -175,6 +176,7 @@ async fn process_owner_captures_loopback_order_pnl_reconnect_while_blocked() {
         assert_template(reconnected.next().await.unwrap().unwrap(), 312);
     });
 
+    let (registry, profile) = super::super::transport::tests::fresh_test_registry();
     let login = super::super::session::LoginParameters::new(
         "test-user".into(),
         "test-password".into(),
@@ -183,7 +185,8 @@ async fn process_owner_captures_loopback_order_pnl_reconnect_while_blocked() {
         "0.1.0".into(),
         super::super::session::Plant::Order,
     )
-    .unwrap();
+    .unwrap()
+    .with_session_registry(registry, profile);
     let mut connection = super::connect_with_capture(
         &url,
         login.clone(),

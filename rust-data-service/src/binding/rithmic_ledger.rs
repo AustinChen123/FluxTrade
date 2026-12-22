@@ -213,23 +213,31 @@ pub fn rithmic_ledger_snapshot(
     let _ = rustls::crypto::ring::default_provider().install_default();
     let result = py.allow_threads(|| -> anyhow::Result<PyLedgerSnapshot> {
         let _lease = ProfileLease::acquire(profile).context(PROFILE_LEASE_FAILURE)?;
+        let snapshot = async move {
+            match recovery {
+                Some(recovery) => {
+                    crate::rithmic_ledger::ledger_runtime::run_with_recovery(
+                        profile,
+                        account_id,
+                        Some(recovery),
+                    )
+                    .await
+                }
+                None => crate::rithmic_ledger::ledger_runtime::run(profile, account_id).await,
+            }
+        };
+        // G-2: sockets bind to the finisher's I/O driver; a handed-off logout outlives this.
+        if let Some(finisher) = crate::rithmic_ledger::logout_finisher::global() {
+            return finisher
+                .handle()
+                .block_on(snapshot)
+                .map(PyLedgerSnapshot::from);
+        }
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .context(RUNTIME_INITIALIZATION_FAILURE)?;
-        match recovery {
-            Some(recovery) => {
-                runtime.block_on(crate::rithmic_ledger::ledger_runtime::run_with_recovery(
-                    profile,
-                    account_id,
-                    Some(recovery),
-                ))
-            }
-            None => runtime.block_on(crate::rithmic_ledger::ledger_runtime::run(
-                profile, account_id,
-            )),
-        }
-        .map(PyLedgerSnapshot::from)
+        runtime.block_on(snapshot).map(PyLedgerSnapshot::from)
     });
     result.map_err(|error| runtime_error(py, error))
 }
@@ -732,6 +740,7 @@ unclassified_internal|unclassified_ledger_snapshot_failure|ledger snapshot faile
 
     #[tokio::test]
     async fn actual_connect_error_projects_complete_safe_diagnostics() {
+        let _guard = crate::process_guard::flock();
         for failure in [
             LedgerSnapshotFailure::ORDER_CONNECT,
             LedgerSnapshotFailure::PNL_CONNECT,
@@ -863,6 +872,7 @@ unclassified_internal|unclassified_ledger_snapshot_failure|ledger snapshot faile
 
     #[tokio::test]
     async fn non_connect_failure_ignores_actual_connect_source_markers() {
+        let _guard = crate::process_guard::flock();
         let error = crate::rithmic_ledger::ledger_runtime::scripted_connect_failure(
             LedgerSnapshotFailure::ORDER_HEARTBEAT,
         )
@@ -1421,6 +1431,7 @@ def run(native_error, expect_detail):
     #[test]
     #[ignore = "requires live Rithmic credentials"]
     fn live_python_boundary_returns_remote_snapshot() {
+        let _guard = crate::process_guard::flock();
         let profile = std::env::var("RITHMIC_PYO3_LIVE_PROFILE")
             .expect("RITHMIC_PYO3_LIVE_PROFILE is required");
         Python::with_gil(|py| {

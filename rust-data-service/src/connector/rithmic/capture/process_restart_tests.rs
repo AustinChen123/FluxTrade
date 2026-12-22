@@ -2,6 +2,7 @@ use super::super::super::*;
 
 #[test]
 fn fresh_os_process_restart_keeps_committed_capture_records_once() {
+    let _guard = crate::process_guard::spawn();
     const MODE: &str = "F4_CAPTURE_RESTART_CHILD";
     if let Ok(mode) = std::env::var(MODE) {
         let root = std::path::PathBuf::from(std::env::var_os("F4_CAPTURE_RESTART_ROOT").unwrap());

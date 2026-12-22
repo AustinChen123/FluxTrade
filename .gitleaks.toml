@@ -45,3 +45,13 @@ regexes = [
   '''^\s*\*\*\(dict\(fixture_key="MARKET_GOLDEN_V1", continuation_id="q"\) if present else \{\}\)\)$''',
   '''^\s*fixture_key="MARKET_GOLDEN_V1", captured_at=501\),$''',
 ]
+
+[[allowlists]]
+description = "Ignore one exact Rithmic registry test profile name"
+targetRules = ["generic-api-key"]
+condition = "AND"
+regexTarget = "line"
+paths = ['''^rust-data-service/src/connector/rithmic/transport/logout_tests\.rs$''']
+regexes = [
+  '''^\s*\.reserve\(&profile_key\(key, "cap3-filler-assert-residual"\)\)\s*$''',
+]

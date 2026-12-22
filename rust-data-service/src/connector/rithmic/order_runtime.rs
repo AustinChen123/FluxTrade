@@ -1,5 +1,6 @@
 use super::{
     ledger::{AccountIdentity, OrderSnapshot, UserType},
+    logout_finisher,
     order::{self, TradeRoute},
     order_command::{BracketOrder, ExitPosition, NewOrder, OrderAck, ProtectionModification},
     order_dispatch::{begin_command, reject_command, Command, Reply},
@@ -8,7 +9,7 @@ use super::{
     order_session::{connect_and_prepare, is_retryable_order_session_error},
     profile_lock::ProfileLease,
     transport::{
-        heartbeat_establishes_stability, is_retryable_connection_error, maintenance_active,
+        self, heartbeat_establishes_stability, is_retryable_connection_error, maintenance_active,
         maintenance_retry_delay, ConnectionEvent, MaintenanceRecoveryBudget, RithmicConnection,
     },
 };
@@ -43,6 +44,8 @@ use super::order_session::{
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(45);
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
+// LOGOUT_BUDGET (2 s) + 1 s.
+const DROP_JOIN_BOUND: Duration = Duration::from_secs(3);
 const RECONNECT_INITIAL: Duration = Duration::from_secs(1);
 const RECONNECT_MAX: Duration = Duration::from_secs(30);
 
@@ -55,6 +58,20 @@ pub(crate) struct OrderRuntimeHandle {
     // disconnect/reconnect flap the way a momentary `connected` bool would.
     generation: Arc<AtomicU64>,
     thread: Option<JoinHandle<()>>,
+    done: std_mpsc::Receiver<()>,
+}
+
+fn spawn_runtime_thread(
+    body: impl FnOnce() + Send + 'static,
+) -> std::io::Result<(JoinHandle<()>, std_mpsc::Receiver<()>)> {
+    let (done_tx, done_rx) = std_mpsc::channel::<()>();
+    let thread = thread::Builder::new()
+        .name("rithmic-order-runtime".to_string())
+        .spawn(move || {
+            let _done = done_tx;
+            body();
+        })?;
+    Ok((thread, done_rx))
 }
 
 impl OrderRuntimeHandle {
@@ -67,29 +84,37 @@ impl OrderRuntimeHandle {
         let thread_connected = Arc::clone(&connected);
         let generation = Arc::new(AtomicU64::new(0));
         let thread_generation = Arc::clone(&generation);
-        let thread = thread::Builder::new()
-            .name("rithmic-order-runtime".to_string())
-            .spawn(move || {
-                let runtime = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build();
-                match runtime {
-                    Ok(runtime) => runtime.block_on(run(
-                        profile,
-                        account_id,
-                        _lease,
-                        command_rx,
-                        event_tx,
-                        thread_connected,
-                        thread_generation,
-                        ready_tx,
-                    )),
-                    Err(error) => {
-                        let _ = ready_tx.send(Err(error.into()));
-                    }
+        let (thread, done) = spawn_runtime_thread(move || {
+            let build_error = ready_tx.clone();
+            let task = |finisher| {
+                run(
+                    profile,
+                    account_id,
+                    _lease,
+                    command_rx,
+                    event_tx,
+                    thread_connected,
+                    thread_generation,
+                    ready_tx,
+                    finisher,
+                )
+            };
+            // Sockets bind to the runtime that creates them, so a handed-off logout can finish there.
+            if let Some(finisher) = logout_finisher::global() {
+                finisher.handle().block_on(task(Some(finisher)));
+                return;
+            }
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build();
+            match runtime {
+                Ok(runtime) => runtime.block_on(task(None)),
+                Err(error) => {
+                    let _ = build_error.send(Err(error.into()));
                 }
-            })
-            .context("failed to start Rithmic order runtime thread")?;
+            }
+        })
+        .context("failed to start Rithmic order runtime thread")?;
 
         match ready_rx.recv_timeout(STARTUP_TIMEOUT) {
             Ok(Ok(())) => {}
@@ -109,6 +134,7 @@ impl OrderRuntimeHandle {
             connected,
             generation,
             thread: Some(thread),
+            done,
         })
     }
 
@@ -202,9 +228,18 @@ impl OrderRuntimeHandle {
 
 impl Drop for OrderRuntimeHandle {
     fn drop(&mut self) {
-        let _ = self.commands.blocking_send(Command::Shutdown);
+        // Never block or panic while requesting shutdown from Drop.
+        let _ = self.commands.try_send(Command::Shutdown);
         if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+            match self.done.recv_timeout(DROP_JOIN_BOUND) {
+                Err(std_mpsc::RecvTimeoutError::Timeout) => warn!(
+                    bound = ?DROP_JOIN_BOUND,
+                    "Rithmic order runtime did not stop within the bound; detaching its thread (its session counts as residual if the process exits first)"
+                ),
+                _ => {
+                    let _ = thread.join();
+                }
+            }
         }
     }
 }
@@ -219,6 +254,7 @@ async fn run(
     connected: Arc<AtomicBool>,
     generation: Arc<AtomicU64>,
     ready: Reply<()>,
+    finisher: Option<&'static logout_finisher::Finisher>,
 ) {
     run_with_connector(
         _lease,
@@ -227,6 +263,7 @@ async fn run(
         connected,
         generation,
         ready,
+        finisher,
         move || {
             let profile = profile.clone();
             let account_id = account_id.clone();
@@ -245,6 +282,7 @@ async fn run_with_connector<C, F, N>(
     connected: Arc<AtomicBool>,
     generation: Arc<AtomicU64>,
     ready: Reply<()>,
+    finisher: Option<&'static logout_finisher::Finisher>,
     mut connect: C,
     maintenance_now: N,
 ) where
@@ -305,6 +343,19 @@ async fn run_with_connector<C, F, N>(
                 )
                 .await;
                 connected.store(false, Ordering::Release);
+                if matches!(connected_exit, ConnectedExit::Shutdown) {
+                    // G-1: the finisher waits for ResponseLogout, so the lease is released now.
+                    let logging_out = connection.send_logout(transport::LOGOUT_BUDGET).await;
+                    if let Some(finisher) = finisher {
+                        finisher.spawn_tracked(async move {
+                            logging_out.finish().await;
+                        });
+                    } else {
+                        logging_out.finish().await;
+                    }
+                    return;
+                }
+                connection.close(transport::LOGOUT_BUDGET).await;
                 match connected_exit {
                     ConnectedExit::Shutdown => {
                         return;
@@ -573,13 +624,15 @@ mod tests {
     };
     use super::*;
     use futures_util::{SinkExt, StreamExt};
+    use prost::Message as _;
     use rust_decimal_macros::dec;
+    use std::pin::Pin;
     use tokio::net::{TcpListener, TcpStream};
     use tokio::time::timeout;
     use tokio_tungstenite::{accept_async, tungstenite::protocol::Message, WebSocketStream};
 
     fn outside_maintenance() -> chrono::DateTime<Utc> {
-        chrono::DateTime::parse_from_rfc3339("2026-09-21T12:00:00Z")
+        chrono::DateTime::parse_from_rfc3339("2026-09-21T16:00:00Z")
             .unwrap()
             .with_timezone(&Utc)
     }
@@ -644,6 +697,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn initial_maintenance_starts_disconnected_without_provider_io() {
+        let _guard = crate::process_guard::flock();
         let (command_tx, command_rx) = mpsc::channel(1);
         let (event_tx, _event_rx) = std_mpsc::channel();
         let connected = Arc::new(AtomicBool::new(false));
@@ -659,6 +713,7 @@ mod tests {
             Arc::clone(&connected),
             Arc::clone(&generation),
             ready_tx,
+            None,
             move || {
                 runtime_calls.fetch_add(1, Ordering::SeqCst);
                 async {
@@ -674,7 +729,7 @@ mod tests {
                 }
             },
             || {
-                chrono::DateTime::parse_from_rfc3339("2026-09-19T12:00:00Z")
+                chrono::DateTime::parse_from_rfc3339("2026-09-20T16:00:00Z")
                     .unwrap()
                     .with_timezone(&Utc)
             },
@@ -695,8 +750,193 @@ mod tests {
             .unwrap();
     }
 
+    async fn connected_runtime_cme_window_case(next_time: &'static str, expect_pause: bool) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let (connected_tx, connected_rx) = tokio::sync::oneshot::channel();
+        let (keep_open_tx, keep_open_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let mut socket = serve_order_startup(&listener).await;
+            let _ = connected_tx.send(());
+            let request = timeout(Duration::from_secs(2), socket.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_template(request, 312);
+            if expect_pause {
+                let logout = timeout(Duration::from_secs(3), socket.next())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                assert_template(logout, 12);
+                send(
+                    &mut socket,
+                    codec::encode(&protocol::ResponseLogout {
+                        template_id: 13,
+                        rp_code: vec!["0".to_string()],
+                        ..Default::default()
+                    })
+                    .unwrap(),
+                )
+                .await;
+                let close = timeout(Duration::from_secs(1), socket.next())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                assert_normal_close(close);
+                let closed = timeout(Duration::from_secs(1), async {
+                    loop {
+                        tokio::select! {
+                            accepted = listener.accept() => {
+                                let (stream, _) = accepted.unwrap();
+                                panic!("unexpected reconnect: {stream:?}");
+                            }
+                            event = socket.next() => match event {
+                                None | Some(Err(_)) | Some(Ok(Message::Close(_))) => break,
+                                Some(Ok(_)) => {}
+                            }
+                        }
+                    }
+                })
+                .await
+                .is_ok();
+                assert!(closed, "the runtime did not close its order session");
+            } else {
+                assert!(timeout(Duration::from_millis(150), socket.next())
+                    .await
+                    .is_err());
+                assert!(timeout(Duration::from_millis(150), listener.accept())
+                    .await
+                    .is_err());
+                let _ = keep_open_rx.await;
+            }
+        });
+
+        let (registry, profile) = super::super::transport::tests::fresh_test_registry();
+        let login = LoginParameters::new(
+            "test-user".to_string(),
+            "test-password".to_string(),
+            "test-system".to_string(),
+            "FluxTrade".to_string(),
+            "0.1.0".to_string(),
+            Plant::Order,
+        )
+        .unwrap()
+        .with_session_registry(registry, profile);
+        let (command_tx, command_rx) = mpsc::channel(1);
+        let (event_tx, _event_rx) = std_mpsc::channel();
+        let connected = Arc::new(AtomicBool::new(false));
+        let generation = Arc::new(AtomicU64::new(0));
+        let (ready_tx, ready_rx) = std_mpsc::sync_channel(1);
+        let parse_time = |value: &str| {
+            chrono::DateTime::parse_from_rfc3339(value)
+                .unwrap()
+                .with_timezone(&Utc)
+        };
+        let clock: Arc<std::sync::Mutex<chrono::DateTime<Utc>>> =
+            Arc::new(std::sync::Mutex::new(parse_time("2026-09-21T20:00:00Z")));
+        let runtime_clock = Arc::clone(&clock);
+        let lease_name = if expect_pause {
+            "order-cme-window-closed-loopback"
+        } else {
+            "order-cme-window-open-loopback"
+        };
+        let lease = ProfileLease::acquire(lease_name).unwrap();
+        let runtime = tokio::spawn(run_with_connector(
+            lease,
+            command_rx,
+            event_tx,
+            Arc::clone(&connected),
+            generation,
+            ready_tx,
+            None,
+            {
+                let url = url.clone();
+                let login = login.clone();
+                move || {
+                    let runtime = RuntimeConfig {
+                        url: url.clone(),
+                        login: login.clone(),
+                    };
+                    async move { connect_and_prepare_runtime(runtime, Some("ACCOUNT")).await }
+                }
+            },
+            move || *runtime_clock.lock().unwrap(),
+        ));
+
+        ready_rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .unwrap();
+        connected_rx.await.unwrap();
+        assert!(connected.load(Ordering::Acquire));
+        let (reply_tx, reply_rx) = std_mpsc::sync_channel(1);
+        command_tx
+            .send(Command::Submit {
+                order: test_order(),
+                deadline: Instant::now() + Duration::from_secs(10),
+                reply: reply_tx,
+            })
+            .await
+            .unwrap();
+        // Ensure the request reached the scripted server and became pending before the clock change.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        *clock.lock().unwrap() = parse_time(next_time);
+
+        if expect_pause {
+            let error = reply_rx
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "Rithmic order runtime paused for maintenance"
+            );
+            timeout(Duration::from_secs(1), async {
+                while connected.load(Ordering::Acquire) {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .unwrap();
+            server.await.unwrap();
+        } else {
+            assert!(
+                reply_rx.try_recv().is_err(),
+                "open CME time must leave pending reply unresolved"
+            );
+            assert!(connected.load(Ordering::Acquire));
+            tokio::time::sleep(Duration::from_millis(350)).await;
+            assert!(connected.load(Ordering::Acquire));
+            assert!(reply_rx.try_recv().is_err());
+            let _ = keep_open_tx.send(());
+            server.await.unwrap();
+        }
+        command_tx.send(Command::Shutdown).await.unwrap();
+        timeout(Duration::from_secs(1), runtime)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn connected_order_runtime_fails_pending_command_at_cme_closed_instant() {
+        let _guard = crate::process_guard::flock();
+        connected_runtime_cme_window_case("2026-09-21T21:05:00Z", true).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn connected_order_runtime_keeps_pending_command_at_cme_open_instant() {
+        let _guard = crate::process_guard::flock();
+        connected_runtime_cme_window_case("2026-09-21T20:59:00Z", false).await;
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn initial_connect_failure_keeps_local_runtime_alive_and_disconnected() {
+        let _guard = crate::process_guard::flock();
         let (command_tx, command_rx) = mpsc::channel(1);
         let (event_tx, _event_rx) = std_mpsc::channel();
         let connected = Arc::new(AtomicBool::new(false));
@@ -712,6 +952,7 @@ mod tests {
             Arc::clone(&connected),
             Arc::clone(&generation),
             ready_tx,
+            None,
             move || {
                 runtime_calls.fetch_add(1, Ordering::SeqCst);
                 async {
@@ -748,7 +989,192 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn exit_after_failed_first_connect_reaches_provider() {
+        let _guard = crate::process_guard::flock();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let mut socket = serve_order_startup(&listener).await;
+            let request = timeout(Duration::from_secs(2), socket.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let Message::Binary(payload) = request else {
+                panic!("expected binary RequestExitPosition frame");
+            };
+            assert_eq!(codec::template_id(&payload).unwrap(), 3504);
+            let decoded = protocol::RequestExitPosition::decode(payload.as_ref()).unwrap();
+            send(
+                &mut socket,
+                codec::encode(&protocol::ResponseExitPosition {
+                    template_id: 3505,
+                    user_msg: decoded.user_msg.clone(),
+                    rq_handler_rp_code: vec!["0".to_string()],
+                    ..Default::default()
+                })
+                .unwrap(),
+            )
+            .await;
+            send(
+                &mut socket,
+                codec::encode(&protocol::ResponseExitPosition {
+                    template_id: 3505,
+                    user_msg: decoded.user_msg,
+                    rp_code: vec!["0".to_string()],
+                    ..Default::default()
+                })
+                .unwrap(),
+            )
+            .await;
+            let logout = timeout(Duration::from_secs(2), socket.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let Message::Binary(payload) = logout else {
+                panic!("expected binary RequestLogout frame");
+            };
+            assert_eq!(codec::template_id(&payload).unwrap(), 12);
+            send(
+                &mut socket,
+                codec::encode(&protocol::ResponseLogout {
+                    template_id: 13,
+                    rp_code: vec!["0".to_string()],
+                    ..Default::default()
+                })
+                .unwrap(),
+            )
+            .await;
+            assert_normal_close(
+                timeout(Duration::from_secs(1), socket.next())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap(),
+            );
+            (decoded.exchange.unwrap(), decoded.symbol.unwrap())
+        });
+
+        let (registry, profile) = super::super::transport::tests::fresh_test_registry();
+        let login = LoginParameters::new(
+            "test-user".to_string(),
+            "test-password".to_string(),
+            "test-system".to_string(),
+            "FluxTrade".to_string(),
+            "0.1.0".to_string(),
+            Plant::Order,
+        )
+        .unwrap()
+        .with_session_registry(registry, profile);
+        let (command_tx, command_rx) = mpsc::channel(1);
+        let (event_tx, _event_rx) = std_mpsc::channel();
+        let connected = Arc::new(AtomicBool::new(false));
+        let generation = Arc::new(AtomicU64::new(0));
+        let (ready_tx, ready_rx) = std_mpsc::sync_channel(1);
+        let connect_calls = Arc::new(AtomicU64::new(0));
+        let runtime_calls = Arc::clone(&connect_calls);
+        let runtime_generation = Arc::clone(&generation);
+        let runtime_url = url.clone();
+        let runtime_login = login.clone();
+        let lease = ProfileLease::acquire("exit-after-failed-first-connect-loopback").unwrap();
+        type ConnectOutput = Result<(
+            RithmicConnection,
+            AccountIdentity,
+            UserType,
+            Vec<TradeRoute>,
+        )>;
+        let runtime = tokio::spawn(run_with_connector(
+            lease,
+            command_rx,
+            event_tx,
+            Arc::clone(&connected),
+            runtime_generation,
+            ready_tx,
+            None,
+            move || -> Pin<Box<dyn Future<Output = ConnectOutput> + Send>> {
+                let attempt = runtime_calls.fetch_add(1, Ordering::SeqCst);
+                if attempt == 0 {
+                    return Box::pin(async {
+                        Err(retryable_order_session_failure(anyhow::anyhow!(
+                            "provider unavailable"
+                        )))
+                    });
+                }
+                let runtime = RuntimeConfig {
+                    url: runtime_url.clone(),
+                    login: runtime_login.clone(),
+                };
+                Box::pin(async move { connect_and_prepare_runtime(runtime, Some("ACCOUNT")).await })
+            },
+            outside_maintenance,
+        ));
+
+        ready_rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .unwrap();
+        timeout(Duration::from_secs(5), async {
+            while generation.load(Ordering::Acquire) != 1 || !connected.load(Ordering::Acquire) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let (submit_tx, submit_rx) = std_mpsc::sync_channel(1);
+        command_tx
+            .send(Command::Submit {
+                order: NewOrder {
+                    client_order_id: "blocked-after-failed-first-connect".to_string(),
+                    ..test_order()
+                },
+                deadline: Instant::now() + COMMAND_TIMEOUT,
+                reply: submit_tx,
+            })
+            .await
+            .unwrap();
+        let error = submit_rx
+            .recv_timeout(Duration::from_secs(1))
+            .unwrap()
+            .unwrap_err();
+        assert!(error.to_string().contains("blocked until reconciliation"));
+
+        let (exit_tx, exit_rx) = std_mpsc::sync_channel(1);
+        command_tx
+            .send(Command::ExitPosition {
+                position: ExitPosition {
+                    exchange: "CME".to_string(),
+                    symbol: "NQU6".to_string(),
+                    window_name: None,
+                },
+                deadline: Instant::now() + COMMAND_TIMEOUT,
+                reply: exit_tx,
+            })
+            .await
+            .unwrap();
+        exit_rx
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap();
+
+        command_tx.send(Command::Shutdown).await.unwrap();
+        timeout(Duration::from_secs(3), runtime)
+            .await
+            .unwrap()
+            .unwrap();
+        let (exchange, symbol) = timeout(Duration::from_secs(3), server)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(exchange, "CME");
+        assert_eq!(symbol, "NQU6");
+        assert_eq!(connect_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn fatal_initial_connect_failure_stops_after_one_attempt() {
+        let _guard = crate::process_guard::flock();
         let (_command_tx, command_rx) = mpsc::channel(1);
         let (event_tx, _event_rx) = std_mpsc::channel();
         let connected = Arc::new(AtomicBool::new(false));
@@ -764,6 +1190,7 @@ mod tests {
             Arc::clone(&connected),
             Arc::clone(&generation),
             ready_tx,
+            None,
             move || {
                 runtime_calls.fetch_add(1, Ordering::SeqCst);
                 async {
@@ -797,6 +1224,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn forced_logout_stops_connected_runtime_without_reconnect() {
+        let _guard = crate::process_guard::flock();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
@@ -811,6 +1239,7 @@ mod tests {
                 .is_err());
         });
 
+        let (registry, profile) = super::super::transport::tests::fresh_test_registry();
         let login = LoginParameters::new(
             "test-user".to_string(),
             "test-password".to_string(),
@@ -819,7 +1248,8 @@ mod tests {
             "0.1.0".to_string(),
             Plant::Order,
         )
-        .unwrap();
+        .unwrap()
+        .with_session_registry(registry, profile);
         let (_command_tx, command_rx) = mpsc::channel(1);
         let (event_tx, event_rx) = std_mpsc::channel();
         let connected = Arc::new(AtomicBool::new(false));
@@ -833,6 +1263,7 @@ mod tests {
             Arc::clone(&connected),
             Arc::clone(&generation),
             ready_tx,
+            None,
             move || {
                 let runtime = RuntimeConfig {
                     url: url.clone(),
@@ -863,6 +1294,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn reconnect_increments_generation_after_full_order_startup() {
+        let _guard = crate::process_guard::flock();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
@@ -871,15 +1303,41 @@ mod tests {
                 let mut socket = serve_order_startup(&listener).await;
                 if attempt == 0 {
                     drop(socket);
-                } else if let Ok(Some(Ok(Message::Binary(payload)))) =
-                    timeout(Duration::from_secs(2), socket.next()).await
-                {
-                    unexpected_template = Some(codec::template_id(&payload).unwrap());
+                } else {
+                    let logout = timeout(Duration::from_secs(2), socket.next())
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .unwrap();
+                    let Message::Binary(payload) = logout else {
+                        panic!("expected binary RequestLogout frame");
+                    };
+                    let template_id = codec::template_id(&payload).unwrap();
+                    unexpected_template = (template_id != 12).then_some(template_id);
+                    assert_eq!(template_id, 12);
+                    send(
+                        &mut socket,
+                        codec::encode(&protocol::ResponseLogout {
+                            template_id: 13,
+                            rp_code: vec!["0".to_string()],
+                            ..Default::default()
+                        })
+                        .unwrap(),
+                    )
+                    .await;
+                    assert_normal_close(
+                        timeout(Duration::from_secs(1), socket.next())
+                            .await
+                            .unwrap()
+                            .unwrap()
+                            .unwrap(),
+                    );
                 }
             }
             unexpected_template
         });
 
+        let (registry, profile) = super::super::transport::tests::fresh_test_registry();
         let login = LoginParameters::new(
             "test-user".to_string(),
             "test-password".to_string(),
@@ -888,7 +1346,8 @@ mod tests {
             "0.1.0".to_string(),
             Plant::Order,
         )
-        .unwrap();
+        .unwrap()
+        .with_session_registry(registry, profile);
         let (command_tx, command_rx) = mpsc::channel(1);
         let (event_tx, _event_rx) = std_mpsc::channel();
         let connected = Arc::new(AtomicBool::new(false));
@@ -903,6 +1362,7 @@ mod tests {
             Arc::clone(&connected),
             runtime_generation,
             ready_tx,
+            None,
             move || {
                 let runtime = RuntimeConfig {
                     url: url.clone(),
@@ -953,6 +1413,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn protocol_validation_stops_runtime_and_fails_pending_without_reconnect() {
+        let _guard = crate::process_guard::flock();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
@@ -985,6 +1446,7 @@ mod tests {
             .await;
         });
 
+        let (registry, profile) = super::super::transport::tests::fresh_test_registry();
         let login = LoginParameters::new(
             "test-user".to_string(),
             "test-password".to_string(),
@@ -993,7 +1455,8 @@ mod tests {
             "0.1.0".to_string(),
             Plant::Order,
         )
-        .unwrap();
+        .unwrap()
+        .with_session_registry(registry, profile);
         let (command_tx, command_rx) = mpsc::channel(1);
         let (event_tx, event_rx) = std_mpsc::channel();
         let connected = Arc::new(AtomicBool::new(false));
@@ -1008,6 +1471,7 @@ mod tests {
             Arc::clone(&connected),
             runtime_generation,
             ready_tx,
+            None,
             move || {
                 let runtime = RuntimeConfig {
                     url: url.clone(),
@@ -1335,12 +1799,26 @@ mod tests {
 
         assert_eq!(
             commands.map(|command| command.is_submission()),
-            [true, true, true, false, true, false, false]
+            [true, true, true, false, false, false, false]
         );
     }
 
     async fn serve_order_startup(listener: &TcpListener) -> WebSocketStream<TcpStream> {
-        let mut socket = serve_handshake(listener).await;
+        let socket = serve_handshake(listener).await;
+        serve_order_startup_from_handshake(socket).await
+    }
+
+    async fn serve_order_startup_with_heartbeat(
+        listener: &TcpListener,
+        heartbeat_interval: f64,
+    ) -> WebSocketStream<TcpStream> {
+        let socket = serve_handshake_with_interval(listener, heartbeat_interval).await;
+        serve_order_startup_from_handshake(socket).await
+    }
+
+    async fn serve_order_startup_from_handshake(
+        mut socket: WebSocketStream<TcpStream>,
+    ) -> WebSocketStream<TcpStream> {
         send(&mut socket, heartbeat_response()).await;
 
         assert_template(socket.next().await.unwrap().unwrap(), 300);
@@ -1429,6 +1907,13 @@ mod tests {
     }
 
     async fn serve_handshake(listener: &TcpListener) -> WebSocketStream<TcpStream> {
+        serve_handshake_with_interval(listener, 30.0).await
+    }
+
+    async fn serve_handshake_with_interval(
+        listener: &TcpListener,
+        heartbeat_interval: f64,
+    ) -> WebSocketStream<TcpStream> {
         let (stream, _) = listener.accept().await.unwrap();
         let mut discovery = accept_async(stream).await.unwrap();
         assert_template(discovery.next().await.unwrap().unwrap(), 16);
@@ -1452,7 +1937,7 @@ mod tests {
             codec::encode(&protocol::ResponseLogin {
                 template_id: 11,
                 rp_code: vec!["0".to_string()],
-                heartbeat_interval: Some(30.0),
+                heartbeat_interval: Some(heartbeat_interval),
                 ..Default::default()
             })
             .unwrap(),
@@ -1481,6 +1966,15 @@ mod tests {
         };
         assert_eq!(codec::template_id(&payload).unwrap(), expected);
     }
+
+    fn assert_normal_close(message: Message) {
+        let Message::Close(Some(frame)) = message else {
+            panic!("expected explicit WebSocket close frame");
+        };
+        assert_eq!(u16::from(frame.code), 1000);
+    }
+
+    include!("order_runtime/logout_tests.rs");
 
     #[derive(Clone, Copy, Debug)]
     enum PendingActorFailure {
@@ -1541,6 +2035,7 @@ mod tests {
             let _ = progress_sender.send(());
         });
 
+        let (registry, profile) = super::super::transport::tests::fresh_test_registry();
         let login = LoginParameters::new(
             "test-user".to_string(),
             "test-password".to_string(),
@@ -1549,7 +2044,8 @@ mod tests {
             "0.1.0".to_string(),
             Plant::Order,
         )
-        .unwrap();
+        .unwrap()
+        .with_session_registry(registry, profile);
         let (command_tx, command_rx) = mpsc::channel(1);
         let (event_tx, _event_rx) = std_mpsc::channel();
         let connected = Arc::new(AtomicBool::new(false));
@@ -1572,6 +2068,7 @@ mod tests {
             Arc::clone(&connected),
             runtime_generation,
             ready_tx,
+            None,
             move || {
                 let capture_for_attempt = capture_for_connect.clone();
                 let runtime = RuntimeConfig {
@@ -2043,6 +2540,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn actor_pending_failure_disposition_matrix_is_exact() {
+        let _guard = crate::process_guard::flock();
         actor_capture_case(
             PendingActorFailure::Shutdown,
             ActorCaptureState::Disabled,
