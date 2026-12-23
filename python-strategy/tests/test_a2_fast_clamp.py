@@ -101,14 +101,6 @@ def _assert_flat(result: dict, entry: SignalType) -> None:
     assert result["endpoint_state"].working_orders == ()
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=pytest.RaisesExc(
-        InvalidFastBarIntent,
-        match=r"\Ainvalid_fast_bar_intent: exit quantity exceeds owned position\Z",
-    ),
-    reason="AUDIT-B-31: FastBar rejects a same-side exit of two instead of closing one",
-)
 def test_oversized_exit_clamps_to_one(
     entry: SignalType, close: SignalType, opposite: SignalType
 ):
