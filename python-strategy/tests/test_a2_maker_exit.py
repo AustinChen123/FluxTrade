@@ -109,19 +109,11 @@ def _assert_ledger(result: dict, taker: Decimal) -> None:
     assert endpoint.working_orders == ()
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="AUDIT-B-03: touched maker exit leaves one long (AUDIT-C-04)",
-)
 def test_spot_limit_exit_fills_as_maker_and_closes() -> None:
     result, _ = _run(TAKER)
     _assert_ledger(result, TAKER)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="AUDIT-C-04: settlement demands taker fee 0.2 (AUDIT-B-03)",
-)
 def test_spot_limit_exit_is_not_rejected_for_taker_fee() -> None:
     result, rejections = _run(TAKER)
     assert rejections == []

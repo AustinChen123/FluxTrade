@@ -58,6 +58,7 @@ struct ExitCandidate {
     order: Order,
     fill_price: Decimal,
     fee: Decimal,
+    is_taker: bool,
     position_key: String,
     protected_side: String,
 }
@@ -575,6 +576,7 @@ impl PyMatchingEngine {
                     order,
                     fill_price,
                     fee,
+                    is_taker: true,
                     position_key,
                     protected_side,
                 },
@@ -612,6 +614,7 @@ impl PyMatchingEngine {
                     order,
                     fill_price,
                     fee,
+                    is_taker: false,
                     position_key,
                     protected_side,
                 },
@@ -626,7 +629,7 @@ impl PyMatchingEngine {
                 self,
                 &candidate.order,
                 candidate.fill_price,
-                true,
+                candidate.is_taker,
                 candidate.fee,
             ) {
                 Ok(fee) => fee,
@@ -1063,7 +1066,7 @@ mod tests {
         );
         assert!(
             compact_source.contains(
-                "settlement::settle_fill(self,&candidate.order,candidate.fill_price,true,candidate.fee,)"
+                "settlement::settle_fill(self,&candidate.order,candidate.fill_price,candidate.is_taker,candidate.fee,)"
             ),
             "selected exits must settle the fee frozen during candidate evaluation"
         );
