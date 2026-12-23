@@ -1,0 +1,375 @@
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use chrono::{DateTime, Utc};
+use serde_json::Value;
+use tracing::error;
+
+const MAGIC: &[u8; 8] = b"RLAKE01\n";
+const HEADER_LEN: usize = 21;
+const FRAME: u8 = 0;
+const EVENT: u8 = 1;
+const TICK: Duration = Duration::from_secs(1);
+const HOUR_NS: i64 = 3_600_000_000_000;
+
+struct Item {
+    ts_recv_ns: i64,
+    kind: u8,
+    body: Vec<u8>,
+}
+
+pub(super) struct Lake {
+    sender: Sender<Item>,
+    writer: JoinHandle<()>,
+    run_id: String,
+}
+
+impl Lake {
+    pub(super) fn open(root: PathBuf) -> Self {
+        let run_id = format!("{}-{}", now_ns(), std::process::id());
+        let (sender, receiver) = mpsc::channel();
+        let writer = Writer {
+            root,
+            run_id: run_id.clone(),
+            next_file: 0,
+            file: None,
+        };
+        Self {
+            sender,
+            writer: thread::spawn(move || writer.run(receiver)),
+            run_id,
+        }
+    }
+
+    pub(super) fn run_id(&self) -> &str {
+        &self.run_id
+    }
+
+    pub(super) fn frame(&self, body: Vec<u8>) -> io::Result<()> {
+        self.send(now_ns(), FRAME, body)
+    }
+
+    pub(super) fn event(&self, event: &Value) -> io::Result<()> {
+        self.send(now_ns(), EVENT, event.to_string().into_bytes())
+    }
+
+    pub(super) fn close(self) -> thread::Result<()> {
+        drop(self.sender);
+        self.writer.join()
+    }
+
+    fn send(&self, ts_recv_ns: i64, kind: u8, body: Vec<u8>) -> io::Result<()> {
+        let item = Item {
+            ts_recv_ns,
+            kind,
+            body,
+        };
+        self.sender
+            .send(item)
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "lake writer is gone"))
+    }
+}
+
+fn now_ns() -> i64 {
+    Utc::now()
+        .timestamp_nanos_opt()
+        .expect("clock is within the nanosecond range")
+}
+
+fn encode(batch: &mut Vec<u8>, seq: u64, item: &Item) {
+    let len = u32::try_from(item.body.len()).expect("record body fits in u32");
+    batch.extend_from_slice(&len.to_le_bytes());
+    batch.extend_from_slice(&seq.to_le_bytes());
+    batch.extend_from_slice(&item.ts_recv_ns.to_le_bytes());
+    batch.push(item.kind);
+    batch.extend_from_slice(&item.body);
+}
+
+struct Writer {
+    root: PathBuf,
+    run_id: String,
+    next_file: u32,
+    file: Option<(i64, File)>,
+}
+
+impl Writer {
+    fn run(mut self, receiver: Receiver<Item>) {
+        let mut batch = Vec::new();
+        let mut hour = 0;
+        let mut seq = 0;
+        let mut held: Option<Item> = None;
+        let mut connected = true;
+        while connected {
+            let tick = Instant::now() + TICK;
+            while Instant::now() < tick {
+                let item = match held.take() {
+                    Some(item) => item,
+                    None => match receiver
+                        .recv_timeout(tick.saturating_duration_since(Instant::now()))
+                    {
+                        Ok(item) => item,
+                        Err(RecvTimeoutError::Timeout) => break,
+                        Err(RecvTimeoutError::Disconnected) => {
+                            connected = false;
+                            break;
+                        }
+                    },
+                };
+                let item_hour = item.ts_recv_ns.div_euclid(HOUR_NS);
+                if !batch.is_empty() && item_hour != hour {
+                    held = Some(item);
+                    break;
+                }
+                hour = item_hour;
+                encode(&mut batch, seq, &item);
+                seq += 1;
+            }
+            if batch.is_empty() {
+                continue;
+            }
+            if let Err(error) = self.write(&batch, hour) {
+                error!(%error, "lake write failed");
+                return;
+            }
+            batch.clear();
+        }
+        self.close_file();
+    }
+
+    fn write(&mut self, batch: &[u8], hour: i64) -> io::Result<()> {
+        if self.file.as_ref().is_some_and(|(open, _)| *open != hour) {
+            self.close_file();
+        }
+        if self.file.is_none() {
+            self.file = Some((hour, self.create(hour)?));
+        }
+        let (_, file) = self.file.as_mut().expect("file was just opened");
+        file.write_all(batch)
+    }
+
+    fn create(&mut self, hour: i64) -> io::Result<File> {
+        let start = DateTime::from_timestamp_nanos(hour * HOUR_NS);
+        let day = self.root.join(start.format("%Y-%m-%d").to_string());
+        match fs::create_dir(&day) {
+            Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return Err(error),
+            _ => {}
+        }
+        let name = format!(
+            "{}_{}_{}.rec",
+            start.format("%H"),
+            self.run_id,
+            self.next_file
+        );
+        self.next_file += 1;
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(day.join(name))?;
+        file.write_all(MAGIC)?;
+        Ok(file)
+    }
+
+    fn close_file(&mut self) {
+        if let Some((_, file)) = self.file.take() {
+            if let Err(error) = file.sync_all() {
+                error!(%error, "lake fsync failed");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use serde_json::json;
+    use tempfile::tempdir;
+
+    use super::*;
+
+    const DEC_23_2026_16H: i64 = 1_798_041_600 * 1_000_000_000;
+
+    #[derive(Debug, PartialEq)]
+    struct Record {
+        seq: u64,
+        ts_recv_ns: i64,
+        kind: u8,
+        body: Vec<u8>,
+    }
+
+    fn read_file(bytes: &[u8]) -> Vec<Record> {
+        let mut records = Vec::new();
+        let Some(mut rest) = bytes.strip_prefix(MAGIC.as_slice()) else {
+            return records;
+        };
+        while rest.len() >= HEADER_LEN {
+            let end = HEADER_LEN + u32::from_le_bytes(rest[..4].try_into().unwrap()) as usize;
+            let Some(record) = rest.get(..end) else {
+                break;
+            };
+            records.push(Record {
+                seq: u64::from_le_bytes(record[4..12].try_into().unwrap()),
+                ts_recv_ns: i64::from_le_bytes(record[12..20].try_into().unwrap()),
+                kind: record[20],
+                body: record[HEADER_LEN..].to_vec(),
+            });
+            rest = &rest[end..];
+        }
+        records
+    }
+
+    fn run_files(root: &Path, run_id: &str) -> Vec<(String, PathBuf)> {
+        let mut files = Vec::new();
+        for day in fs::read_dir(root).unwrap() {
+            let day = day.unwrap();
+            for file in fs::read_dir(day.path()).unwrap() {
+                let file = file.unwrap();
+                let name = file.file_name().into_string().unwrap();
+                let Some((_, number)) = name
+                    .strip_suffix(".rec")
+                    .and_then(|stem| stem.split_once(&format!("_{run_id}_")))
+                else {
+                    continue;
+                };
+                let relative = format!("{}/{name}", day.file_name().to_str().unwrap());
+                files.push((number.parse::<u32>().unwrap(), relative, file.path()));
+            }
+        }
+        files.sort();
+        files
+            .into_iter()
+            .map(|(_, name, path)| (name, path))
+            .collect()
+    }
+
+    fn read_run(root: &Path, run_id: &str) -> Vec<Record> {
+        let mut records: Vec<Record> = Vec::new();
+        for (_, path) in run_files(root, run_id) {
+            for record in read_file(&fs::read(path).unwrap()) {
+                if records.last().is_none_or(|last| record.seq > last.seq) {
+                    records.push(record);
+                }
+            }
+        }
+        records
+    }
+
+    fn record(seq: u64, ts_recv_ns: i64, kind: u8, body: &[u8]) -> Record {
+        Record {
+            seq,
+            ts_recv_ns,
+            kind,
+            body: body.to_vec(),
+        }
+    }
+
+    #[test]
+    fn records_round_trip_in_arrival_order() {
+        let root = tempdir().unwrap();
+        let lake = Lake::open(root.path().to_path_buf());
+        let run_id = lake.run_id().to_owned();
+        let symbols = ["NQ", "MNQ", "ES", "MES", "GC", "MGC"];
+        let before = now_ns();
+        for index in 0..18 {
+            lake.frame(format!("{}-{index}", symbols[index % 6]).into_bytes())
+                .unwrap();
+        }
+        lake.event(&json!({"event": "up"})).unwrap();
+        let after = now_ns();
+        lake.close().unwrap();
+
+        let records = read_run(root.path(), &run_id);
+        assert_eq!(records.len(), 19);
+        for (index, record) in records.iter().enumerate() {
+            assert_eq!(record.seq, index as u64);
+            assert!((before..=after).contains(&record.ts_recv_ns));
+        }
+        for (index, record) in records[..18].iter().enumerate() {
+            assert_eq!(record.kind, 0);
+            assert_eq!(
+                record.body,
+                format!("{}-{index}", symbols[index % 6]).into_bytes()
+            );
+        }
+        assert_eq!(records[18].kind, 1);
+        assert_eq!(records[18].body, br#"{"event":"up"}"#);
+    }
+
+    #[test]
+    fn hour_change_opens_new_file() {
+        let root = tempdir().unwrap();
+        let lake = Lake::open(root.path().to_path_buf());
+        let run_id = lake.run_id().to_owned();
+        let times = [
+            DEC_23_2026_16H + 1,
+            DEC_23_2026_16H + HOUR_NS - 1,
+            DEC_23_2026_16H + HOUR_NS,
+            DEC_23_2026_16H + 8 * HOUR_NS,
+        ];
+        for ts in times {
+            lake.send(ts, FRAME, b"ab".to_vec()).unwrap();
+        }
+        lake.close().unwrap();
+
+        let files = run_files(root.path(), &run_id);
+        let names: Vec<_> = files.iter().map(|(name, _)| name.clone()).collect();
+        assert_eq!(
+            names,
+            [
+                format!("2026-12-23/16_{run_id}_0.rec"),
+                format!("2026-12-23/17_{run_id}_1.rec"),
+                format!("2026-12-24/00_{run_id}_2.rec"),
+            ]
+        );
+        let mut expected = b"RLAKE01\n".to_vec();
+        expected.extend_from_slice(&[2, 0, 0, 0]);
+        expected.extend_from_slice(&[2, 0, 0, 0, 0, 0, 0, 0]);
+        expected.extend_from_slice(&times[2].to_le_bytes());
+        expected.extend_from_slice(&[0, b'a', b'b']);
+        assert_eq!(fs::read(&files[1].1).unwrap(), expected);
+        assert_eq!(
+            read_run(root.path(), &run_id),
+            [0, 1, 2, 3].map(|i| record(i, times[i as usize], 0, b"ab"))
+        );
+    }
+
+    #[test]
+    fn existing_file_is_never_written() {
+        let root = tempdir().unwrap();
+        let lake = Lake::open(root.path().to_path_buf());
+        let day = root.path().join("2026-12-23");
+        fs::create_dir(&day).unwrap();
+        let taken = day.join(format!("16_{}_0.rec", lake.run_id()));
+        fs::write(&taken, b"old").unwrap();
+        lake.send(DEC_23_2026_16H, FRAME, b"ab".to_vec()).unwrap();
+        lake.close().unwrap();
+
+        assert_eq!(fs::read(taken).unwrap(), b"old");
+    }
+
+    #[test]
+    fn torn_tail_stops_at_last_complete_record() {
+        let root = tempdir().unwrap();
+        let lake = Lake::open(root.path().to_path_buf());
+        let run_id = lake.run_id().to_owned();
+        for body in [b"first".as_slice(), b"", b"last one"] {
+            lake.send(DEC_23_2026_16H, FRAME, body.to_vec()).unwrap();
+        }
+        lake.close().unwrap();
+        let bytes = fs::read(&run_files(root.path(), &run_id)[0].1).unwrap();
+        let complete = read_file(&bytes);
+        assert_eq!(complete.len(), 3);
+
+        let last_start = bytes.len() - (HEADER_LEN + b"last one".len());
+        for cut in last_start..bytes.len() {
+            assert_eq!(read_file(&bytes[..cut]), complete[..2], "cut at {cut}");
+        }
+        for cut in 0..=MAGIC.len() {
+            assert_eq!(read_file(&bytes[..cut]), [], "cut at {cut}");
+        }
+    }
+}

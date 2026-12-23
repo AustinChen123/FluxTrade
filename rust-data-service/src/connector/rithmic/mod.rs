@@ -22,6 +22,9 @@ mod history;
 pub(crate) mod history_runtime;
 
 #[cfg(test)]
+mod lake;
+
+#[cfg(test)]
 #[path = "last_trade_snapshot.rs"]
 pub(crate) mod last_trade_snapshot;
 
