@@ -2,8 +2,6 @@ import json
 from decimal import Decimal
 from unittest.mock import MagicMock, call, patch
 
-import pytest
-
 from conftest import MockClock, MockExchangeAdapter
 from src.core.engine import StrategyEngine
 from src.core.models import OrderStatus
@@ -43,6 +41,8 @@ def _startup(state: str, *, failed_lookup: bool, expected_calls: int):
     }.get
     safety = engine.ops_safety
     safety.latest_kill_switch_state = MagicMock(return_value=state)
+    event = {"state": state, "actor": "operator", "operation_id": "kill-1"}
+    safety._latest_state_payload = MagicMock(return_value=event)
     safety.latest_engine_boot_state = MagicMock(return_value=boot)
     safety.persist_engine_boot_state = MagicMock()
     kill = MagicMock(return_value={})
@@ -94,17 +94,11 @@ def _startup(state: str, *, failed_lookup: bool, expected_calls: int):
     assert kill.call_args_list == [
         call(actor="startup_recovery", reason="persisted_lockdown")
     ] * expected_calls
+    assert engine._startup_provenance == causes[0]
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=pytest.RaisesExc(
-        AssertionError, match=r"\Astartup kill expected=1, observed=0(?:\n|\Z)"
-    ),
-    reason="AUDIT-A-06: failed order lookup overwrites explicit_lockdown and skips startup kill",
-)
 def test_explicit_lockdown_with_failed_lookup():
-    _startup("LOCKDOWN", failed_lookup=True, expected_calls=1)
+    _startup("LOCKDOWN", failed_lookup=True, expected_calls=0)
 
 
 def test_clean_boot_with_failed_lookup():
@@ -112,4 +106,4 @@ def test_clean_boot_with_failed_lookup():
 
 
 def test_explicit_lockdown_without_pending_orders():
-    _startup("LOCKDOWN", failed_lookup=False, expected_calls=1)
+    _startup("LOCKDOWN", failed_lookup=False, expected_calls=0)

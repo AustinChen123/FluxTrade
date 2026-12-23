@@ -882,6 +882,9 @@ def test_operator_flat_correction_commits_before_redis_and_restores_after_restar
     boot = EngineBootStateService(
         ops_safety=restarted_ops_safety,
         redis_client=redis_client,
+        startup_redis_factory=lambda **_values: Redis.from_url(
+            endpoint, decode_responses=True
+        ),
         system_state_key=system_state_key,
         system_boot_state_key=system_boot_key,
         boot_id=f"boot-{uuid4().hex}",

@@ -8,11 +8,6 @@ from src.core.execution import ExecutionEngine, ExitDecision
 from src.core.models import Position, PositionSide, Signal, SignalType
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="AUDIT-T-03: authoritative EXIT_LONG waits for entry drain and is refused",
-)
 @pytest.mark.parametrize("kill_during_wait", [False, True], ids=["timeout", "kill"])
 def test_exit_long_does_not_wait_for_unrelated_entry(
     kill_during_wait,
