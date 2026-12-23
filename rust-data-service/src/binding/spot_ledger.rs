@@ -210,11 +210,10 @@ impl CashSpotLedger {
             _ => return Err("cash_spot order side must be LONG or SHORT".to_string()),
         };
 
-        if required_base > self.base_available() {
+        if required_base > self.base_total {
             return Err(format!(
-                "cash_spot insufficient available {} at fill: required={required_base} available={}",
-                self.base_asset,
-                self.base_available()
+                "cash_spot insufficient {} at fill: required={required_base} total={}",
+                self.base_asset, self.base_total
             ));
         }
         if required_quote > self.quote_available() {
@@ -255,7 +254,7 @@ impl CashSpotLedger {
     }
 
     pub(crate) fn base_available(&self) -> Decimal {
-        self.base_total - self.base_reserved
+        self.base_total - self.base_reserved()
     }
 
     pub(crate) fn quote_available(&self) -> Decimal {
@@ -263,7 +262,7 @@ impl CashSpotLedger {
     }
 
     pub(crate) fn base_reserved(&self) -> Decimal {
-        self.base_reserved
+        self.base_reserved.min(self.base_total)
     }
 
     pub(crate) fn quote_reserved(&self) -> Decimal {

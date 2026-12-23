@@ -1,5 +1,6 @@
 from decimal import Decimal as D
 from typing import Any
+from src.core.adapters.simulated import SimulatedAdapter
 from src.core.data_sources.memory import MemoryDataSource
 from src.core.models import Candlestick, Signal, SignalType as S
 from src.core.product_registry import InstrumentSpec
@@ -124,3 +125,133 @@ def test_s2_spot_stop_pays_taker():
         ("s0", "buy", 1, 100, D("0.2"), 1),
         ("s0", "sell", 1, 90, D("0.18"), 2),
     ] and (p, o, r) == ([], [], [[]])
+
+
+def _adapter(order_factory, sells):
+    spec = InstrumentSpec(
+        product_id=SPOT,
+        exchange="binance",
+        symbol="BTC/USDT",
+        base="BTC",
+        quote="USDT",
+        quantity_step=D("0.001"),
+        price_tick=D(1),
+    )
+    a = SimulatedAdapter(D(1000), instrument_spec=spec)
+
+    def mk(**k):
+        return order_factory(product_id=SPOT, **k)
+
+    def bar(i, h, lo):
+        return Candlestick(
+            product_id=SPOT,
+            timeframe="1m",
+            timestamp=T0 + i * DT,
+            open=D(100),
+            high=D(h),
+            low=D(lo),
+            close=D(100),
+            volume=D(1),
+        )
+
+    a.place_order(
+        mk(order_type="limit", side="buy", quantity=D(2), price=D(100), strategy_id="A")
+    )
+    a.on_market_data(bar(1, 101, 99))
+    a.place_order(
+        mk(
+            order_type="stop_loss",
+            side="sell",
+            quantity=D(1),
+            trigger_price=D(90),
+            price=None,
+            strategy_id="A",
+        )
+    )
+    for sid, q in sells:
+        a.place_order(
+            mk(
+                order_type="limit",
+                side="sell",
+                quantity=D(q),
+                price=D(110),
+                strategy_id=sid,
+            )
+        )
+    fills = a.on_market_data(bar(2, 101, 89))
+    return a, fills
+
+
+def test_s3_partial_stop_keeps_limit_and_balances_consistent(order_factory):
+    a, fills = _adapter(order_factory, [("A", 2)])
+    assert [(x["fill_type"], x["quantity"]) for x in fills] == [("STOP_LOSS", D(1))]
+    assert [
+        a.get_asset_balance("BTC", k) for k in ("total", "reserved", "available")
+    ] == [1, 1, 0]
+    (o,) = a.get_matching_open_orders()
+    assert D(o.quantity) == 2
+    a.cancel_order(str(a.get_open_orders(SPOT, "A")[0].exchange_order_id), SPOT)
+    assert [
+        a.get_asset_balance("BTC", k) for k in ("total", "reserved", "available")
+    ] == [1, 0, 1]
+
+
+def test_s3_other_strategy_hold_does_not_block_close(order_factory):
+    a, fills = _adapter(order_factory, [("B", 2)])
+    assert [(x["fill_type"], x["quantity"]) for x in fills] == [("STOP_LOSS", D(1))]
+    assert a.drain_order_rejections() == []
+    assert [o.strategy_id for o in a.get_matching_open_orders()] == ["B"]
+
+
+def test_s3_stop_close_releases_dropped_limit_hold(order_factory):
+    a, fills = _adapter(order_factory, [])
+    a.place_order(
+        order_factory(
+            product_id=SPOT,
+            order_type="stop_loss",
+            side="sell",
+            quantity=D(1),
+            trigger_price=D(90),
+            price=None,
+            strategy_id="A",
+        )
+    )
+    a.place_order(
+        order_factory(
+            product_id=SPOT,
+            order_type="limit",
+            side="sell",
+            quantity=D(1),
+            price=D(110),
+            strategy_id="A",
+        )
+    )
+
+    def bar(i, lo):
+        return Candlestick(
+            product_id=SPOT,
+            timeframe="1m",
+            timestamp=T0 + i * DT,
+            open=D(100),
+            high=D(101),
+            low=D(lo),
+            close=D(100),
+            volume=D(1),
+        )
+
+    assert [x["fill_type"] for x in a.on_market_data(bar(3, 89))] == ["STOP_LOSS"]
+    assert not a.get_matching_open_orders()
+    a.place_order(
+        order_factory(
+            product_id=SPOT,
+            order_type="limit",
+            side="buy",
+            quantity=D(1),
+            price=D(100),
+            strategy_id="A",
+        )
+    )
+    a.on_market_data(bar(4, 99))
+    assert [
+        a.get_asset_balance("BTC", k) for k in ("total", "reserved", "available")
+    ] == [1, 0, 1]

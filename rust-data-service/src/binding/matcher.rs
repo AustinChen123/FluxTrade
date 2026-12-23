@@ -684,12 +684,14 @@ impl PyMatchingEngine {
                 ));
                 return protects_current_position || protects_pending_entry;
             }
-            match closed_position_sides.get(&position_key) {
-                Some(protected_side) if matches!(order.order_type.as_str(), "MARKET" | "LIMIT") => {
-                    order.side == *protected_side
-                }
-                _ => true,
+            let closed_with_position = matches!(order.order_type.as_str(), "MARKET" | "LIMIT")
+                && closed_position_sides
+                    .get(&position_key)
+                    .is_some_and(|protected_side| order.side != *protected_side);
+            if closed_with_position {
+                cancelled_ids.insert(order.id.clone());
             }
+            !closed_with_position
         });
         self.account.open_orders = remaining_orders;
         if let Some(ledger) = self.account.spot_ledger.as_mut() {

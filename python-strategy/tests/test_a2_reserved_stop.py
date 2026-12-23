@@ -120,18 +120,10 @@ def _check_stop(
     assert adapter.get_matching_open_orders() == ()
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="AUDIT-B-18: untouched sell reserves the unit needed by the stop (also AUDIT-C-05)",
-)
 def test_untouched_limit_releases_unit_to_stop(order_factory) -> None:
     _check_stop(order_factory, Decimal(90), 101, 89, reserve=True)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="AUDIT-C-05: competing sell reservation blocks the winning stop",
-)
 def test_both_touched_adverse_stop_wins(order_factory) -> None:
     _check_stop(order_factory, Decimal(95), 111, 94, reserve=True)
 
