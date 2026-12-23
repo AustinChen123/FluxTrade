@@ -1067,6 +1067,7 @@ class ResearchBacktestRunner:
                 timestamp=candle.timestamp,
                 filled_quantity=Decimal("0"),
                 filled_price=Decimal("0"),
+                intent_payload={"pending_entry_order_id": entry_order.id},
             )
             if intent.trailing_distance is not None:
                 order._trailing_distance = intent.trailing_distance

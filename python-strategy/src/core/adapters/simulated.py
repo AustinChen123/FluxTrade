@@ -825,6 +825,7 @@ class SimulatedAdapter(IExchangeAdapter):
             trailing_distance=trailing_distance,
             linked_order_id=linked_order_id,
             reduce_only=(order.intent_payload or {}).get("reduce_only") is True,
+            parent_order_id=(order.intent_payload or {}).get("pending_entry_order_id"),
         )
         if self._rust_supports_strategy_id:
             kwargs["strategy_id"] = order.strategy_id or ""

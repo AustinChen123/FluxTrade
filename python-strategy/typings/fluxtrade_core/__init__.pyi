@@ -97,6 +97,7 @@ class Order:
     trailing_distance: str | None
     linked_order_id: str | None
     reduce_only: bool
+    parent_order_id: str | None
 
     def __init__(
         self,
@@ -112,6 +113,7 @@ class Order:
         linked_order_id: str | None = None,
         strategy_id: str = "",
         reduce_only: bool = False,
+        parent_order_id: str | None = None,
     ) -> None: ...
 
 class FillEvent:

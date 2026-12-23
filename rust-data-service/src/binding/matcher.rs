@@ -458,23 +458,26 @@ impl PyMatchingEngine {
         let mut cancelled_ids: HashSet<String> = HashSet::new();
         let mut closed_position_sides: HashMap<String, String> = HashMap::new();
 
-        // Entry/exit orders establish the position state that protections act on.
-        let mut market_orders: Vec<Order> = Vec::new();
         let mut conditional_orders: Vec<Order> = Vec::new();
         let mut limit_orders: Vec<Order> = Vec::new();
 
-        for order in self.account.open_orders.drain(..) {
+        // 1. Market orders fill at open (taker fee).
+        for mut order in std::mem::take(&mut self.account.open_orders) {
             match order.order_type.as_str() {
-                "MARKET" => market_orders.push(order),
-                "STOP_LOSS" | "TAKE_PROFIT" | "TRAILING_STOP" => conditional_orders.push(order),
-                "LIMIT" => limit_orders.push(order),
-                _ => remaining_orders.push(order),
+                "MARKET" => {}
+                "STOP_LOSS" | "TAKE_PROFIT" | "TRAILING_STOP" => {
+                    conditional_orders.push(order);
+                    continue;
+                }
+                "LIMIT" => {
+                    limit_orders.push(order);
+                    continue;
+                }
+                _ => {
+                    remaining_orders.push(order);
+                    continue;
+                }
             }
-        }
-        conditional_orders.sort_by_key(Self::conditional_priority);
-
-        // 1. Process Market Orders (taker fee, fill at open)
-        for mut order in market_orders {
             if cancelled_ids.contains(&order.id) {
                 continue;
             }
@@ -494,15 +497,18 @@ impl PyMatchingEngine {
                 Ok(price) => price,
                 Err(reason) => {
                     self.reject_order(&order, candle.timestamp, reason);
+                    cancelled_ids.insert(order.id.clone());
                     continue;
                 }
             };
+            let held_side = self.position_side(&order);
             let calculated_fee = settlement::calculate_fee(self, fill_price, order.quantity, true);
             let fee = match settlement::settle_fill(self, &order, fill_price, true, calculated_fee)
             {
                 Ok(fee) => fee,
                 Err(reason) => {
                     self.reject_order(&order, candle.timestamp, reason);
+                    cancelled_ids.insert(order.id.clone());
                     continue;
                 }
             };
@@ -519,7 +525,16 @@ impl PyMatchingEngine {
             };
             self.cancel_linked(&order, &mut cancelled_ids);
             fills.push(fill);
+            if held_side.is_some() && self.position_side(&order) != held_side {
+                Self::retire_closed_group(
+                    &order,
+                    &limit_orders,
+                    &conditional_orders,
+                    &mut cancelled_ids,
+                );
+            }
         }
+        conditional_orders.sort_by_key(Self::conditional_priority);
 
         let (closing_limit_orders, opening_limit_orders): (Vec<_>, Vec<_>) = limit_orders
             .into_iter()
@@ -548,15 +563,28 @@ impl PyMatchingEngine {
                 )
             })
             .collect();
+        let pending_entry_ids: HashSet<String> = remaining_orders
+            .iter()
+            .filter(|order| matches!(order.order_type.as_str(), "MARKET" | "LIMIT"))
+            .map(|order| order.id.clone())
+            .collect();
         let mut selected_exit_candidates: Vec<ExitCandidate> = Vec::new();
         let mut selected_exit_indexes: HashMap<String, usize> = HashMap::new();
 
         // 3. Evaluate conditional exits without mutating the position.
         for mut order in conditional_orders {
-            if cancelled_ids.contains(&order.id) {
+            if cancelled_ids.contains(&order.id) || Self::entry_cancelled(&order, &cancelled_ids) {
                 continue;
             }
             if order.product_id != candle.product_id {
+                remaining_orders.push(order);
+                continue;
+            }
+            if order
+                .parent_order_id
+                .as_ref()
+                .is_some_and(|parent| pending_entry_ids.contains(parent))
+            {
                 remaining_orders.push(order);
                 continue;
             }
@@ -703,11 +731,14 @@ impl PyMatchingEngine {
                     .is_some_and(|position| {
                         position.side == order.side && position.quantity > Decimal::ZERO
                     });
-                let protects_pending_entry = pending_entries.contains(&(
-                    order.strategy_id.clone(),
-                    order.product_id.clone(),
-                    order.side.clone(),
-                ));
+                let protects_pending_entry = match &order.parent_order_id {
+                    Some(parent) => pending_entry_ids.contains(parent),
+                    None => pending_entries.contains(&(
+                        order.strategy_id.clone(),
+                        order.product_id.clone(),
+                        order.side.clone(),
+                    )),
+                };
                 return protects_current_position || protects_pending_entry;
             }
             let closed_with_position = matches!(order.order_type.as_str(), "MARKET" | "LIMIT")
@@ -720,6 +751,7 @@ impl PyMatchingEngine {
             }
             !closed_with_position
         });
+        remaining_orders.retain(|order| !Self::entry_cancelled(order, &cancelled_ids));
         self.account.open_orders = remaining_orders;
         if let Some(ledger) = self.account.spot_ledger.as_mut() {
             for cancelled_id in cancelled_ids {
@@ -755,6 +787,48 @@ impl PyMatchingEngine {
             candidate.fill_price > current.fill_price
         };
         worse_price || (candidate.fill_price == current.fill_price && candidate.fee > current.fee)
+    }
+
+    fn entry_cancelled(order: &Order, cancelled_ids: &HashSet<String>) -> bool {
+        order
+            .parent_order_id
+            .as_ref()
+            .is_some_and(|parent| cancelled_ids.contains(parent))
+    }
+
+    fn position_side(&self, order: &Order) -> Option<String> {
+        self.account
+            .positions
+            .get(&settlement::position_key(
+                &order.strategy_id,
+                &order.product_id,
+            ))
+            .map(|position| position.side.clone())
+    }
+
+    fn retire_closed_group(
+        closing: &Order,
+        limit_orders: &[Order],
+        conditional_orders: &[Order],
+        cancelled_ids: &mut HashSet<String>,
+    ) {
+        let same_group = |order: &&Order| {
+            order.strategy_id == closing.strategy_id && order.product_id == closing.product_id
+        };
+        let exits = limit_orders
+            .iter()
+            .filter(same_group)
+            .filter(|order| order.reduce_only);
+        let protections = conditional_orders
+            .iter()
+            .filter(same_group)
+            .filter(|order| {
+                order
+                    .parent_order_id
+                    .as_ref()
+                    .is_some_and(|parent| !limit_orders.iter().any(|entry| entry.id == *parent))
+            });
+        cancelled_ids.extend(exits.chain(protections).map(|order| order.id.clone()));
     }
 
     fn closing_quantity(&self, order: &Order, is_taker: bool) -> Decimal {
@@ -809,6 +883,7 @@ impl PyMatchingEngine {
             Ok(fee) => fee,
             Err(reason) => {
                 self.reject_order(&order, candle.timestamp, reason);
+                cancelled_ids.insert(order.id.clone());
                 return None;
             }
         };
@@ -1030,6 +1105,7 @@ mod tests {
             trailing_distance: None,
             linked_order_id: None,
             reduce_only: false,
+            parent_order_id: None,
         }
     }
 

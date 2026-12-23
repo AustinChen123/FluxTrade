@@ -525,6 +525,7 @@ mod tests {
                     trailing_distance: None,
                     linked_order_id: None,
                     reduce_only: false,
+                    parent_order_id: None,
                 });
                 Template {
                     key: ExternalExecutionKey {

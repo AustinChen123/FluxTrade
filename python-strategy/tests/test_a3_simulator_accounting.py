@@ -1,5 +1,7 @@
 from decimal import Decimal as D
 from typing import Any
+import fluxtrade_core
+import pytest
 from src.core.adapters.simulated import SimulatedAdapter
 from src.core.data_sources.memory import MemoryDataSource
 from src.core.models import Candlestick, Signal, SignalType as S
@@ -46,7 +48,7 @@ class Probe(BaseStrategy):
         ]
 
 
-def run(pid, bars, *books, fee="quote", maker=M, taker=K):
+def run(pid, bars, *books, fee="quote", maker=M, taker=K, cash=10000):
     cs = [
         Candlestick(
             product_id=pid,
@@ -81,6 +83,7 @@ def run(pid, bars, *books, fee="quote", maker=M, taker=K):
         data_source=MemoryDataSource(cs),
         fee_config={"maker": maker, "taker": taker},
         instrument_spec=spec,
+        initial_balance=D(cash),
         spot_fee_asset=fee,
     )
     ps = [Probe(f"s{n}", pid, b) for n, b in enumerate(books)]
@@ -417,3 +420,151 @@ def test_s4_dropped_exit_releases_its_hold(order_factory):
     assert [
         a.get_asset_balance("BTC", k) for k in ("total", "reserved", "available")
     ] == [1, 0, 1]
+
+
+def test_s5_unfilled_parent_take_profit_leaves_existing_long():
+    f, p, o, r = run(
+        PERP,
+        [Q] * 4,
+        [[(L, q1)], [(L, dict(quantity=1, price=80, stop_loss=70, take_profit=90))]],
+        taker=M,
+    )
+    assert len(f) == 1 and p == [("s0", "LONG", 1)]
+    assert o == [
+        ("s0", "buy", "LIMIT", 80, 1),
+        ("s0", "sell", "STOP_LOSS", 70, 1),
+        ("s0", "sell", "TAKE_PROFIT", 90, 1),
+    ]
+
+
+def test_s5_old_exit_limit_leaves_rebuy():
+    f, p, o, r = run(
+        PERP,
+        [Q, Q, Q, Q, (100, 111, 99)],
+        [[(L, q1)], [(X, dict(quantity=1, price=110))], [(X, q1), (L, q1)]],
+        taker=M,
+    )
+    assert len(f) == 3 and (p, o) == ([("s0", "LONG", 1)], [])
+
+
+def test_s5_new_exit_limit_closes_rebuy():
+    f, p, o, r = run(
+        PERP,
+        [Q, Q, Q, (100, 111, 99)],
+        [[(L, q1)], [(X, q1), (L, q1), (X, dict(quantity=1, price=110))]],
+        taker=M,
+    )
+    assert f[-1] == ("s0", "sell", 1, 110, D("0.11"), 3) and (p, o) == ([], [])
+
+
+def test_s5_partial_close_keeps_stop_and_other_strategy_untouched():
+    f, p, o, r = run(
+        PERP,
+        [Q] * 4,
+        [[(L, dict(quantity=2, stop_loss=90))], [(X, q1)]],
+        [[(L, dict(quantity=1, stop_loss=80))]],
+        [[(L, dict(quantity=1, stop_loss=70))], [(X, q1), (L, q1)]],
+        taker=M,
+    )
+    assert o == [("s0", "sell", "STOP_LOSS", 90, 2), ("s1", "sell", "STOP_LOSS", 80, 1)]
+    assert p == [("s0", "LONG", 1), ("s1", "LONG", 1), ("s2", "LONG", 1)]
+
+
+def test_s5_short_rebuy_retires_old_stop():
+    f, p, o, r = run(
+        PERP,
+        [Q, Q, Q, (100, 111, 99)],
+        [
+            [(H, dict(quantity=1, stop_loss=110))],
+            [(XS, q1), (H, dict(quantity=1, stop_loss=130))],
+        ],
+        taker=M,
+    )
+    assert (
+        len(f) == 3
+        and p == [("s0", "SHORT", 1)]
+        and o == [("s0", "buy", "STOP_LOSS", 130, 1)]
+    )
+
+
+def test_s5_reversal_retires_old_stop_keeps_new():
+    f, p, o, r = run(
+        PERP,
+        [Q] * 4,
+        [
+            [(L, dict(quantity=1, stop_loss=90))],
+            [(H, dict(quantity=2, stop_loss=130)), (L, dict(quantity=2, stop_loss=70))],
+        ],
+        taker=M,
+    )
+    assert p == [("s0", "LONG", 1)] and o == [("s0", "sell", "STOP_LOSS", 70, 2)]
+
+
+def test_s5_dropped_entry_protection_leaves_other_long():
+    books = [
+        [
+            (L, dict(quantity=1, price=77, take_profit=90)),
+            (H, dict(quantity=1, price=102, take_profit=98)),
+        ],
+        [(L, q1)],
+    ]
+    f, p, o, r = run(PERP, [Q, (100, 103, 97), Q, Q], books, taker=M)
+    assert p == [("s0", "LONG", 1)] and o == []
+
+
+def _rejected_entry_keeps_first_long(bars, entry):
+    f, p, o, r = run(
+        SPOT, bars, [[(L, q1)], [(L, entry)]], maker=D(0), taker=D(0), cash=150
+    )
+    assert [x[1:4] for x in f] == [("buy", 1, 100)] and len(r[0]) == 1
+    assert p == [("s0", "LONG", 1)] and o == []
+
+
+@pytest.mark.parametrize(
+    "bars",
+    [[Q, Q, Q, (100, 101, 69), Q], [Q, Q, (100, 101, 69), Q]],
+    ids=["later", "same"],
+)
+def test_s5_rejected_market_entry_protection_is_cancelled(bars):
+    _rejected_entry_keeps_first_long(
+        bars, dict(quantity=1, stop_loss=70, take_profit=200)
+    )
+
+
+@pytest.mark.parametrize(
+    "bars",
+    [[Q, Q, (100, 101, 79), (100, 121, 99), Q], [Q, Q, (100, 121, 79), Q]],
+    ids=["later", "same"],
+)
+def test_s5_rejected_limit_entry_protection_is_cancelled(bars):
+    _rejected_entry_keeps_first_long(bars, dict(quantity=1, price=80, take_profit=120))
+
+
+def test_s5_unpriceable_market_entry_protection_is_cancelled():
+    engine = fluxtrade_core.PyMatchingEngine(
+        "1000", market_slippage_bps="10000", market_slippage_price_tick="1"
+    )
+
+    def order(order_id, side, order_type, price="0", **k):
+        engine.submit_order(
+            fluxtrade_core.Order(
+                order_id, PERP, side, order_type, price, "1", T0, strategy_id="s0", **k
+            )
+        )
+
+    def bar(i, high):
+        return engine.on_candle(
+            fluxtrade_core.Candlestick(
+                PERP, "1m", T0 + i * DT, "100", str(high), "99", "100", "1"
+            )
+        )
+
+    order("first", "SHORT", "LIMIT", price="100")
+    assert [x.order_id for x in bar(1, 101)] == ["first"]
+    order("entry", "SHORT", "MARKET")
+    order("stop", "SHORT", "STOP_LOSS", trigger_price="110", parent_order_id="entry")
+    assert bar(2, 101) == []
+    assert bar(3, 111) == []
+    assert [(p.side, p.quantity) for p in engine.get_positions().values()] == [
+        ("SHORT", "1")
+    ]

@@ -132,43 +132,23 @@ REOPENED = (*CLOSED, (BUY, OPEN, 2))
 KEEP = (SELL, "STOP_LOSS", None, NEW_STOP, ONE)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="AUDIT-B-09: same-open rebuy keeps old stop 90 alongside its own 70",
-)
 def test_same_open_rebuy_retires_only_old_stop() -> None:
     _check(((LONG,), (EXIT, PROTECTED)), (QUIET,), REOPENED, (KEEP,))
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="AUDIT-B-09: old stop sells the unprotected rebuy at 90 on the same bar",
-)
 def test_same_open_rebuy_survives_old_stop_touch() -> None:
     _check(((LONG,), (EXIT, REBUY)), (TOUCH,), REOPENED)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="AUDIT-B-09: old stop sells the protected rebuy at 90 on the next bar",
-)
 def test_rebuy_survives_next_bar_old_stop_touch() -> None:
     _check(((LONG,), (EXIT, PROTECTED)), (QUIET, TOUCH), REOPENED, (KEEP,))
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="AUDIT-C-02: pending buy at 80 retains old stop 95 alongside its own 70",
-)
 def test_resting_buy_retains_only_its_own_stop() -> None:
     limit = (BUY, "LIMIT", LIMIT, None, ONE)
     _check(((FIRST, PENDING), (EXIT,)), (QUIET,), CLOSED, (limit, KEEP))
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="AUDIT-C-02: old stop sells the new limit fill at 90 after buying at 80",
-)
 def test_resting_buy_fill_survives_old_stop_gap() -> None:
     _check(((FIRST, RESTING), (EXIT,)), (QUIET, GAP), (*CLOSED, (BUY, LIMIT, 3)))
 

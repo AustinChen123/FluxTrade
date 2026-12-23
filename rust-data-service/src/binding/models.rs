@@ -190,13 +190,15 @@ pub struct Order {
     pub linked_order_id: Option<String>,
     #[pyo3(get, set)]
     pub reduce_only: bool,
+    #[pyo3(get, set)]
+    pub parent_order_id: Option<String>,
 }
 
 #[pymethods]
 impl Order {
     #[new]
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (id, product_id, side, order_type, price, quantity, timestamp, trigger_price=None, trailing_distance=None, linked_order_id=None, strategy_id="".to_string(), reduce_only=false))]
+    #[pyo3(signature = (id, product_id, side, order_type, price, quantity, timestamp, trigger_price=None, trailing_distance=None, linked_order_id=None, strategy_id="".to_string(), reduce_only=false, parent_order_id=None))]
     fn new(
         id: String,
         product_id: String,
@@ -210,6 +212,7 @@ impl Order {
         linked_order_id: Option<String>,
         strategy_id: String,
         reduce_only: bool,
+        parent_order_id: Option<String>,
     ) -> PyResult<Self> {
         Ok(Order {
             id,
@@ -224,6 +227,7 @@ impl Order {
             trailing_distance: parse_optional_decimal(trailing_distance, "trailing_distance")?,
             linked_order_id,
             reduce_only,
+            parent_order_id,
         })
     }
 
@@ -502,6 +506,7 @@ mod tests {
             trailing_distance: Some(dec!(1000)),
             linked_order_id: Some("o2".to_string()),
             reduce_only: false,
+            parent_order_id: None,
         };
         assert_eq!(o.trigger_price, Some(dec!(49000)));
         assert_eq!(o.trailing_distance, Some(dec!(1000)));
@@ -524,6 +529,7 @@ mod tests {
             trailing_distance: None,
             linked_order_id: None,
             reduce_only: false,
+            parent_order_id: None,
         };
         assert!(o.trigger_price.is_none());
         assert!(o.trailing_distance.is_none());
@@ -587,6 +593,7 @@ mod tests {
             trailing_distance: None,
             linked_order_id: Some("linked".to_string()),
             reduce_only: false,
+            parent_order_id: None,
         };
         let mut o2 = o1.clone();
         o2.id = "cloned".to_string();
