@@ -1629,6 +1629,7 @@ async fn login_response_timeout_cancellation_settles_guard_once() {
     let (_temp, path) = ledger_path();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ws://{}", listener.local_addr().unwrap());
+    let (login_received, login_was_received) = tokio::sync::oneshot::channel();
     let server = tokio::spawn(async move {
         let mut discovery = accept_async(listener.accept().await.unwrap().0)
             .await
@@ -1659,18 +1660,21 @@ async fn login_response_timeout_cancellation_settles_guard_once() {
         let mut login = accept_async(listener.accept().await.unwrap().0)
             .await
             .unwrap();
+        assert_template(login.next().await.unwrap().unwrap(), 10);
+        login_received.send(()).unwrap();
         let _ = login.next().await;
-        tokio::time::sleep(Duration::from_millis(250)).await;
     });
-    let result = tokio::time::timeout(
-        Duration::from_millis(80),
-        connect(&url, login(), Duration::from_secs(2)),
-    )
-    .await;
-    if let Ok(Err(error)) = &result {
-        panic!("connect failed before cancellation: {error:#}");
-    }
-    assert!(result.is_err());
+    let task = tokio::spawn(async move {
+        connect(&url, login(), Duration::from_secs(2))
+            .await
+            .map(drop)
+    });
+    tokio::time::timeout(Duration::from_secs(5), login_was_received)
+        .await
+        .unwrap()
+        .unwrap();
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
     server.await.unwrap();
     let content = std::fs::read_to_string(&path).unwrap();
     assert_eq!(content.matches("\"event\":\"disconnect\"").count(), 1);
@@ -1714,16 +1718,15 @@ async fn initial_heartbeat_timeout_cancellation_after_login_ok_settles_guard_onc
     let reached_login_ok = std::sync::Arc::new(tokio::sync::Notify::new());
     super::super::login_ledger::pause_before_heartbeat_for_test(Some(reached_login_ok.clone()));
     let task = tokio::spawn(async move {
-        tokio::time::timeout(
-            Duration::from_millis(100),
-            connect(&url, login(), Duration::from_secs(2)),
-        )
-        .await
+        connect(&url, login(), Duration::from_secs(2))
+            .await
+            .map(drop)
     });
     tokio::time::timeout(Duration::from_secs(2), reached_login_ok.notified())
         .await
         .unwrap();
-    assert!(task.await.unwrap().is_err());
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
     super::super::login_ledger::pause_before_heartbeat_for_test(None);
     tokio::time::timeout(Duration::from_secs(5), server)
         .await
@@ -2479,11 +2482,17 @@ async fn ledger_order_stage_failure_still_hands_the_logout_to_the_finisher() {
 async fn script_pnl_stage(
     listener: TcpListener,
     rp_code: Vec<String>,
+    profile: std::sync::Arc<super::super::config::TestProfile>,
+    order_server: tokio::task::JoinHandle<()>,
 ) -> tokio_tungstenite::WebSocketStream<tokio::net::TcpStream> {
     use futures_util::SinkExt;
     let mut socket = serve_handshake(&listener, 30.0).await;
     super::tests::send_heartbeat_response(&mut socket).await;
     next_binary(&mut socket).await; // PNL snapshot request
+    order_server.await.unwrap();
+    while !ledger_order_entries(&profile.profile).is_empty() {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
     socket
         .send(tokio_tungstenite::tungstenite::Message::Binary(
             codec::encode(&protocol::ResponsePnLPositionSnapshot {
@@ -2532,9 +2541,10 @@ async fn run_ledger_through_pnl_stage(
     });
     let (got12_tx, got12_rx) = tokio::sync::oneshot::channel();
     let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+    let pnl_profile = std::sync::Arc::clone(&profile);
     let pnl_server = tokio::spawn(async move {
         confirm_ledger_logout(
-            script_pnl_stage(pnl_listener, rp_code).await,
+            script_pnl_stage(pnl_listener, rp_code, pnl_profile, order_server).await,
             got12_tx,
             reply_rx,
         )
@@ -2548,7 +2558,6 @@ async fn run_ledger_through_pnl_stage(
     )
     .await;
     order12_rx.await.unwrap();
-    order_server.await.unwrap();
     (profile, result, pnl_server, got12_rx, reply_tx)
 }
 
