@@ -259,7 +259,7 @@ impl Writer {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::collections::VecDeque;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
@@ -271,11 +271,11 @@ mod tests {
     const DEC_23_2026_16H: i64 = 1_798_041_600 * 1_000_000_000;
 
     #[derive(Debug, PartialEq)]
-    struct Record {
-        seq: u64,
-        ts_recv_ns: i64,
-        kind: u8,
-        body: Vec<u8>,
+    pub(in super::super) struct Record {
+        pub(in super::super) seq: u64,
+        pub(in super::super) ts_recv_ns: i64,
+        pub(in super::super) kind: u8,
+        pub(in super::super) body: Vec<u8>,
     }
 
     fn scan(bytes: &[u8]) -> (Vec<Record>, Option<usize>) {
@@ -335,7 +335,7 @@ mod tests {
             .collect()
     }
 
-    fn read_run(root: &Path, run_id: &str) -> Vec<Record> {
+    pub(in super::super) fn read_run(root: &Path, run_id: &str) -> Vec<Record> {
         let mut records: Vec<Record> = Vec::new();
         for (_, path) in run_files(root, run_id) {
             for record in read_file(&fs::read(path).unwrap()) {
