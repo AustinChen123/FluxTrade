@@ -214,6 +214,7 @@ where
             |payload| handle_frame(&lake, contracts, payload),
             ReconnectRuntimeConfig::new(RESPONSE_TIMEOUT, policy, clock.clone())
                 .with_maintenance_poll_delay(maintenance_poll)
+                .without_verification_budget()
                 .with_stop(stop.clone()),
         )
         .await;
@@ -262,7 +263,7 @@ mod tests {
         }
     }
 
-    async fn serve_session(listener: &TcpListener) -> Socket {
+    async fn receive_login(listener: &TcpListener) -> Socket {
         let (stream, _) = listener.accept().await.unwrap();
         let mut discovery = accept_async(stream).await.unwrap();
         assert_eq!(
@@ -283,6 +284,11 @@ mod tests {
         let login: protocol::RequestLogin = codec::decode(&receive(&mut socket).await).unwrap();
         assert_eq!((login.template_id, login.infra_type), (10, Some(1)));
         assert_eq!(login.aggregated_quotes, Some(false));
+        socket
+    }
+
+    async fn serve_session(listener: &TcpListener) -> Socket {
+        let mut socket = receive_login(listener).await;
         let accepted = protocol::ResponseLogin {
             template_id: 11,
             rp_code: vec!["0".into()],
@@ -598,21 +604,19 @@ mod tests {
 
     const TEST_POLL: Duration = Duration::from_millis(600);
 
-    async fn three_failures_then_serve(listener: &TcpListener) -> Socket {
-        for _ in 0..3 {
-            drop(listener.accept().await.unwrap());
-        }
-        assert!(
-            timeout(TEST_POLL / 2, listener.accept()).await.is_err(),
-            "the fourth try did not wait"
-        );
-        timeout(Duration::from_secs(5), serve_session(listener))
-            .await
-            .expect("no try after the delay")
+    async fn five_failures_then_serve(listener: &TcpListener) -> Socket {
+        timeout(Duration::from_secs(5), async {
+            for _ in 0..5 {
+                drop(listener.accept().await.unwrap());
+            }
+            serve_session(listener).await
+        })
+        .await
+        .expect("the collector stopped trying while open")
     }
 
     #[tokio::test]
-    async fn collector_records_again_after_three_failures_at_a_break() {
+    async fn collector_records_again_after_five_failures_at_a_break() {
         let _guard = crate::process_guard::flock();
         let temp = tempdir().unwrap();
         let (listener, profile) = local_profile().await;
@@ -643,7 +647,7 @@ mod tests {
                 "a connection while closed"
             );
             closed.store(false, Ordering::SeqCst);
-            let mut socket = three_failures_then_serve(&listener).await;
+            let mut socket = five_failures_then_serve(&listener).await;
             for frame in market_frames(200) {
                 send(&mut socket, frame).await;
             }
@@ -693,7 +697,7 @@ mod tests {
                 "a connection while closed"
             );
             closed.store(false, Ordering::SeqCst);
-            let mut socket = three_failures_then_serve(&listener).await;
+            let mut socket = five_failures_then_serve(&listener).await;
             for frame in market_frames(100) {
                 send(&mut socket, frame).await;
             }
@@ -714,6 +718,102 @@ mod tests {
             .map(|record| record.body)
             .collect();
         assert_eq!(recorded, market_frames(100));
+    }
+
+    #[tokio::test]
+    async fn collector_failures_at_an_open_never_pass_the_login_quota() {
+        let _guard = crate::process_guard::flock();
+        let temp = tempdir().unwrap();
+        let (listener, profile) = local_profile().await;
+        let lake = Lake::open(temp.path().to_path_buf());
+        let (stop_tx, stop) = watch::channel(false);
+        let closed = Arc::new(AtomicBool::new(true));
+        let contracts = contracts();
+        let policy =
+            ReconnectPolicy::new(Duration::from_millis(10), Duration::from_millis(10)).unwrap();
+        let recording = record(
+            &profile.profile,
+            &contracts,
+            lake,
+            policy,
+            TEST_POLL,
+            gated_clock(&closed),
+            stop,
+        );
+        let server = async {
+            closed.store(false, Ordering::SeqCst);
+            let mut socket = five_failures_then_serve(&listener).await;
+            for login in 1..=4 {
+                send(&mut socket, vec![0xff]).await;
+                confirm_logout(&mut socket).await;
+                drop(socket);
+                if login == 4 {
+                    break;
+                }
+                socket = timeout(Duration::from_secs(5), serve_session(&listener))
+                    .await
+                    .expect("no login inside the quota");
+            }
+            assert!(
+                timeout(TEST_POLL * 2, listener.accept()).await.is_err(),
+                "a connection past the login quota"
+            );
+            assert!(!stop_tx.is_closed(), "the collector exited");
+            stop_tx.send(true).unwrap();
+        };
+        let (result, ()) = timeout(Duration::from_secs(30), async {
+            tokio::join!(recording, server)
+        })
+        .await
+        .expect("the collector or the scripted server hung");
+        result.unwrap();
+    }
+
+    #[tokio::test]
+    async fn collector_sends_no_second_login_after_a_lost_or_refused_one() {
+        let _guard = crate::process_guard::flock();
+        for refusal in [None, Some("13")] {
+            let temp = tempdir().unwrap();
+            let (listener, profile) = local_profile().await;
+            let lake = Lake::open(temp.path().to_path_buf());
+            let run_id = lake.run_id().to_owned();
+            let (stop_tx, stop) = watch::channel(false);
+            let server = async {
+                let mut socket = receive_login(&listener).await;
+                if let Some(code) = refusal {
+                    let refused = protocol::ResponseLogin {
+                        template_id: 11,
+                        rp_code: vec![code.into()],
+                        ..Default::default()
+                    };
+                    send(&mut socket, codec::encode(&refused).unwrap()).await;
+                }
+                drop(socket);
+                assert!(
+                    timeout(Duration::from_millis(500), listener.accept())
+                        .await
+                        .is_err(),
+                    "a second login after {refusal:?}"
+                );
+                assert!(!stop_tx.is_closed(), "the collector exited");
+                stop_tx.send(true).unwrap();
+            };
+            record_against(&profile, lake, Duration::from_millis(10), stop, server)
+                .await
+                .unwrap();
+
+            let events = events(temp.path(), &run_id);
+            let last = events
+                .iter()
+                .rev()
+                .find(|event| event["event"] == "session_error")
+                .expect("no retry was recorded");
+            assert_eq!(
+                last["text"].as_str().unwrap().contains("latched"),
+                refusal.is_some(),
+                "{last}"
+            );
+        }
     }
 
     async fn force_logout(listener: &TcpListener) {

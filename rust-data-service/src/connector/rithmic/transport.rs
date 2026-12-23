@@ -727,6 +727,7 @@ pub(crate) struct ReconnectRuntimeConfig<N> {
     policy: ReconnectPolicy,
     maintenance_now: N,
     maintenance_poll_delay: Duration,
+    verification_budget: bool,
     stop: Option<tokio::sync::watch::Receiver<bool>>,
 }
 
@@ -741,6 +742,7 @@ impl<N> ReconnectRuntimeConfig<N> {
             policy,
             maintenance_now,
             maintenance_poll_delay: MAINTENANCE_POLL_DELAY,
+            verification_budget: true,
             stop: None,
         }
     }
@@ -752,6 +754,11 @@ impl<N> ReconnectRuntimeConfig<N> {
 
     pub(crate) fn with_maintenance_poll_delay(mut self, delay: Duration) -> Self {
         self.maintenance_poll_delay = delay;
+        self
+    }
+
+    pub(crate) fn without_verification_budget(mut self) -> Self {
+        self.verification_budget = false;
         self
     }
 }
@@ -812,6 +819,7 @@ where
         policy,
         maintenance_now,
         maintenance_poll_delay,
+        verification_budget,
         mut stop,
     } = runtime;
     let maintenance_now = Arc::new(maintenance_now);
@@ -973,7 +981,7 @@ where
         let mut delay = backoffs.next_delay(retry_cause);
         prepare_connection(ConnectionPreparation::Retry)
             .context("Rithmic retry preparation failed")?;
-        if maintenance_recovery.transport_failure_exhausted() {
+        if verification_budget && maintenance_recovery.transport_failure_exhausted() {
             if maintenance_recovery.failed_attempts == POST_MAINTENANCE_VERIFICATION_ATTEMPTS {
                 warn!(
                     attempts = POST_MAINTENANCE_VERIFICATION_ATTEMPTS,
