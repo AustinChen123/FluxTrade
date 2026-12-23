@@ -160,11 +160,17 @@ pub(crate) struct LoginParameters {
     app_version: String,
     plant: Plant,
     session_registry: Option<(PathBuf, String)>,
+    aggregated_quotes: Option<bool>,
 }
 
 impl LoginParameters {
     pub(crate) fn with_session_registry(mut self, dir: PathBuf, profile: String) -> Self {
         self.session_registry = Some((dir, profile));
+        self
+    }
+
+    pub(crate) fn with_full_quotes(mut self) -> Self {
+        self.aggregated_quotes = Some(false);
         self
     }
 
@@ -217,6 +223,7 @@ impl LoginParameters {
             app_version,
             plant,
             session_registry: None,
+            aggregated_quotes: None,
         })
     }
 }
@@ -299,7 +306,7 @@ impl RithmicSession {
             mac_addr: vec![],
             os_version: None,
             os_platform: None,
-            aggregated_quotes: None,
+            aggregated_quotes: self.login.aggregated_quotes,
         })?;
         self.state = SessionState::AwaitingLogin;
         Ok(frame)
@@ -691,6 +698,21 @@ mod tests {
         login_session.begin_login().unwrap();
 
         [discovery, login_session]
+    }
+
+    #[test]
+    fn other_logins_unchanged() {
+        for plant in [Plant::Ticker, Plant::Order, Plant::History, Plant::Pnl] {
+            let mut session = RithmicSession::new(login(plant));
+            session.begin_system_info().unwrap();
+            session
+                .accept_system_info(&system_info(&["test-system"], "0"))
+                .unwrap();
+            session.mark_reconnected().unwrap();
+            let request: protocol::RequestLogin =
+                codec::decode(&session.begin_login().unwrap()).unwrap();
+            assert_eq!(request.aggregated_quotes, None, "{plant:?}");
+        }
     }
 
     #[test]

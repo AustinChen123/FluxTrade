@@ -190,7 +190,7 @@ where
     loop {
         let result = transport::run_with_reconnect(
             &runtime.url,
-            runtime.login.clone(),
+            runtime.login.clone().with_full_quotes(),
             startup.clone(),
             |preparation| {
                 match preparation {
@@ -282,6 +282,7 @@ mod tests {
         let mut socket = accept_async(stream).await.unwrap();
         let login: protocol::RequestLogin = codec::decode(&receive(&mut socket).await).unwrap();
         assert_eq!((login.template_id, login.infra_type), (10, Some(1)));
+        assert_eq!(login.aggregated_quotes, Some(false));
         let accepted = protocol::ResponseLogin {
             template_id: 11,
             rp_code: vec!["0".into()],
