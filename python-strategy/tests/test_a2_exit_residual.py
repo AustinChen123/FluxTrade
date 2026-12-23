@@ -106,16 +106,10 @@ def _assert_ledger(result: dict, sell: Decimal, sell_bar: int) -> None:
     assert endpoint.working_orders == ()
 
 
-@pytest.mark.xfail(
-    strict=True, reason="AUDIT-B-01: second market exit opens a short and charges a fee"
-)
 def test_two_market_exits_in_one_batch() -> None:
     _assert_ledger(_run((EXIT, EXIT)), ONE, 2)
 
 
-@pytest.mark.xfail(
-    strict=True, reason="AUDIT-C-01: resting exit opens a short after market close"
-)
 def test_resting_exit_touched_after_market_close() -> None:
     before = _run((RESTING,))["endpoint_state"]
     (position,) = before.positions

@@ -255,3 +255,165 @@ def test_s3_stop_close_releases_dropped_limit_hold(order_factory):
     assert [
         a.get_asset_balance("BTC", k) for k in ("total", "reserved", "available")
     ] == [1, 0, 1]
+
+
+def test_s4_market_exit_not_blocked_by_own_limit():
+    f, p, o, r = run(
+        SPOT, [Q] * 5, [[(L, q1)], [(X, dict(quantity=1, price=110))], [(X, q1)]]
+    )
+    assert f == [
+        ("s0", "buy", 1, 100, D("0.2"), 1),
+        ("s0", "sell", 1, 100, D("0.2"), 3),
+    ] and (p, o, r) == ([], [], [[]])
+
+
+def test_s4_short_double_exit():
+    f, p, o, r = run(PERP, [Q] * 4, [[(H, q1)], [(XS, q1), (XS, q1)]], taker=M)
+    assert f == [
+        ("s0", "sell", 1, 100, D("0.1"), 1),
+        ("s0", "buy", 1, 100, D("0.1"), 2),
+    ] and (p, o) == ([], [])
+
+
+def test_s4_limit_exit_clamped_to_residual():
+    f, p, o, r = run(
+        PERP,
+        [Q, Q, Q, Q, (100, 111, 99), (100, 111, 99)],
+        [[(L, dict(quantity=2))], [(X, dict(quantity=2, price=110))], [(X, q1)]],
+        taker=M,
+    )
+    assert f[1:] == [
+        ("s0", "sell", 1, 100, D("0.1"), 3),
+        ("s0", "sell", 1, 110, D("0.11"), 4),
+    ] and (p, o) == ([], [])
+
+
+def test_s4_exit_limit_after_flat_is_dropped():
+    f, p, o, r = run(
+        PERP,
+        [Q, Q, Q, (100, 111, 99)],
+        [[(L, q1)], [(X, q1), (X, dict(quantity=1, price=110))]],
+        taker=M,
+    )
+    assert len(f) == 2 and (p, o) == ([], [])
+
+
+def test_s4_exit_after_reversal_does_not_add_short():
+    f, p, o, r = run(
+        PERP, [Q] * 4, [[(L, q1)], [(H, dict(quantity=2)), (X, q1)]], taker=M
+    )
+    assert [x[1:3] for x in f] == [("buy", 1), ("sell", 2)] and p == [
+        ("s0", "SHORT", 1)
+    ]
+
+
+def test_s4_reversal_stop_covers_residual():
+    f, p, o, r = run(
+        PERP,
+        [Q, Q, Q, (100, 111, 99)],
+        [[(L, q1)], [(H, dict(quantity=2, stop_loss=110))]],
+        taker=M,
+    )
+    assert f[-1] == ("s0", "buy", 1, 110, D("0.11"), 3) and (p, o) == ([], [])
+
+
+def test_s4_base_fee_stop_and_dust():
+    f, p, o, r = run(
+        SPOT,
+        [Q, Q, (100, 101, 89), Q],
+        [[(L, dict(quantity=1, stop_loss=90))]],
+        fee="base",
+    )
+    assert f[-1] == ("s0", "sell", D("0.996"), 90, D("0.001992"), 2) and r == [[]]
+    assert p == [("s0", "LONG", D("0.998") - D("0.996") * D("1.002"))]
+
+
+def test_s4_base_fee_dust_stop_is_rejected_not_filled():
+    f, p, o, r = run(
+        SPOT,
+        [Q, Q, Q, (100, 101, 89), Q],
+        [[(L, dict(quantity=1, stop_loss=90))], [(X, dict(quantity=None))]],
+        fee="base",
+    )
+    assert (
+        len(f) == 2 and len(r[0]) == 1 and "insufficient strategy position" in r[0][0]
+    )
+
+
+def test_s4_base_fee_limit_exit_uses_maker_step():
+    f, p, o, r = run(
+        SPOT,
+        [Q, Q, Q, (100, 111, 99), Q],
+        [[(L, q1)], [(X, dict(quantity=None, price=110))]],
+        fee="base",
+    )
+    assert f[-1][2:] == (D("0.997"), 110, D("0.000997"), 3) and r == [[]]
+
+
+def test_s4_exit_limit_touched_on_the_closing_candle_does_not_open():
+    f, p, o, r = run(
+        PERP,
+        [Q, Q, (100, 111, 99), Q],
+        [[(L, q1)], [(X, q1), (X, dict(quantity=1, price=110))]],
+        taker=M,
+    )
+    assert len(f) == 2 and (p, o) == ([], [])
+
+
+def test_s4_plain_reversal_limit_keeps_its_size():
+    f, p, o, r = run(
+        PERP,
+        [Q, Q, (100, 111, 99), Q],
+        [[(L, q1)], [(H, dict(quantity=2, price=110))]],
+        taker=M,
+    )
+    assert f[-1] == ("s0", "sell", 2, 110, D("0.22"), 2) and p == [("s0", "SHORT", 1)]
+
+
+def test_s4_dropped_exit_releases_its_hold(order_factory):
+    spec = InstrumentSpec(
+        product_id=SPOT,
+        exchange="binance",
+        symbol="BTC/USDT",
+        base="BTC",
+        quote="USDT",
+        quantity_step=D("0.001"),
+        price_tick=D(1),
+    )
+    a = SimulatedAdapter(D(1000), instrument_spec=spec)
+
+    def place(order_type, side, sid, **k):
+        o = order_factory(
+            product_id=SPOT,
+            order_type=order_type,
+            side=side,
+            quantity=D(1),
+            strategy_id=sid,
+            **k,
+        )
+        if side == "sell":
+            o.intent_payload = {"reduce_only": True}
+        a.place_order(o)
+
+    def bar(i):
+        return Candlestick(
+            product_id=SPOT,
+            timeframe="1m",
+            timestamp=T0 + i * DT,
+            open=D(100),
+            high=D(101),
+            low=D(99),
+            close=D(100),
+            volume=D(1),
+        )
+
+    place("limit", "buy", "A", price=D(100))
+    place("limit", "buy", "B", price=D(100))
+    a.on_market_data(bar(1))
+    place("market", "sell", "A", price=D(100))
+    place("market", "sell", "A", price=D(100))
+    assert len(a.on_market_data(bar(2))) == 1
+    assert not a.get_matching_open_orders()
+    assert [
+        a.get_asset_balance("BTC", k) for k in ("total", "reserved", "available")
+    ] == [1, 0, 1]

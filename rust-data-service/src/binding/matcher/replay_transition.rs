@@ -524,6 +524,7 @@ mod tests {
                     trigger_price: None,
                     trailing_distance: None,
                     linked_order_id: None,
+                    reduce_only: false,
                 });
                 Template {
                     key: ExternalExecutionKey {

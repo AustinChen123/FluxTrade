@@ -213,6 +213,12 @@ class SimulatedAdapter(IExchangeAdapter):
                 if market_slippage_price_tick is not None
                 else None
             ),
+            spot_quantity_step=(
+                str(self._cash_spot_spec.quantity_step)
+                if self._cash_spot_spec
+                and self._cash_spot_spec.quantity_step is not None
+                else None
+            ),
         )
         self._contract_multiplier = contract_multiplier
         self._precision_codec = precision_codec
@@ -818,6 +824,7 @@ class SimulatedAdapter(IExchangeAdapter):
             trigger_price=trigger_price,
             trailing_distance=trailing_distance,
             linked_order_id=linked_order_id,
+            reduce_only=(order.intent_payload or {}).get("reduce_only") is True,
         )
         if self._rust_supports_strategy_id:
             kwargs["strategy_id"] = order.strategy_id or ""

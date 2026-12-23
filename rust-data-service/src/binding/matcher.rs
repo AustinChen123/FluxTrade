@@ -56,6 +56,7 @@ impl SettlementModel {
 
 struct ExitCandidate {
     order: Order,
+    quantity: Decimal,
     fill_price: Decimal,
     fee: Decimal,
     is_taker: bool,
@@ -83,7 +84,7 @@ pub struct PyMatchingEngine {
 impl PyMatchingEngine {
     #[new]
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (initial_balance, maker_fee="0".to_string(), taker_fee="0".to_string(), contract_multiplier="1".to_string(), fee_model="percentage_notional".to_string(), settlement_model="derivatives".to_string(), base_asset="".to_string(), quote_asset="".to_string(), spot_fee_asset="quote".to_string(), market_slippage_bps="0".to_string(), market_slippage_price_tick=None))]
+    #[pyo3(signature = (initial_balance, maker_fee="0".to_string(), taker_fee="0".to_string(), contract_multiplier="1".to_string(), fee_model="percentage_notional".to_string(), settlement_model="derivatives".to_string(), base_asset="".to_string(), quote_asset="".to_string(), spot_fee_asset="quote".to_string(), market_slippage_bps="0".to_string(), market_slippage_price_tick=None, spot_quantity_step=None))]
     fn new(
         initial_balance: String,
         maker_fee: String,
@@ -96,6 +97,7 @@ impl PyMatchingEngine {
         spot_fee_asset: String,
         market_slippage_bps: String,
         market_slippage_price_tick: Option<String>,
+        spot_quantity_step: Option<String>,
     ) -> PyResult<Self> {
         let initial_balance = parse_decimal(&initial_balance, "initial_balance")?;
         let contract_multiplier = parse_decimal(&contract_multiplier, "contract_multiplier")?;
@@ -138,8 +140,16 @@ impl PyMatchingEngine {
             let fee_asset = SpotFeeAsset::parse(&spot_fee_asset)
                 .map_err(pyo3::exceptions::PyValueError::new_err)?;
             Some(
-                CashSpotLedger::new(initial_balance, base_asset, quote_asset, fee_asset)
-                    .map_err(pyo3::exceptions::PyValueError::new_err)?,
+                CashSpotLedger::new(
+                    initial_balance,
+                    base_asset,
+                    quote_asset,
+                    fee_asset,
+                    spot_quantity_step
+                        .map(|value| parse_decimal(&value, "spot_quantity_step"))
+                        .transpose()?,
+                )
+                .map_err(pyo3::exceptions::PyValueError::new_err)?,
             )
         } else {
             None
@@ -464,13 +474,20 @@ impl PyMatchingEngine {
         conditional_orders.sort_by_key(Self::conditional_priority);
 
         // 1. Process Market Orders (taker fee, fill at open)
-        for order in market_orders {
+        for mut order in market_orders {
             if cancelled_ids.contains(&order.id) {
                 continue;
             }
             if order.product_id != candle.product_id {
                 remaining_orders.push(order);
                 continue;
+            }
+            if order.reduce_only {
+                order.quantity = self.closing_quantity(&order, true);
+                if order.quantity.is_zero() {
+                    cancelled_ids.insert(order.id.clone());
+                    continue;
+                }
             }
 
             let fill_price = match self.market_fill_price(candle.open, &order.side) {
@@ -506,7 +523,7 @@ impl PyMatchingEngine {
 
         let (closing_limit_orders, opening_limit_orders): (Vec<_>, Vec<_>) = limit_orders
             .into_iter()
-            .partition(|order| self.reduces_current_position(order));
+            .partition(|order| order.reduce_only || self.reduces_current_position(order));
 
         // 2. Fill entries before evaluating their protection on the same candle.
         for order in opening_limit_orders {
@@ -570,10 +587,12 @@ impl PyMatchingEngine {
                     continue;
                 }
             };
-            let fee = settlement::calculate_fee(self, fill_price, order.quantity, true);
+            let quantity = self.closing_quantity(&order, true);
+            let fee = settlement::calculate_fee(self, fill_price, quantity, true);
             Self::consider_exit_candidate(
                 ExitCandidate {
                     order,
+                    quantity,
                     fill_price,
                     fee,
                     is_taker: true,
@@ -608,10 +627,16 @@ impl PyMatchingEngine {
                 continue;
             };
             let fill_price = order.price;
-            let fee = settlement::calculate_fee(self, fill_price, order.quantity, false);
+            let quantity = if order.reduce_only {
+                self.closing_quantity(&order, false)
+            } else {
+                order.quantity
+            };
+            let fee = settlement::calculate_fee(self, fill_price, quantity, false);
             Self::consider_exit_candidate(
                 ExitCandidate {
                     order,
+                    quantity,
                     fill_price,
                     fee,
                     is_taker: false,
@@ -624,7 +649,8 @@ impl PyMatchingEngine {
             );
         }
 
-        for candidate in selected_exit_candidates {
+        for mut candidate in selected_exit_candidates {
+            candidate.order.quantity = candidate.quantity;
             let fee = match settlement::settle_fill(
                 self,
                 &candidate.order,
@@ -687,7 +713,8 @@ impl PyMatchingEngine {
             let closed_with_position = matches!(order.order_type.as_str(), "MARKET" | "LIMIT")
                 && closed_position_sides
                     .get(&position_key)
-                    .is_some_and(|protected_side| order.side != *protected_side);
+                    .is_some_and(|protected_side| order.side != *protected_side)
+                || (order.reduce_only && !self.reduces_current_position(order));
             if closed_with_position {
                 cancelled_ids.insert(order.id.clone());
             }
@@ -728,6 +755,29 @@ impl PyMatchingEngine {
             candidate.fill_price > current.fill_price
         };
         worse_price || (candidate.fill_price == current.fill_price && candidate.fee > current.fee)
+    }
+
+    fn closing_quantity(&self, order: &Order, is_taker: bool) -> Decimal {
+        let protects = !matches!(order.order_type.as_str(), "MARKET" | "LIMIT");
+        let owned = self
+            .account
+            .positions
+            .get(&settlement::position_key(
+                &order.strategy_id,
+                &order.product_id,
+            ))
+            .filter(|position| (position.side == order.side) == protects)
+            .map_or(Decimal::ZERO, |position| position.quantity);
+        let fee_rate = if is_taker {
+            self.taker_fee
+        } else {
+            self.maker_fee
+        };
+        let closable = match &self.account.spot_ledger {
+            Some(ledger) => ledger.sellable(owned, fee_rate),
+            None => owned,
+        };
+        order.quantity.min(closable)
     }
 
     fn reduces_current_position(&self, order: &Order) -> bool {
@@ -979,6 +1029,7 @@ mod tests {
             trigger_price: None,
             trailing_distance: None,
             linked_order_id: None,
+            reduce_only: false,
         }
     }
 
@@ -1161,6 +1212,7 @@ mod tests {
             "".into(),
             "quote".into(),
             "0".into(),
+            None,
             None,
         )
         .unwrap();
@@ -1608,6 +1660,7 @@ mod tests {
             "".to_string(),
             "quote".to_string(),
             "0".to_string(),
+            None,
             None,
         )
         .err()
@@ -2630,6 +2683,7 @@ mod tests {
                 "quote".to_string(),
                 "0".to_string(),
                 None,
+                None,
             )
             .err()
             .expect("non-positive multiplier must fail");
@@ -2822,6 +2876,7 @@ mod tests {
             "USDT".to_string(),
             fee_asset.to_string(),
             "0".to_string(),
+            None,
             None,
         )
         .unwrap()

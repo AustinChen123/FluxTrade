@@ -108,10 +108,6 @@ def _check_exit(*, explicit: bool) -> None:
     assert result["endpoint_state"].positions == ()
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="AUDIT-B-17: default spot exit exceeds the position at fill with base fee",
-)
 def test_default_spot_exit_includes_base_fee() -> None:
     _check_exit(explicit=False)
 

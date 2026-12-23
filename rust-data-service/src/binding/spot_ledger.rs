@@ -43,6 +43,7 @@ pub(crate) struct CashSpotLedger {
     pub(crate) base_asset: String,
     pub(crate) quote_asset: String,
     pub(crate) fee_asset: SpotFeeAsset,
+    quantity_step: Option<Decimal>,
     base_total: Decimal,
     quote_total: Decimal,
     base_reserved: Decimal,
@@ -56,6 +57,7 @@ impl CashSpotLedger {
         base_asset: String,
         quote_asset: String,
         fee_asset: SpotFeeAsset,
+        quantity_step: Option<Decimal>,
     ) -> Result<Self, String> {
         if initial_quote < Decimal::ZERO {
             return Err("cash_spot initial balance cannot be negative".to_string());
@@ -70,6 +72,7 @@ impl CashSpotLedger {
             base_asset,
             quote_asset,
             fee_asset,
+            quantity_step,
             base_total: Decimal::ZERO,
             quote_total: initial_quote,
             base_reserved: Decimal::ZERO,
@@ -242,6 +245,20 @@ impl CashSpotLedger {
     pub(crate) fn release(&mut self, order_id: &str) {
         if let Some(reservation) = self.reservations.remove(order_id) {
             self.release_amount(&reservation);
+        }
+    }
+
+    pub(crate) fn sellable(&self, owned: Decimal, fee_rate: Decimal) -> Decimal {
+        match (self.fee_asset, self.quantity_step) {
+            (SpotFeeAsset::Base, Some(step)) => {
+                let sellable = (owned / (step * (Decimal::ONE + fee_rate))).floor() * step;
+                if sellable > Decimal::ZERO {
+                    sellable
+                } else {
+                    owned
+                }
+            }
+            _ => owned,
         }
     }
 
