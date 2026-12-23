@@ -147,7 +147,17 @@ pub(crate) async fn run(
 ) -> Result<()> {
     let policy = ReconnectPolicy::new(INITIAL_BACKOFF, MAX_BACKOFF)?;
     let lake = Lake::open(lake_dir);
-    record(profile, &contracts, lake, policy, Utc::now, stop).await
+    let maintenance_poll = transport::MAINTENANCE_POLL_DELAY;
+    record(
+        profile,
+        &contracts,
+        lake,
+        policy,
+        maintenance_poll,
+        Utc::now,
+        stop,
+    )
+    .await
 }
 
 async fn record<N>(
@@ -155,6 +165,7 @@ async fn record<N>(
     contracts: &Contracts,
     lake: Lake,
     policy: ReconnectPolicy,
+    maintenance_poll: Duration,
     clock: N,
     mut stop: watch::Receiver<bool>,
 ) -> Result<()>
@@ -202,6 +213,7 @@ where
             },
             |payload| handle_frame(&lake, contracts, payload),
             ReconnectRuntimeConfig::new(RESPONSE_TIMEOUT, policy, clock.clone())
+                .with_maintenance_poll_delay(maintenance_poll)
                 .with_stop(stop.clone()),
         )
         .await;
@@ -224,6 +236,7 @@ where
 #[cfg(test)]
 mod tests {
     use std::path::Path;
+    use std::sync::Arc;
     use std::time::Instant;
 
     use futures_util::{SinkExt, StreamExt};
@@ -370,7 +383,15 @@ mod tests {
     {
         let contracts = contracts();
         let policy = ReconnectPolicy::new(backoff, backoff).unwrap();
-        let recording = record(&profile.profile, &contracts, lake, policy, open_clock, stop);
+        let recording = record(
+            &profile.profile,
+            &contracts,
+            lake,
+            policy,
+            transport::MAINTENANCE_POLL_DELAY,
+            open_clock,
+            stop,
+        );
         timeout(Duration::from_secs(30), async {
             tokio::join!(recording, server).0
         })
@@ -557,6 +578,141 @@ mod tests {
         assert_eq!(*last, "run_stop");
         assert!(!refusals.is_empty(), "the registry was not asked again");
         assert!(refusals.iter().all(|name| *name == "session_error"));
+    }
+
+    fn gated_clock(
+        closed: &Arc<AtomicBool>,
+    ) -> impl Fn() -> DateTime<Utc> + Clone + Send + Sync + 'static {
+        let closed = Arc::clone(closed);
+        move || {
+            if closed.load(Ordering::SeqCst) {
+                DateTime::parse_from_rfc3339("2026-09-19T16:00:00Z")
+                    .unwrap()
+                    .with_timezone(&Utc)
+            } else {
+                open_clock()
+            }
+        }
+    }
+
+    const TEST_POLL: Duration = Duration::from_millis(600);
+
+    async fn three_failures_then_serve(listener: &TcpListener) -> Socket {
+        for _ in 0..3 {
+            drop(listener.accept().await.unwrap());
+        }
+        assert!(
+            timeout(TEST_POLL / 2, listener.accept()).await.is_err(),
+            "the fourth try did not wait"
+        );
+        timeout(Duration::from_secs(5), serve_session(listener))
+            .await
+            .expect("no try after the delay")
+    }
+
+    #[tokio::test]
+    async fn collector_records_again_after_three_failures_at_a_break() {
+        let _guard = crate::process_guard::flock();
+        let temp = tempdir().unwrap();
+        let (listener, profile) = local_profile().await;
+        let lake = Lake::open(temp.path().to_path_buf());
+        let run_id = lake.run_id().to_owned();
+        let (stop_tx, stop) = watch::channel(false);
+        let closed = Arc::new(AtomicBool::new(false));
+        let contracts = contracts();
+        let policy =
+            ReconnectPolicy::new(Duration::from_millis(10), Duration::from_millis(10)).unwrap();
+        let recording = record(
+            &profile.profile,
+            &contracts,
+            lake,
+            policy,
+            TEST_POLL,
+            gated_clock(&closed),
+            stop,
+        );
+        let server = async {
+            let mut socket = serve_session(&listener).await;
+            closed.store(true, Ordering::SeqCst);
+            send(&mut socket, bare(150)).await;
+            confirm_logout(&mut socket).await;
+            drop(socket);
+            assert!(
+                timeout(TEST_POLL * 2, listener.accept()).await.is_err(),
+                "a connection while closed"
+            );
+            closed.store(false, Ordering::SeqCst);
+            let mut socket = three_failures_then_serve(&listener).await;
+            for frame in market_frames(200) {
+                send(&mut socket, frame).await;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            stop_tx.send(true).unwrap();
+            confirm_logout(&mut socket).await;
+        };
+        let (result, ()) = timeout(Duration::from_secs(30), async {
+            tokio::join!(recording, server)
+        })
+        .await
+        .expect("the collector or the scripted server hung");
+        result.unwrap();
+
+        let recorded: Vec<_> = read_run(temp.path(), &run_id)
+            .into_iter()
+            .filter(|record| record.kind == 0)
+            .map(|record| record.body)
+            .collect();
+        assert!(recorded.ends_with(&market_frames(200)));
+    }
+
+    #[tokio::test]
+    async fn collector_started_while_closed_records_from_the_next_open() {
+        let _guard = crate::process_guard::flock();
+        let temp = tempdir().unwrap();
+        let (listener, profile) = local_profile().await;
+        let lake = Lake::open(temp.path().to_path_buf());
+        let run_id = lake.run_id().to_owned();
+        let (stop_tx, stop) = watch::channel(false);
+        let closed = Arc::new(AtomicBool::new(true));
+        let contracts = contracts();
+        let policy =
+            ReconnectPolicy::new(Duration::from_millis(10), Duration::from_millis(10)).unwrap();
+        let recording = record(
+            &profile.profile,
+            &contracts,
+            lake,
+            policy,
+            TEST_POLL,
+            gated_clock(&closed),
+            stop,
+        );
+        let server = async {
+            assert!(
+                timeout(TEST_POLL * 2, listener.accept()).await.is_err(),
+                "a connection while closed"
+            );
+            closed.store(false, Ordering::SeqCst);
+            let mut socket = three_failures_then_serve(&listener).await;
+            for frame in market_frames(100) {
+                send(&mut socket, frame).await;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            stop_tx.send(true).unwrap();
+            confirm_logout(&mut socket).await;
+        };
+        let (result, ()) = timeout(Duration::from_secs(30), async {
+            tokio::join!(recording, server)
+        })
+        .await
+        .expect("the collector or the scripted server hung");
+        result.unwrap();
+
+        let recorded: Vec<_> = read_run(temp.path(), &run_id)
+            .into_iter()
+            .filter(|record| record.kind == 0)
+            .map(|record| record.body)
+            .collect();
+        assert_eq!(recorded, market_frames(100));
     }
 
     #[tokio::test]

@@ -64,7 +64,7 @@ where
 {
     MaintenanceGuard(Arc::new(active))
 }
-const MAINTENANCE_POLL_DELAY: Duration = Duration::from_secs(15 * 60);
+pub(crate) const MAINTENANCE_POLL_DELAY: Duration = Duration::from_secs(15 * 60);
 const POST_MAINTENANCE_VERIFICATION_ATTEMPTS: u8 = 3;
 const DAILY_MAINTENANCE_START_MINUTE: u32 = 17 * 60 + 15;
 const DAILY_MAINTENANCE_END_MINUTE: u32 = 17 * 60 + 50;
@@ -750,7 +750,6 @@ impl<N> ReconnectRuntimeConfig<N> {
         self
     }
 
-    #[cfg(test)]
     pub(crate) fn with_maintenance_poll_delay(mut self, delay: Duration) -> Self {
         self.maintenance_poll_delay = delay;
         self
@@ -971,20 +970,32 @@ where
                 .context("Rithmic maintenance preparation failed")?;
             continue;
         }
-        let delay = backoffs.next_delay(retry_cause);
+        let mut delay = backoffs.next_delay(retry_cause);
         prepare_connection(ConnectionPreparation::Retry)
             .context("Rithmic retry preparation failed")?;
         if maintenance_recovery.transport_failure_exhausted() {
-            warn!(
-                attempts = POST_MAINTENANCE_VERIFICATION_ATTEMPTS,
-                runtime_state = "not_ready",
-                provider_io = "quiescent",
-                "Rithmic post-maintenance verification exhausted; provider I/O quiescent until service restart"
-            );
-            if wait_for_stop(&mut stop, std::future::pending::<()>()).await {
-                return Ok(());
+            if maintenance_recovery.failed_attempts == POST_MAINTENANCE_VERIFICATION_ATTEMPTS {
+                warn!(
+                    attempts = POST_MAINTENANCE_VERIFICATION_ATTEMPTS,
+                    runtime_state = "not_ready",
+                    delay_seconds = maintenance_poll_delay.as_secs_f64(),
+                    "Rithmic post-maintenance verification failed; one more try after the delay"
+                );
+                delay = maintenance_poll_delay;
+            } else {
+                warn!(
+                    runtime_state = "not_ready",
+                    provider_io = "quiescent",
+                    "Rithmic post-maintenance verification exhausted; provider I/O quiescent until the next maintenance window"
+                );
+                while !maintenance_active(maintenance_now()) {
+                    let poll = tokio::time::sleep(maintenance_poll_delay);
+                    if wait_for_stop(&mut stop, poll).await {
+                        return Ok(());
+                    }
+                }
+                continue;
             }
-            unreachable!("pending maintenance recovery unexpectedly completed");
         }
         if wait_for_stop(&mut stop, tokio::time::sleep(delay)).await {
             return Ok(());
@@ -2016,7 +2027,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn runtime_observes_maintenance_then_quiesces_after_three_real_connect_failures() {
+    async fn runtime_tries_once_more_after_the_delay_then_quiesces() {
         let _guard = crate::process_guard::flock();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
@@ -2045,7 +2056,7 @@ pub(crate) mod tests {
                         outside_maintenance()
                     }
                 })
-                .with_maintenance_poll_delay(Duration::from_millis(1)),
+                .with_maintenance_poll_delay(Duration::from_millis(200)),
             )
             .await
         });
@@ -2057,9 +2068,84 @@ pub(crate) mod tests {
         })
         .await
         .unwrap();
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(attempts.load(Ordering::SeqCst), 3);
+        timeout(Duration::from_secs(2), async {
+            while attempts.load(Ordering::SeqCst) < 4 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(attempts.load(Ordering::SeqCst), 4);
         assert!(!runtime.is_finished());
+        runtime.abort();
+    }
+
+    #[tokio::test]
+    async fn fourth_failure_waits_for_next_session_then_reconnects() {
+        let _guard = crate::process_guard::flock();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let url = format!("ws://{address}");
+        drop(listener);
+        let closed = Arc::new(AtomicBool::new(true));
+        let runtime_closed = Arc::clone(&closed);
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let runtime_attempts = Arc::clone(&attempts);
+        let policy =
+            ReconnectPolicy::new(Duration::from_millis(1), Duration::from_millis(1)).unwrap();
+        let runtime = tokio::spawn(async move {
+            run_with_reconnect(
+                &url,
+                login(),
+                vec![],
+                move |_| {
+                    runtime_attempts.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                },
+                |_| Ok(PayloadOutcome::Handled),
+                ReconnectRuntimeConfig::new(Duration::from_secs(1), policy, move || {
+                    if runtime_closed.load(Ordering::SeqCst) {
+                        utc("2026-09-20T16:00:00Z")
+                    } else {
+                        outside_maintenance()
+                    }
+                })
+                .with_maintenance_poll_delay(Duration::from_millis(100)),
+            )
+            .await
+        });
+        let attempts_reach = |count: usize| {
+            let attempts = Arc::clone(&attempts);
+            async move {
+                timeout(Duration::from_secs(5), async {
+                    while attempts.load(Ordering::SeqCst) < count {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                assert_eq!(attempts.load(Ordering::SeqCst), count);
+            }
+        };
+
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(attempts.load(Ordering::SeqCst), 0);
+        for total in [4, 8] {
+            closed.store(false, Ordering::SeqCst);
+            attempts_reach(total).await;
+            closed.store(true, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert_eq!(attempts.load(Ordering::SeqCst), total);
+        }
+        let listener = TcpListener::bind(address).await.unwrap();
+        closed.store(false, Ordering::SeqCst);
+        let _socket = timeout(Duration::from_secs(5), serve_handshake(&listener, 30.0))
+            .await
+            .expect("no connection in the next session");
         runtime.abort();
     }
 
