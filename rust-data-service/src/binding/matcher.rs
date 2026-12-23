@@ -525,7 +525,7 @@ impl PyMatchingEngine {
             };
             self.cancel_linked(&order, &mut cancelled_ids);
             fills.push(fill);
-            if held_side.is_some() && self.position_side(&order) != held_side {
+            if self.position_side(&order) != held_side {
                 Self::retire_closed_group(
                     &order,
                     &limit_orders,

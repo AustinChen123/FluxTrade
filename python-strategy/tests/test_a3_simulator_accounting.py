@@ -1,13 +1,17 @@
 from decimal import Decimal as D
+from types import SimpleNamespace
 from typing import Any
 import fluxtrade_core
 import pytest
-from src.core.adapters.simulated import SimulatedAdapter
+from sqlalchemy import update
+from src.core.orm_models import Product
+from src.core.adapters.simulated import SimulatedAdapter, create_simulated_adapter
 from src.core.data_sources.memory import MemoryDataSource
-from src.core.models import Candlestick, Signal, SignalType as S
+from src.core.models import Candlestick, PositionSide, Signal, SignalType as S
 from src.core.product_registry import InstrumentSpec
 from src.core.research_backtest_runner import ResearchBacktestRunner
 from src.strategies.base import BaseStrategy, StrategyRequirements
+from src.validation import paper_lifecycle as paper
 
 PERP, SPOT = "BINANCE:BTCUSDT-PERP", "BINANCE:BTCUSDT-SPOT"
 T0, DT = 1_700_000_000_000, 60_000
@@ -568,3 +572,147 @@ def test_s5_unpriceable_market_entry_protection_is_cancelled():
     assert [(p.side, p.quantity) for p in engine.get_positions().values()] == [
         ("SHORT", "1")
     ]
+
+
+@pytest.mark.parametrize(
+    "batch,closed",
+    [
+        ((0, 1, 2), False),
+        ((1, 0, 2), False),
+        ((0, 2, 1), True),
+    ],
+)
+def test_s6_earlier_exit_limit_is_retired_by_entry_from_flat(batch, closed):
+    signals = [(X, q1), (X, dict(quantity=1, price=110)), (L, q1)]
+    f, p, o, _ = run(
+        PERP,
+        [Q, Q, Q, (100, 111, 99), Q],
+        [[(L, q1)], [signals[i] for i in batch]],
+        taker=M,
+    )
+    assert [x[3] for x in f].count(110) == int(closed)
+    assert (p, o) == ([] if closed else [("s0", "LONG", 1)], [])
+
+
+def _local(order_factory, config):
+    a = create_simulated_adapter(config)
+
+    def place(order_type, side, sid="A", reduce_only=True, price=D(100)):
+        order = order_factory(
+            product_id=PERP,
+            order_type=order_type,
+            side=side,
+            quantity=D(1),
+            price=price,
+            strategy_id=sid,
+        )
+        if reduce_only:
+            order.intent_payload = {"reduce_only": True}
+        a.place_order(order)
+        return order
+
+    def bar(i, high=101):
+        return a.on_market_data(
+            Candlestick(
+                product_id=PERP,
+                timeframe="1m",
+                timestamp=T0 + i * DT,
+                open=D(100),
+                high=D(high),
+                low=D(99),
+                close=D(100),
+                volume=D(1),
+            )
+        )
+
+    def rejected():
+        return [
+            (r["order"].id, r["reason"], r["timestamp"])
+            for r in a.drain_order_rejections()
+        ]
+
+    return a, place, bar, rejected
+
+
+LOCAL = {"mode": "simulated"}
+NO_POSITION = "reduce_only_exit_without_position"
+
+
+@pytest.mark.parametrize("order_type,price", [("market", 100), ("limit", 110)])
+def test_s6_exit_without_position_is_rejected(order_factory, order_type, price):
+    a, place, bar, rejected = _local(order_factory, LOCAL)
+    order = place(order_type, "sell", price=D(price))
+    assert bar(1) == []
+    assert rejected() == [(order.id, NO_POSITION, T0 + DT)]
+    assert a.get_open_orders() == []
+
+
+def test_s6_other_strategy_fill_does_not_hide_the_rejection(order_factory):
+    _, place, bar, rejected = _local(order_factory, LOCAL)
+    place("market", "buy", "B", reduce_only=False)
+    order = place("market", "sell")
+    fills = bar(1)
+    assert len(fills) == 1 and "cancelled_orders" not in fills[0]
+    assert rejected() == [(order.id, NO_POSITION, T0 + DT)]
+
+
+def test_s6_exit_cancelled_with_its_position_is_not_rejected(order_factory):
+    _, place, bar, rejected = _local(order_factory, LOCAL)
+    place("market", "buy", reduce_only=False)
+    bar(1)
+    resting = place("limit", "sell", price=D(110))
+    place("market", "sell")
+    fills = bar(2)
+    assert fills[-1]["cancelled_orders"] == [resting]
+    assert rejected() == []
+
+
+def test_s6_resting_exit_with_position_is_not_rejected(order_factory):
+    a, place, bar, rejected = _local(order_factory, LOCAL)
+    place("market", "buy", reduce_only=False)
+    bar(1)
+    resting = place("limit", "sell", price=D(110))
+    assert bar(2) == [] and rejected() == []
+    assert a.get_open_orders() == [resting]
+
+
+def test_s6_dropped_non_exit_order_is_not_reported(order_factory):
+    a, place, bar, rejected = _local(order_factory, LOCAL)
+    place("stop_loss", "sell", reduce_only=False, price=D(90))
+    assert bar(1) == [] and rejected() == []
+    assert a.get_matching_open_orders() == ()
+
+
+def test_s6_backtest_adapter_does_not_report_dropped_exit(order_factory):
+    _, place, bar, rejected = _local(order_factory, {})
+    place("market", "sell")
+    assert bar(1) == [] and rejected() == []
+    assert run(PERP, [Q] * 3, [[(X, q1)]])[3] == [[]]
+
+
+def test_s6_dropped_exit_order_ends_failed(tmp_path):
+    factory = paper._session_factory(tmp_path / "s6.db", PERP, "s")
+    with factory() as db:
+        db.execute(update(Product).values(base_asset="BTC", quote_asset="USDT"))
+        db.commit()
+    adapter = create_simulated_adapter(LOCAL)
+    clock = paper.BacktestClock()
+    engine = paper._execution_engine(factory, adapter, clock)
+    engine._position_loader = lambda s, q: SimpleNamespace(
+        side=PositionSide.LONG, quantity=D(1)
+    )
+    candle = paper._candle(PERP, T0)
+    clock.set_time(T0 / 1000)
+    exit_signal = Signal(
+        strategy_id="s",
+        product_id=PERP,
+        timeframe="5m",
+        timestamp=T0,
+        type=X,
+        quantity=D(1),
+    )
+    order_id = engine.execute_signal(exit_signal, candle)
+    assert order_id is not None
+    assert engine.process_market_data(paper._candle(PERP, T0 + 5 * DT)) == []
+    order = engine.order_manager.repo.get_order(order_id)
+    assert order is not None and order.status == "failed"
