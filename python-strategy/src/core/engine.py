@@ -937,7 +937,11 @@ class StrategyEngine:
                 else:
                     self._halt_for_kill_switch()
                     lockdown = True
-            if lockdown and self._can_auto_resume_after_startup_recovery(reconciliation):
+            if (
+                lockdown
+                and self._can_auto_resume_after_startup_recovery(reconciliation)
+                and not self._persisted_lockdown()
+            ):
                 with self._ops_command_lock, self._startup_gate_lock:
                     if self._startup_superseded:
                         return True
@@ -1619,6 +1623,7 @@ class StrategyEngine:
                 self._startup_superseded = False
         try:
             assessment = self._boot_state_service.assess_startup()
+            newer_lockdown = not assessment.locked and self._persisted_lockdown()
             with self._ops_command_lock, self._startup_gate_lock:
                 self._startup_provenance = assessment.provenance
                 if not self._startup_assessing:
@@ -1630,6 +1635,8 @@ class StrategyEngine:
                 if assessment.locked:
                     self._halt_for_kill_switch()
                     self._startup_superseded = False
+                elif newer_lockdown:
+                    self._halt_for_kill_switch()
                 else:
                     self._resume_after_kill_switch()
         finally:
@@ -1645,12 +1652,33 @@ class StrategyEngine:
                 assessment.redis_boot,
             )
             return True
+        if newer_lockdown:
+            return True
 
         logger.info(
             "System State: %s. Proceeding.",
             assessment.db_state or assessment.redis_state or SYSTEM_STATE_OK,
         )
         return False
+
+    def _persisted_lockdown(self) -> bool:
+        db_state = redis_state = error = None
+        try:
+            db_state = self.ops_safety.latest_kill_switch_state(startup=True)
+            redis_state = self._boot_state_service.read_system_state()
+        except Exception as caught:
+            error = caught
+        locked = error is not None or SYSTEM_STATE_LOCKDOWN in (db_state, redis_state)
+        if locked:
+            logger.critical(
+                "P0 startup LOCKDOWN db=%s redis=%s provenance=%s reason=%s error=%s",
+                db_state,
+                redis_state,
+                "state_verification_failed" if error else "unsourced_lockdown",
+                "reread_failed" if error else "written_during_startup",
+                error,
+            )
+        return locked
 
     def _halt_for_kill_switch(self) -> None:
         with self._startup_gate_lock:

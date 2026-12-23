@@ -222,8 +222,8 @@ class OpsSafetyService:
             operation_id=operation_id,
         )
 
-    def latest_kill_switch_state(self) -> str | None:
-        payload = self._latest_state_payload("kill_switch_state")
+    def latest_kill_switch_state(self, *, startup: bool = False) -> str | None:
+        payload = self._latest_state_payload("kill_switch_state", startup=startup)
         if payload is None:
             return None
         state = payload.get("state")

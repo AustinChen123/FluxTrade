@@ -1,16 +1,25 @@
 from __future__ import annotations
 
 import json
+import logging
+import socket
 from concurrent.futures import ThreadPoolExecutor, wait
-from threading import Event
+from threading import Event, Thread, current_thread
 from time import monotonic
 from unittest.mock import MagicMock, call, patch
 
 import pytest
 from conftest import prepare_boot_engine
-from test_engine import _rithmic_adapter_for_reconnect_test
+from test_engine import (
+    _authoritative_rithmic_summary,
+    _install_rithmic_order_reconnect_service,
+    _install_venue_runtime_recovery_service,
+    _rithmic_adapter_for_reconnect_test,
+    _run_selected_venue_runtime_recovery,
+)
 
 from src.core.models import SignalType
+from src.core.redis_factory import create_redis_client
 
 LOCK = "LOCKDOWN"
 STOP = dict(state=LOCK, actor="operator", reason="stop", operation_id="op")
@@ -302,13 +311,13 @@ def test_other_order_stream_locks(boot, code):
     engine._run_ops_kill_switch.assert_not_called()
 
 
-def _runtime(factory, state, *, generic=False):
+def _runtime(factory, state, *, generic=False, marker="UNCLEAN"):
     engine = prepare_boot_engine(
         factory() if generic else factory(
             adapter=_rithmic_adapter_for_reconnect_test(), audit_external_orders=True
         )
     )
-    marker = {"state": "UNCLEAN", "boot_id": "previous"}
+    marker = {"state": marker, "boot_id": "previous"}
     db = {"state": state}
     cache = {
         engine._system_state_key: state,
@@ -847,3 +856,235 @@ def test_clear_during_diagnostic_get(engine_factory, caplog, reply, verdict, rea
     ops.persist_engine_boot_state.assert_called_once()
     ops.persist_kill_switch_state.assert_called_once()
     engine._run_ops_kill_switch.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "round_,source",
+    [
+        (round_, source)
+        for round_ in ("startup_check", "startup_resume", "periodic", "reconnect")
+        for source in ("command", "redis", "db", "both")
+        if source == "command" or round_.startswith("startup")
+    ],
+)
+def test_kill_between_read_and_apply(engine_factory, round_, source):
+    engine, db, cache = _runtime(
+        engine_factory, "OK", marker="CLEAN" if round_ == "startup_check" else "UNCLEAN"
+    )
+    gate = engine.execution_engine._submission_gate_owner
+    key = engine._system_state_key
+    landed, tasks = [], []
+
+    def kill(pool):
+        landed.append(True)
+        if source == "command":
+            tasks.append(
+                pool.submit(
+                    engine._handle_command,
+                    {"command": "KILL_SWITCH", "params": {"reason": "stop"}},
+                )
+            )
+            wait(tasks, timeout=0.2)
+            return
+        if source in ("db", "both"):
+            db.update(STOP)
+        if source in ("redis", "both"):
+            cache[key] = LOCK
+
+    with ThreadPoolExecutor(1) as pool:
+        if round_ == "startup_check":
+            engine.ops_safety.persist_engine_boot_state.side_effect = (
+                lambda *args, **kwargs: kill(pool)
+            )
+            engine.startup()
+        elif round_ == "startup_resume":
+            engine._reconcile_recoverable_orders_on_startup.side_effect = lambda: (
+                kill(pool) or {"auto_resume_safe": True}
+            )
+            engine.startup()
+        else:
+            engine.startup()
+            assert not gate.submissions_halted
+            adapter = engine.execution_engine.adapter
+            adapter.close = MagicMock()
+            adapter.start_order_event_stream = MagicMock()
+            adapter.connection_generation = MagicMock(return_value=2)
+            engine._stop_exchange_order_event_stream = MagicMock(return_value=True)
+            engine._publish_authoritative_account_summary = MagicMock()
+            engine.execution_engine.reconcile_owned_orders = MagicMock(
+                side_effect=lambda: kill(pool) or _authoritative_rithmic_summary()
+            )
+            if round_ == "periodic":
+                _install_venue_runtime_recovery_service(engine, adapter)
+                assert _run_selected_venue_runtime_recovery(engine) is True
+            else:
+                _install_rithmic_order_reconnect_service(engine, adapter)
+                assert engine._reconcile_owned_orders_on_reconnect() is True
+        for task in tasks:
+            task.result(5)
+
+    assert landed
+    assert engine._kill_switch_halted and gate.submissions_halted
+    assert gate.try_begin_submission() == "kill_switch_halted"
+    if source in ("db", "both"):
+        assert db == STOP
+    if source in ("redis", "both"):
+        assert cache[key] == LOCK
+    if source == "command":
+        assert db["state"] == cache[key] == LOCK and db["reason"] == "stop"
+    token = gate.begin_authoritative_exit(**_EXIT)
+    assert token is not None
+    gate.finish_authoritative_exit(resume_after_reconcile=True, reconcile_generation=token)
+    assert gate.submissions_halted
+
+
+@pytest.mark.parametrize("round_", ["startup_check", "startup_resume"])
+def test_unreadable_kill_state_before_resume_stays_locked(engine_factory, round_):
+    engine, _, _ = _runtime(
+        engine_factory, "OK", marker="CLEAN" if round_ == "startup_check" else "UNCLEAN"
+    )
+    gate = engine.execution_engine._submission_gate_owner
+
+    def break_reads(*args, **kwargs):
+        engine.redis_client.get.side_effect = ConnectionError()
+        return {"auto_resume_safe": True}
+
+    if round_ == "startup_check":
+        engine.ops_safety.persist_engine_boot_state.side_effect = break_reads
+    else:
+        engine._reconcile_recoverable_orders_on_startup.side_effect = break_reads
+    engine.startup()
+    assert engine._kill_switch_halted and gate.submissions_halted
+    assert gate.begin_authoritative_exit(**_EXIT) is not None
+    engine.scan_strategies.assert_called_once()
+
+
+def test_persisted_kill_after_listener_clear_halts_again(engine_factory):
+    engine, _, cache = _runtime(engine_factory, "OK", marker="CLEAN")
+    _prepare_clear(engine)
+    gate = engine.execution_engine._submission_gate_owner
+
+    def listener():
+        engine._handle_command({"command": "CLEAR_KILL_SWITCH"})
+        assert not gate.submissions_halted
+
+    engine._start_command_listener.side_effect = listener
+    engine.ops_safety.persist_engine_boot_state.side_effect = (
+        lambda *args, **kwargs: cache.__setitem__(engine._system_state_key, LOCK)
+    )
+    engine.startup()
+    assert engine._kill_switch_halted and gate.submissions_halted
+
+
+def _at_reread(engine, round_, action):
+    if round_ == "startup_check":
+        engine.ops_safety.persist_engine_boot_state.side_effect = lambda *a, **kw: action()
+    else:
+        engine._reconcile_recoverable_orders_on_startup.side_effect = lambda: (
+            action() or {"auto_resume_safe": True}
+        )
+
+
+@pytest.mark.parametrize("round_", ["startup_check", "startup_resume"])
+@pytest.mark.parametrize(
+    "cause,message",
+    [
+        pytest.param(
+            "lockdown",
+            "P0 startup LOCKDOWN db=OK redis=LOCKDOWN provenance=unsourced_lockdown "
+            "reason=written_during_startup error=None",
+            id="lockdown",
+        ),
+        pytest.param(
+            "unreadable",
+            "P0 startup LOCKDOWN db=OK redis=None provenance=state_verification_failed "
+            "reason=reread_failed error=",
+            id="unreadable",
+        ),
+    ],
+)
+def test_new_lock_raises_p0(engine_factory, caplog, round_, cause, message):
+    engine, _, cache = _runtime(
+        engine_factory, "OK", marker="CLEAN" if round_ == "startup_check" else "UNCLEAN"
+    )
+
+    def act():
+        caplog.clear()
+        if cause == "lockdown":
+            cache[engine._system_state_key] = LOCK
+        else:
+            engine.redis_client.get.side_effect = ConnectionError()
+
+    _at_reread(engine, round_, act)
+    with caplog.at_level(logging.INFO):
+        engine.startup()
+    assert engine._kill_switch_halted
+    assert [r.getMessage() for r in caplog.records if r.levelno == logging.CRITICAL] == [message]
+    reads = [
+        c
+        for c in engine.ops_safety._latest_state_payload.call_args_list
+        if c.args == ("kill_switch_state",)
+    ]
+    assert len(reads) > 1
+    assert all(c.kwargs == {"startup": True} for c in reads)
+
+
+@pytest.mark.parametrize("round_", ["startup_check", "startup_resume"])
+def test_silent_redis_reread_is_bounded(engine_factory, round_):
+    engine, _, _ = _runtime(
+        engine_factory, "OK", marker="CLEAN" if round_ == "startup_check" else "UNCLEAN"
+    )
+    factory = engine._boot_state_service._startup_redis_factory
+    with socket.socket() as server:
+        server.bind(("127.0.0.1", 0))
+        server.listen(16)
+        silent = dict(host="127.0.0.1", port=server.getsockname()[1])
+        long_lived = create_redis_client(**silent)
+
+        def go_silent():
+            engine.redis_client.get.side_effect = long_lived.get
+            factory.side_effect = lambda **kw: create_redis_client(**silent, **kw)
+
+        _at_reread(engine, round_, go_silent)
+        worker = Thread(target=engine.startup, daemon=True)
+        worker.start()
+        worker.join(12)
+        hung = worker.is_alive()
+        long_lived.close()
+    assert not hung
+    assert engine._kill_switch_halted and engine.execution_engine._submissions_halted
+    engine._restore_active_strategies_on_startup.assert_called_once()
+
+
+@pytest.mark.parametrize("round_", ["startup_check", "startup_resume"])
+def test_kill_served_while_reread_blocks(engine_factory, round_):
+    engine, db, cache = _runtime(
+        engine_factory, "OK", marker="CLEAN" if round_ == "startup_check" else "UNCLEAN"
+    )
+    entered, release = Event(), Event()
+    worker = Thread(target=engine.startup, daemon=True)
+
+    def blocked_get(key):
+        if key == engine._system_state_key and current_thread() is worker:
+            entered.set()
+            release.wait(10)
+        return cache.get(key)
+
+    def block():
+        engine.redis_client.get.side_effect = blocked_get
+
+    _at_reread(engine, round_, block)
+    with ThreadPoolExecutor(1) as pool:
+        worker.start()
+        try:
+            assert entered.wait(5)
+            pool.submit(
+                engine._handle_command,
+                {"command": "KILL_SWITCH", "params": {"reason": "stop"}},
+            ).result(2)
+            assert engine._kill_switch_halted and db["reason"] == "stop"
+        finally:
+            release.set()
+            worker.join(5)
+    assert not worker.is_alive()
+    assert engine._kill_switch_halted and engine.execution_engine._submissions_halted

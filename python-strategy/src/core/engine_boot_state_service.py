@@ -80,12 +80,7 @@ class EngineBootStateService:
         phase = "redis_state"
         failure = None
         try:
-            client = self._startup_redis_factory(
-                socket_timeout=3,
-                socket_connect_timeout=3,
-                retry=Retry(NoBackoff(), 0),
-            )
-            with closing(client):
+            with closing(self._startup_client()) as client:
                 value = client.get(self._system_state_key)
                 if isinstance(value, bytes):
                     value = value.decode("utf-8")
@@ -180,6 +175,18 @@ class EngineBootStateService:
             db_boot=db_boot,
             redis_boot=redis_boot,
         )
+
+    def _startup_client(self) -> Any:
+        return self._startup_redis_factory(
+            socket_timeout=3,
+            socket_connect_timeout=3,
+            retry=Retry(NoBackoff(), 0),
+        )
+
+    def read_system_state(self) -> str | None:
+        with closing(self._startup_client()) as client:
+            value = client.get(self._system_state_key)
+        return value.decode("utf-8") if isinstance(value, bytes) else value
 
     @staticmethod
     def decode_boot_state(value: object) -> dict[str, str] | None:
