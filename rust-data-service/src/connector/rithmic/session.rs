@@ -65,7 +65,7 @@ pub(crate) fn is_fatal_session_error(error: &anyhow::Error) -> bool {
         source.downcast_ref::<FatalSessionError>().is_some()
             || matches!(
                 source.downcast_ref::<Refusal>(),
-                Some(Refusal::LoginRejectedLatched(_))
+                Some(Refusal::LoginRejectedLatched(_) | Refusal::LoginQuotaExhausted)
             )
     })
 }
@@ -585,6 +585,14 @@ pub(crate) fn handshake_rejection_with_contexts() -> anyhow::Error {
         .expect_err("handshake reject should fail the session")
         .context("outer handshake context")
         .context("terminal owner context")
+}
+
+#[cfg(test)]
+impl super::transport::PayloadFailureKind {
+    #[allow(dead_code)]
+    pub(crate) fn quota_login_refusal() -> anyhow::Error {
+        anyhow::Error::new(Refusal::LoginQuotaExhausted)
+    }
 }
 
 #[cfg(test)]
