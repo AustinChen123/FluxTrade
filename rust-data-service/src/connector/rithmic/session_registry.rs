@@ -528,7 +528,10 @@ fn latch_path(dir: &Path, user: &str, system: &str) -> PathBuf {
 fn check_latch(dir: &Path, user: &str, system: &str) -> Result<(), Refusal> {
     let path = latch_path(dir, user, system);
     match fs::metadata(&path) {
-        Ok(_) => Err(Refusal::LoginRejectedLatched(path)),
+        Ok(_) => {
+            tracing::error!(path = %path.display(), "Rithmic login refused; latch file present");
+            Err(Refusal::LoginRejectedLatched(path))
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(_) => Err(unavailable("cannot read login reject latch")),
     }

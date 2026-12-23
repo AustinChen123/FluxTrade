@@ -2746,6 +2746,7 @@ async fn rejected_login_latches_across_restart() {
         serve_login_outcome(&listener, Some(login_response(&["9"], 30.0))),
         connect_profile(&profile.profile, Ticker),
     );
+    assert_latched(&listener, &profile.profile, Ticker).await;
     age_ended_sessions(&registry_dir);
     assert_latched(&listener, &profile.profile, Ticker).await;
 
