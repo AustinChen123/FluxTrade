@@ -1,12 +1,12 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
-use serde_json::Value;
+use serde_json::{json, Value};
 use tracing::error;
 
 const MAGIC: &[u8; 8] = b"RLAKE01\n";
@@ -22,6 +22,18 @@ struct Item {
     body: Vec<u8>,
 }
 
+trait Sink: Write {
+    fn sync(&mut self) -> io::Result<()>;
+}
+
+impl Sink for File {
+    fn sync(&mut self) -> io::Result<()> {
+        self.sync_all()
+    }
+}
+
+type Opener = Box<dyn FnMut(&Path) -> io::Result<Box<dyn Sink>> + Send>;
+
 pub(super) struct Lake {
     sender: Sender<Item>,
     writer: JoinHandle<()>,
@@ -30,17 +42,32 @@ pub(super) struct Lake {
 
 impl Lake {
     pub(super) fn open(root: PathBuf) -> Self {
+        Self::with_opener(
+            root,
+            Box::new(|path| {
+                let file = OpenOptions::new().write(true).create_new(true).open(path)?;
+                Ok(Box::new(file))
+            }),
+        )
+    }
+
+    fn with_opener(root: PathBuf, opener: Opener) -> Self {
         let run_id = format!("{}-{}", now_ns(), std::process::id());
         let (sender, receiver) = mpsc::channel();
-        let writer = Writer {
-            root,
-            run_id: run_id.clone(),
-            next_file: 0,
-            file: None,
-        };
+        let writer_run_id = run_id.clone();
+        let writer = thread::spawn(move || {
+            Writer {
+                root,
+                run_id: writer_run_id,
+                next_file: 0,
+                file: None,
+                opener,
+            }
+            .run(receiver)
+        });
         Self {
             sender,
-            writer: thread::spawn(move || writer.run(receiver)),
+            writer,
             run_id,
         }
     }
@@ -93,7 +120,20 @@ struct Writer {
     root: PathBuf,
     run_id: String,
     next_file: u32,
-    file: Option<(i64, File)>,
+    file: Option<(i64, Box<dyn Sink>)>,
+    opener: Opener,
+}
+
+fn complete_len(batch: &[u8], written: usize) -> usize {
+    let mut end = 0;
+    while let Some(len) = batch.get(end..end + 4) {
+        let next = end + HEADER_LEN + u32::from_le_bytes(len.try_into().unwrap()) as usize;
+        if next > written {
+            break;
+        }
+        end = next;
+    }
+    end
 }
 
 impl Writer {
@@ -103,44 +143,61 @@ impl Writer {
         let mut seq = 0;
         let mut held: Option<Item> = None;
         let mut connected = true;
-        while connected {
-            let tick = Instant::now() + TICK;
-            while Instant::now() < tick {
-                let item = match held.take() {
-                    Some(item) => item,
-                    None => match receiver
-                        .recv_timeout(tick.saturating_duration_since(Instant::now()))
-                    {
-                        Ok(item) => item,
-                        Err(RecvTimeoutError::Timeout) => break,
-                        Err(RecvTimeoutError::Disconnected) => {
-                            connected = false;
-                            break;
-                        }
-                    },
-                };
-                let item_hour = item.ts_recv_ns.div_euclid(HOUR_NS);
-                if !batch.is_empty() && item_hour != hour {
-                    held = Some(item);
-                    break;
+        let mut failure: Option<String> = None;
+        while connected || !batch.is_empty() {
+            if batch.is_empty() {
+                let tick = Instant::now() + TICK;
+                while Instant::now() < tick {
+                    let item = match held.take() {
+                        Some(item) => item,
+                        None => match receiver
+                            .recv_timeout(tick.saturating_duration_since(Instant::now()))
+                        {
+                            Ok(item) => item,
+                            Err(RecvTimeoutError::Timeout) => break,
+                            Err(RecvTimeoutError::Disconnected) => {
+                                connected = false;
+                                break;
+                            }
+                        },
+                    };
+                    let item_hour = item.ts_recv_ns.div_euclid(HOUR_NS);
+                    if !batch.is_empty() && item_hour != hour {
+                        held = Some(item);
+                        break;
+                    }
+                    hour = item_hour;
+                    encode(&mut batch, seq, &item);
+                    seq += 1;
                 }
-                hour = item_hour;
-                encode(&mut batch, seq, &item);
-                seq += 1;
             }
             if batch.is_empty() {
                 continue;
             }
-            if let Err(error) = self.write(&batch, hour) {
-                error!(%error, "lake write failed");
-                return;
+            match self.write(&mut batch, hour) {
+                Ok(()) => {
+                    if let Some(error) = failure.take() {
+                        let event = json!({"event": "writer_reopened", "error": error});
+                        let item = Item {
+                            ts_recv_ns: now_ns(),
+                            kind: EVENT,
+                            body: event.to_string().into_bytes(),
+                        };
+                        encode(&mut batch, seq, &item);
+                        seq += 1;
+                    }
+                }
+                Err(error) => {
+                    error!(%error, "lake write failed");
+                    failure = Some(error.to_string());
+                    thread::sleep(TICK);
+                }
             }
-            batch.clear();
         }
         self.close_file();
     }
 
-    fn write(&mut self, batch: &[u8], hour: i64) -> io::Result<()> {
+    fn write(&mut self, batch: &mut Vec<u8>, hour: i64) -> io::Result<()> {
         if self.file.as_ref().is_some_and(|(open, _)| *open != hour) {
             self.close_file();
         }
@@ -148,10 +205,26 @@ impl Writer {
             self.file = Some((hour, self.create(hour)?));
         }
         let (_, file) = self.file.as_mut().expect("file was just opened");
-        file.write_all(batch)
+        let mut written = 0;
+        while written < batch.len() {
+            let error = match file.write(&batch[written..]) {
+                Ok(0) => io::Error::from(io::ErrorKind::WriteZero),
+                Ok(count) => {
+                    written += count;
+                    continue;
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => error,
+            };
+            batch.drain(..complete_len(batch, written));
+            self.close_file();
+            return Err(error);
+        }
+        batch.clear();
+        Ok(())
     }
 
-    fn create(&mut self, hour: i64) -> io::Result<File> {
+    fn create(&mut self, hour: i64) -> io::Result<Box<dyn Sink>> {
         let start = DateTime::from_timestamp_nanos(hour * HOUR_NS);
         let day = self.root.join(start.format("%Y-%m-%d").to_string());
         match fs::create_dir(&day) {
@@ -165,17 +238,14 @@ impl Writer {
             self.next_file
         );
         self.next_file += 1;
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(day.join(name))?;
+        let mut file = (self.opener)(&day.join(name))?;
         file.write_all(MAGIC)?;
         Ok(file)
     }
 
     fn close_file(&mut self) {
-        if let Some((_, file)) = self.file.take() {
-            if let Err(error) = file.sync_all() {
+        if let Some((_, mut file)) = self.file.take() {
+            if let Err(error) = file.sync() {
                 error!(%error, "lake fsync failed");
             }
         }
@@ -184,9 +254,10 @@ impl Writer {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
 
-    use serde_json::json;
     use tempfile::tempdir;
 
     use super::*;
@@ -371,5 +442,276 @@ mod tests {
         for cut in 0..=MAGIC.len() {
             assert_eq!(read_file(&bytes[..cut]), [], "cut at {cut}");
         }
+    }
+
+    struct TornFile {
+        file: File,
+        room: usize,
+        synced: Arc<AtomicUsize>,
+    }
+
+    impl Write for TornFile {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if self.room == 0 {
+                return Err(io::Error::other("disk full"));
+            }
+            let count = self.file.write(&bytes[..bytes.len().min(self.room)])?;
+            self.room -= count;
+            Ok(count)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Sink for TornFile {
+        fn sync(&mut self) -> io::Result<()> {
+            self.synced.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    struct LandsButFails {
+        file: File,
+        writes: usize,
+    }
+
+    impl Write for LandsButFails {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.writes += 1;
+            self.file.write_all(bytes)?;
+            if self.writes == 2 {
+                return Err(io::Error::other("disk full"));
+            }
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Sink for LandsButFails {
+        fn sync(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    const BODY: &[u8; 10] = b"0123456789";
+    const RECORD_LEN: usize = 31;
+
+    fn write_six_frames(root: &Path, opener: Opener) -> String {
+        let lake = Lake::with_opener(root.to_path_buf(), opener);
+        let run_id = lake.run_id().to_owned();
+        for _ in 0..6 {
+            lake.send(DEC_23_2026_16H, FRAME, BODY.to_vec()).unwrap();
+        }
+        lake.close().unwrap();
+        run_id
+    }
+
+    fn assert_frames_then_reopened(records: &[Record], events: usize) {
+        assert_eq!(records.len(), 6 + events);
+        for (index, found) in records[..6].iter().enumerate() {
+            assert_eq!(
+                *found,
+                record(index as u64, DEC_23_2026_16H, 0, BODY),
+                "frame {index}"
+            );
+        }
+        for (index, found) in records.iter().enumerate().skip(6) {
+            assert_eq!((found.seq, found.kind), (index as u64, 1));
+            let event: Value = serde_json::from_slice(&found.body).unwrap();
+            assert_eq!(
+                event,
+                json!({"event": "writer_reopened", "error": "disk full"})
+            );
+        }
+    }
+
+    fn torn_case(rooms: &[usize]) {
+        let root = tempdir().unwrap();
+        let mut queue = VecDeque::from(rooms.to_vec());
+        let synced = Arc::new(AtomicUsize::new(0));
+        let counter = synced.clone();
+        let started = Instant::now();
+        let run_id = write_six_frames(
+            root.path(),
+            Box::new(move |path| {
+                Ok(Box::new(TornFile {
+                    file: File::create_new(path)?,
+                    room: queue.pop_front().unwrap_or(usize::MAX),
+                    synced: counter.clone(),
+                }))
+            }),
+        );
+        assert!(started.elapsed() >= TICK * rooms.len() as u32);
+        let opened = rooms.iter().filter(|room| **room >= MAGIC.len()).count() + 1;
+        assert_eq!(synced.load(Ordering::SeqCst), opened, "rooms {rooms:?}");
+
+        assert_frames_then_reopened(&read_run(root.path(), &run_id), rooms.len());
+        let files = run_files(root.path(), &run_id);
+        assert_eq!(files.len(), rooms.len() + 1, "rooms {rooms:?}");
+        let complete = rooms[0].saturating_sub(MAGIC.len()) / RECORD_LEN;
+        assert_eq!(read_file(&fs::read(&files[0].1).unwrap()).len(), complete);
+        let next = read_file(&fs::read(&files[1].1).unwrap());
+        assert_eq!(next[0].seq, complete as u64, "rooms {rooms:?}");
+    }
+
+    #[test]
+    fn write_error_keeps_records_and_continues_in_new_file() {
+        let records = |count: usize| MAGIC.len() + count * RECORD_LEN;
+        let cases = [
+            vec![0],
+            vec![3],
+            vec![records(0)],
+            vec![records(0) + 10],
+            vec![records(1)],
+            vec![records(3) + 5],
+            vec![records(3) + 25],
+            vec![records(6) - 1],
+            vec![records(1) + 5, records(5)],
+        ];
+        thread::scope(|scope| {
+            for rooms in &cases {
+                scope.spawn(move || torn_case(rooms));
+            }
+        });
+    }
+
+    #[test]
+    fn records_that_landed_before_an_error_are_read_once() {
+        let root = tempdir().unwrap();
+        let mut first = true;
+        let run_id = write_six_frames(
+            root.path(),
+            Box::new(move |path| {
+                let file = File::create_new(path)?;
+                if std::mem::take(&mut first) {
+                    Ok(Box::new(LandsButFails { file, writes: 0 }))
+                } else {
+                    Ok(Box::new(file))
+                }
+            }),
+        );
+
+        let files = run_files(root.path(), &run_id);
+        assert_eq!(read_file(&fs::read(&files[0].1).unwrap()).len(), 6);
+        assert_eq!(read_file(&fs::read(&files[1].1).unwrap()).len(), 7);
+        assert_frames_then_reopened(&read_run(root.path(), &run_id), 1);
+    }
+
+    struct Stutter {
+        file: File,
+        writes: usize,
+    }
+
+    impl Write for Stutter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.writes += 1;
+            match self.writes {
+                2 => Err(io::Error::from(io::ErrorKind::Interrupted)),
+                3 => Ok(0),
+                _ => self.file.write(bytes),
+            }
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Sink for Stutter {
+        fn sync(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn interrupted_write_is_retried_and_zero_write_opens_new_file() {
+        let root = tempdir().unwrap();
+        let mut first = true;
+        let run_id = write_six_frames(
+            root.path(),
+            Box::new(move |path| {
+                let file = File::create_new(path)?;
+                if std::mem::take(&mut first) {
+                    Ok(Box::new(Stutter { file, writes: 0 }))
+                } else {
+                    Ok(Box::new(file))
+                }
+            }),
+        );
+
+        let records = read_run(root.path(), &run_id);
+        assert_eq!(run_files(root.path(), &run_id).len(), 2);
+        assert_eq!(records.len(), 7);
+        let event: Value = serde_json::from_slice(&records[6].body).unwrap();
+        assert_eq!(event["error"], "write zero");
+    }
+
+    struct SlowFile {
+        file: File,
+        entered: Sender<()>,
+        release: Receiver<()>,
+    }
+
+    impl Write for SlowFile {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if bytes != MAGIC {
+                let _ = self.entered.send(());
+                let _ = self.release.recv();
+            }
+            self.file.write(bytes)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Sink for SlowFile {
+        fn sync(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn slow_disk_never_blocks_sender() {
+        let root = tempdir().unwrap();
+        let (entered, writing) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        let mut slow = Some((entered, released));
+        let lake = Lake::with_opener(
+            root.path().to_path_buf(),
+            Box::new(move |path| {
+                let (entered, release) = slow.take().expect("one file");
+                Ok(Box::new(SlowFile {
+                    file: File::create_new(path)?,
+                    entered,
+                    release,
+                }))
+            }),
+        );
+        let run_id = lake.run_id().to_owned();
+        lake.send(DEC_23_2026_16H, FRAME, b"first".to_vec())
+            .unwrap();
+        writing.recv_timeout(Duration::from_secs(10)).unwrap();
+
+        let (done, sent) = mpsc::channel();
+        thread::spawn(move || {
+            for _ in 0..1000 {
+                lake.send(DEC_23_2026_16H, FRAME, b"next".to_vec()).unwrap();
+            }
+            done.send(lake).unwrap();
+        });
+        let lake = sent
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the sender waited for the writer");
+        drop(release);
+        lake.close().unwrap();
+
+        assert_eq!(read_run(root.path(), &run_id).len(), 1001);
     }
 }
