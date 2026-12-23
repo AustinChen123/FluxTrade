@@ -9,8 +9,9 @@ use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 use tracing::error;
 
-const MAGIC: &[u8; 8] = b"RLAKE01\n";
+const MAGIC: &[u8; 8] = b"RLAKE02\n";
 const HEADER_LEN: usize = 21;
+const CRC_LEN: usize = 4;
 const FRAME: u8 = 0;
 const EVENT: u8 = 1;
 const TICK: Duration = Duration::from_secs(1);
@@ -108,12 +109,15 @@ fn now_ns() -> i64 {
 }
 
 fn encode(batch: &mut Vec<u8>, seq: u64, item: &Item) {
+    let start = batch.len();
     let len = u32::try_from(item.body.len()).expect("record body fits in u32");
     batch.extend_from_slice(&len.to_le_bytes());
     batch.extend_from_slice(&seq.to_le_bytes());
     batch.extend_from_slice(&item.ts_recv_ns.to_le_bytes());
     batch.push(item.kind);
     batch.extend_from_slice(&item.body);
+    let crc = crc32fast::hash(&batch[start..]);
+    batch.extend_from_slice(&crc.to_le_bytes());
 }
 
 struct Writer {
@@ -127,7 +131,8 @@ struct Writer {
 fn complete_len(batch: &[u8], written: usize) -> usize {
     let mut end = 0;
     while let Some(len) = batch.get(end..end + 4) {
-        let next = end + HEADER_LEN + u32::from_le_bytes(len.try_into().unwrap()) as usize;
+        let body = u32::from_le_bytes(len.try_into().unwrap()) as usize;
+        let next = end + HEADER_LEN + body + CRC_LEN;
         if next > written {
             break;
         }
@@ -216,8 +221,9 @@ impl Writer {
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Err(error) => error,
             };
-            batch.drain(..complete_len(batch, written));
-            self.close_file();
+            if self.close_file() {
+                batch.drain(..complete_len(batch, written));
+            }
             return Err(error);
         }
         batch.clear();
@@ -243,12 +249,12 @@ impl Writer {
         Ok(file)
     }
 
-    fn close_file(&mut self) {
-        if let Some((_, mut file)) = self.file.take() {
-            if let Err(error) = file.sync() {
-                error!(%error, "lake fsync failed");
-            }
-        }
+    fn close_file(&mut self) -> bool {
+        self.file.take().is_none_or(|(_, mut file)| {
+            file.sync()
+                .inspect_err(|error| error!(%error, "lake fsync failed"))
+                .is_ok()
+        })
     }
 }
 
@@ -272,24 +278,36 @@ mod tests {
         body: Vec<u8>,
     }
 
-    fn read_file(bytes: &[u8]) -> Vec<Record> {
+    fn scan(bytes: &[u8]) -> (Vec<Record>, Option<usize>) {
         let mut records = Vec::new();
         let Some(mut rest) = bytes.strip_prefix(MAGIC.as_slice()) else {
-            return records;
+            return (records, None);
         };
         while rest.len() >= HEADER_LEN {
             let end = HEADER_LEN + u32::from_le_bytes(rest[..4].try_into().unwrap()) as usize;
             let Some(record) = rest.get(..end) else {
                 break;
             };
+            let Some(crc) = rest.get(end..end + CRC_LEN) else {
+                break;
+            };
+            if crc32fast::hash(record).to_le_bytes() != *crc {
+                return (records, Some(bytes.len() - rest.len()));
+            }
             records.push(Record {
                 seq: u64::from_le_bytes(record[4..12].try_into().unwrap()),
                 ts_recv_ns: i64::from_le_bytes(record[12..20].try_into().unwrap()),
                 kind: record[20],
                 body: record[HEADER_LEN..].to_vec(),
             });
-            rest = &rest[end..];
+            rest = &rest[end + CRC_LEN..];
         }
+        (records, None)
+    }
+
+    fn read_file(bytes: &[u8]) -> Vec<Record> {
+        let (records, damage) = scan(bytes);
+        assert_eq!(damage, None, "damaged record");
         records
     }
 
@@ -396,11 +414,12 @@ mod tests {
                 format!("2026-12-24/00_{run_id}_2.rec"),
             ]
         );
-        let mut expected = b"RLAKE01\n".to_vec();
+        let mut expected = b"RLAKE02\n".to_vec();
         expected.extend_from_slice(&[2, 0, 0, 0]);
         expected.extend_from_slice(&[2, 0, 0, 0, 0, 0, 0, 0]);
         expected.extend_from_slice(&times[2].to_le_bytes());
         expected.extend_from_slice(&[0, b'a', b'b']);
+        expected.extend_from_slice(&0x6aa1123b_u32.to_le_bytes());
         assert_eq!(fs::read(&files[1].1).unwrap(), expected);
         assert_eq!(
             read_run(root.path(), &run_id),
@@ -435,7 +454,7 @@ mod tests {
         let complete = read_file(&bytes);
         assert_eq!(complete.len(), 3);
 
-        let last_start = bytes.len() - (HEADER_LEN + b"last one".len());
+        let last_start = bytes.len() - (HEADER_LEN + b"last one".len() + CRC_LEN);
         for cut in last_start..bytes.len() {
             assert_eq!(read_file(&bytes[..cut]), complete[..2], "cut at {cut}");
         }
@@ -499,7 +518,7 @@ mod tests {
     }
 
     const BODY: &[u8; 10] = b"0123456789";
-    const RECORD_LEN: usize = 31;
+    const RECORD_LEN: usize = 35;
 
     fn write_six_frames(root: &Path, opener: Opener) -> String {
         let lake = Lake::with_opener(root.to_path_buf(), opener);
@@ -578,6 +597,80 @@ mod tests {
                 scope.spawn(move || torn_case(rooms));
             }
         });
+    }
+
+    struct LosesOnSync(TornFile);
+
+    impl Write for LosesOnSync {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.write(bytes)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Sink for LosesOnSync {
+        fn sync(&mut self) -> io::Result<()> {
+            self.0.file.set_len((MAGIC.len() + RECORD_LEN) as u64)?;
+            Err(io::Error::other("fsync failed"))
+        }
+    }
+
+    #[test]
+    fn failed_sync_keeps_the_whole_batch() {
+        let root = tempdir().unwrap();
+        let mut first = true;
+        let run_id = write_six_frames(
+            root.path(),
+            Box::new(move |path| {
+                let file = File::create_new(path)?;
+                if std::mem::take(&mut first) {
+                    Ok(Box::new(LosesOnSync(TornFile {
+                        file,
+                        room: MAGIC.len() + 4 * RECORD_LEN + 3,
+                        synced: Arc::new(AtomicUsize::new(0)),
+                    })))
+                } else {
+                    Ok(Box::new(file))
+                }
+            }),
+        );
+
+        assert_frames_then_reopened(&read_run(root.path(), &run_id), 1);
+    }
+
+    #[test]
+    fn damaged_record_is_reported() {
+        let root = tempdir().unwrap();
+        let run_id = write_six_frames(
+            root.path(),
+            Box::new(|path| Ok(Box::new(File::create_new(path)?))),
+        );
+        let bytes = fs::read(&run_files(root.path(), &run_id)[0].1).unwrap();
+        let second = MAGIC.len() + RECORD_LEN;
+        for at in [4, 12, 20, HEADER_LEN, RECORD_LEN - 1] {
+            let mut damaged = bytes.clone();
+            damaged[second + at] ^= 1;
+            let (records, damage) = scan(&damaged);
+            assert_eq!((records.len(), damage), (1, Some(second)), "byte {at}");
+        }
+    }
+
+    #[test]
+    fn missing_root_is_not_created() {
+        let temp = tempdir().unwrap();
+        let root = temp.path().join("lake");
+        let lake = Lake::open(root.clone());
+        let run_id = lake.run_id().to_owned();
+        lake.send(DEC_23_2026_16H, FRAME, b"ab".to_vec()).unwrap();
+        thread::sleep(TICK * 2);
+        assert!(!root.exists());
+        fs::create_dir(&root).unwrap();
+        lake.close().unwrap();
+
+        assert_eq!(read_run(&root, &run_id)[0].body, b"ab");
     }
 
     #[test]

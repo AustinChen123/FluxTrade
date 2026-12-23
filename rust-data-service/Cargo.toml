@@ -28,6 +28,7 @@ num-bigint-dig = "0.8.6"
 num-traits = "0.2"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["raw_value"] }
+crc32fast = { version = "1.5", optional = true }
 sqlx = { version = "0.7", features = ["runtime-tokio-rustls", "postgres", "macros", "uuid", "chrono", "rust_decimal"] }
 thiserror = "1.0"
 tokio = { version = "1.37", features = ["full"] }
@@ -45,7 +46,7 @@ prost = { version = "0.13.5", optional = true }
 [features]
 default = ["extension-module"]
 extension-module = ["pyo3/extension-module"]
-rithmic = ["dep:prost"]
+rithmic = ["dep:prost", "dep:crc32fast"]
 
 [build-dependencies]
 prost-build = "0.13.5"

@@ -2014,6 +2014,7 @@ dependencies = [
  "base64",
  "chrono",
  "clap",
+ "crc32fast",
  "csv",
  "dotenvy",
  "futures-util",
