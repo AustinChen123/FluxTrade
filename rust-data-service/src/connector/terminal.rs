@@ -189,6 +189,28 @@ mod tests {
         assert!(!enabled.restart_episode_was_stable(&fatal));
     }
 
+    #[cfg(feature = "rithmic")]
+    #[test]
+    fn latched_login_refusal_cools_down_like_a_fatal_session() {
+        use crate::runtime_supervisor::{
+            mark_terminal_restart_cooldown, terminal_restart_decision, TerminalRestartDecision,
+        };
+        let error = super::super::rithmic::PayloadFailureKind::latched_login_refusal()
+            .context("Rithmic live session failed");
+        let cooldown = ConnectorTerminalPolicy::new(&["rithmic".to_string()])
+            .restart_cooldown(&error)
+            .expect("a latch refusal must not end the process");
+
+        assert_eq!(cooldown, Duration::from_secs(3_600));
+        assert_eq!(
+            terminal_restart_decision(&mark_terminal_restart_cooldown(error, cooldown, false), 0),
+            TerminalRestartDecision::Cooldown {
+                attempt: 1,
+                delay: cooldown
+            }
+        );
+    }
+
     #[test]
     fn provider_precedence_prefers_outer_binance_failure() {
         let source = anyhow::Error::new(super::super::backpack::BackpackTaskFailure::task_error(

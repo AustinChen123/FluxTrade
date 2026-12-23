@@ -3,6 +3,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{ensure, Context, Result};
 
+use super::session_registry::Refusal;
 use super::{codec, protocol};
 
 #[derive(Debug, thiserror::Error)]
@@ -60,9 +61,24 @@ struct RetryableSessionError {
 }
 
 pub(crate) fn is_fatal_session_error(error: &anyhow::Error) -> bool {
-    error
+    error.chain().any(|source| {
+        source.downcast_ref::<FatalSessionError>().is_some()
+            || matches!(
+                source.downcast_ref::<Refusal>(),
+                Some(Refusal::LoginRejectedLatched(_))
+            )
+    })
+}
+
+pub(crate) fn login_rejection(error: &anyhow::Error) -> Option<Option<u32>> {
+    let fatal = error
         .chain()
-        .any(|source| source.downcast_ref::<FatalSessionError>().is_some())
+        .find_map(|source| source.downcast_ref::<FatalSessionError>())?;
+    matches!(
+        fatal.reason,
+        SessionFailureReason::ResponseCodeRejected | SessionFailureReason::HandshakeRejected
+    )
+    .then_some(fatal.provider_response_code)
 }
 
 pub(crate) fn failure_diagnostics(error: &anyhow::Error) -> (&'static str, Option<u32>) {
@@ -377,15 +393,14 @@ impl RithmicSession {
 
     fn accept_handshake_reject(&mut self, frame: &[u8]) -> Result<()> {
         expect_template(frame, REJECT)?;
-        let response: protocol::Reject = codec::decode(frame)?;
+        let code = codec::decode::<protocol::Reject>(frame)
+            .ok()
+            .and_then(|response| canonical_non_success_code(response.rp_code.first()?));
         self.state = SessionState::Failed;
         Err(FatalSessionError::new(
             "stable_error_code=rithmic_handshake_rejected",
             SessionFailureReason::HandshakeRejected,
-            response
-                .rp_code
-                .first()
-                .and_then(|code| canonical_non_success_code(code)),
+            code,
         )
         .into())
     }

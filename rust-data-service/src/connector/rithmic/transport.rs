@@ -446,6 +446,28 @@ impl std::fmt::Display for PayloadFailure {
 
 impl std::error::Error for PayloadFailure {}
 
+#[cfg(test)]
+impl PayloadFailureKind {
+    #[allow(dead_code)]
+    pub(crate) fn latched_login_refusal() -> anyhow::Error {
+        use std::os::unix::fs::DirBuilderExt;
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("rithmic-sessions");
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        std::fs::write(dir.join("login-rejected.75.73.json"), "{}").unwrap();
+        let key = super::session_registry::SessionKey {
+            user: "u".into(),
+            system: "s".into(),
+            plant: "ticker".into(),
+            profile: "p".into(),
+        };
+        match session_reservation_target(Some((dir, key))) {
+            Ok(_) => panic!("a latched ID must be refused"),
+            Err(error) => error,
+        }
+    }
+}
+
 pub(crate) fn is_controlled_halt(error: &anyhow::Error) -> bool {
     error.chain().any(|source| {
         source
@@ -1256,6 +1278,9 @@ pub(super) async fn connect_with_maintenance_guard_and_capture(
         Err(error) => {
             if session.state() == super::session::SessionState::Failed {
                 let (reason, code) = super::session::failure_diagnostics(&error);
+                if let Some(code) = super::session::login_rejection(&error) {
+                    session_reservation.latch_login_reject(code);
+                }
                 super::login_ledger::rejected(plant, reason, code);
             }
             return Err(mark_connect_phase(error, ConnectPhase::LoginExchange));

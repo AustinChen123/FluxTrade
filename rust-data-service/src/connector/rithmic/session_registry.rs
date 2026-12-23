@@ -20,6 +20,11 @@ impl std::fmt::Display for Refusal {
                 formatter,
                 "rithmic session registry refused: plant cap reached (live: {live}, residual: {residual})"
             ),
+            Self::LoginRejectedLatched(path) => write!(
+                formatter,
+                "rithmic session registry refused: a rejected login is latched in {}; only the owner removes it",
+                path.display()
+            ),
             Self::RegistryUnavailable(reason) => write!(
                 formatter,
                 "rithmic session registry unavailable: {reason}"
@@ -58,6 +63,7 @@ pub(crate) enum Refusal {
     SameProfilePlantLive,
     PlantCapReached { live: usize, residual: usize },
     RegistryUnavailable(String),
+    LoginRejectedLatched(PathBuf),
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -107,6 +113,7 @@ pub(crate) struct Registry(Arc<Inner>);
 pub(crate) struct Reservation {
     registry: Registry,
     id: String,
+    key: SessionKey,
     sent: bool,
     logged_out: bool,
     ended: bool,
@@ -201,6 +208,7 @@ impl Registry {
         };
         self.with_state(|state, now_ms| {
             normalize_entries(&self.0.dir, state, now_ms)?;
+            check_latch(&self.0.dir, &key.user, &key.system)?;
             // Entries retained as non-ended were observed alive during this operation's normalization.
             for entry in &state.entries {
                 if entry.user == key.user
@@ -248,6 +256,7 @@ impl Registry {
         Ok(Reservation {
             registry: self.clone(),
             id,
+            key: key.clone(),
             sent: false,
             logged_out: false,
             ended: false,
@@ -295,6 +304,7 @@ impl Registry {
 impl Reservation {
     pub(crate) fn mark_login_sent(&mut self) -> Result<(), Refusal> {
         self.registry.with_state(|state, now_ms| {
+            check_latch(&self.registry.0.dir, &self.key.user, &self.key.system)?;
             let entry = state
                 .entries
                 .iter_mut()
@@ -306,6 +316,33 @@ impl Reservation {
         })?;
         self.sent = true;
         Ok(())
+    }
+
+    pub(crate) fn latch_login_reject(self, code: Option<u32>) {
+        let path = latch_path(&self.registry.0.dir, &self.key.user, &self.key.system);
+        let record = serde_json::json!({
+            "time_ms": (self.registry.0.clock)(),
+            "pid": std::process::id(),
+            "plant": self.key.plant,
+            "stage": "login_exchange",
+            "code": code,
+        })
+        .to_string();
+        let Err(error) = write_latch(&path, &record) else {
+            tracing::error!(path = %path.display(), "Rithmic login rejected; latch written");
+            return;
+        };
+        tracing::error!(path = %path.display(), %error, "Rithmic login rejected; latch write failed, retrying");
+        let Some(finisher) = super::logout_finisher::global() else {
+            return;
+        };
+        finisher.spawn_tracked(async move {
+            let _reservation = self;
+            while write_latch(&path, &record).is_err() {
+                tokio::time::sleep(DROP_LOCK_BUDGET).await;
+            }
+            tracing::error!(path = %path.display(), "Rithmic login rejected; latch written");
+        });
     }
 
     /// Call only after the server answered RequestLogout with ResponseLogout rp_code "0" (RITHMIC_SESSION_PLAN.md:249); R2 wires the caller.
@@ -478,6 +515,43 @@ fn registry_lock_is_busy(registry: &Registry) -> bool {
         flock(&lock, FlockOperation::NonBlockingLockExclusive),
         Err(rustix::io::Errno::AGAIN)
     )
+}
+
+fn latch_path(dir: &Path, user: &str, system: &str) -> PathBuf {
+    let hex = |text: &str| {
+        text.bytes()
+            .fold(String::new(), |hex, byte| format!("{hex}{byte:02x}"))
+    };
+    dir.join(format!("login-rejected.{}.{}.json", hex(user), hex(system)))
+}
+
+fn check_latch(dir: &Path, user: &str, system: &str) -> Result<(), Refusal> {
+    let path = latch_path(dir, user, system);
+    match fs::metadata(&path) {
+        Ok(_) => Err(Refusal::LoginRejectedLatched(path)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err(unavailable("cannot read login reject latch")),
+    }
+}
+
+fn write_latch(path: &Path, record: &str) -> std::io::Result<()> {
+    let temporary = path.with_file_name(format!("login-rejected-{}.tmp", nonce()));
+    let written = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(&temporary)
+        .and_then(|mut file| {
+            file.write_all(record.as_bytes())?;
+            file.sync_all()
+        })
+        .and_then(|()| fs::rename(&temporary, path));
+    if written.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    written?;
+    path.parent()
+        .map_or(Ok(()), |dir| File::open(dir)?.sync_all())
 }
 
 fn normalize_entries(dir: &Path, state: &mut State, now_ms: i64) -> Result<(), Refusal> {
@@ -2266,5 +2340,82 @@ mod tests {
         let sent = login(&registry, &key("p"));
         drop(sent);
         assert!(registry.reserve(&key("p")).is_ok());
+    }
+
+    #[test]
+    fn latch_covers_all_plants_and_profiles_of_the_id() {
+        let (_temp, registry, _clock) = fixture();
+        write_latch(&latch_path(&registry.0.dir, "u", "s"), "{}").unwrap();
+        for plant in ["ticker", "order", "pnl", "history"] {
+            for profile in ["a", "b"] {
+                let key = SessionKey {
+                    user: "u".into(),
+                    system: "s".into(),
+                    plant: plant.into(),
+                    profile: profile.into(),
+                };
+                assert!(matches!(
+                    registry.reserve(&key),
+                    Err(Refusal::LoginRejectedLatched(_))
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn owner_clear_is_exact() {
+        let (_temp, registry, _clock) = fixture();
+        let key = |user: &str, system: &str| SessionKey {
+            user: user.into(),
+            system: system.into(),
+            plant: "order".into(),
+            profile: format!("{user}-{system}"),
+        };
+        for user in ["u", "v"] {
+            write_latch(&latch_path(&registry.0.dir, user, "s"), "{}").unwrap();
+        }
+        assert!(registry.reserve(&key("u", "t")).is_ok(), "other system");
+        fs::remove_file(registry.0.dir.join("login-rejected.75.73.json")).unwrap();
+        assert!(registry.reserve(&key("u", "s")).is_ok());
+        assert_eq!(
+            registry.reserve(&key("v", "s")).err(),
+            Some(Refusal::LoginRejectedLatched(
+                registry.0.dir.join("login-rejected.76.73.json")
+            ))
+        );
+    }
+
+    #[test]
+    fn latch_written_after_reserve_refuses_the_login_send() {
+        let (_temp, registry, _clock) = fixture();
+        let key = SessionKey {
+            user: "u".into(),
+            system: "s".into(),
+            plant: "ticker".into(),
+            profile: "p".into(),
+        };
+        let mut reservation = registry.reserve(&key).unwrap();
+        write_latch(&latch_path(&registry.0.dir, "u", "s"), "{}").unwrap();
+        assert!(matches!(
+            reservation.mark_login_sent(),
+            Err(Refusal::LoginRejectedLatched(_))
+        ));
+    }
+
+    #[test]
+    fn unreadable_latch_is_unavailable_not_open() {
+        let (_temp, registry, _clock) = fixture();
+        let path = latch_path(&registry.0.dir, "u", "s");
+        std::os::unix::fs::symlink(&path, &path).unwrap();
+        let key = SessionKey {
+            user: "u".into(),
+            system: "s".into(),
+            plant: "ticker".into(),
+            profile: "p".into(),
+        };
+        assert!(matches!(
+            registry.reserve(&key),
+            Err(Refusal::RegistryUnavailable(_))
+        ));
     }
 }
