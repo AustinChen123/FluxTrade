@@ -611,9 +611,7 @@ class StrategyEngine:
             stop_order_event_stream=lambda **values: (
                 self._stop_exchange_order_event_stream(**values)
             ),
-            start_order_event_stream=lambda: (
-                self._start_exchange_order_event_stream()
-            ),
+            start_order_event_stream=lambda: self._restart_venue_order_event_stream(),
             current_order_event_thread=lambda: self.order_event_thread,
             publish_authoritative_summary=lambda summary: (
                 self._publish_authoritative_account_summary(summary)
@@ -980,6 +978,10 @@ class StrategyEngine:
         if self._venue_runtime.start_order_event_stream():
             return
         self._generic_order_event_stream.start()
+
+    def _restart_venue_order_event_stream(self) -> None:
+        self.ops_safety.release_close_cover()
+        self._start_exchange_order_event_stream()
 
     def _stop_exchange_order_event_stream(self, *, timeout: float) -> bool:
         """Stop the generic order-event worker within a bounded timeout."""
@@ -1654,7 +1656,9 @@ class StrategyEngine:
         with self._startup_gate_lock:
             self._startup_superseded = True
             self._kill_switch_halted = True
-            self.execution_engine.halt_and_drain(timeout=0)
+            self.execution_engine.halt_and_drain(
+                timeout=0, include_entries=False, covers_closes=False
+            )
 
     def _clear_local_kill_switch_halt(self) -> None:
         if self._entry_admission_gate is not None:
@@ -1862,7 +1866,7 @@ class StrategyEngine:
 
     def _runtime_signal_allowed(self, signal: Signal) -> bool:
         """Apply runtime-wide submission gates before risk or execution."""
-        if signal.type == SignalType.NO_SIGNAL:
+        if signal.type in (SignalType.NO_SIGNAL, SignalType.EXIT_LONG, SignalType.EXIT_SHORT):
             return True
         if self._kill_switch_halted:
             logger.warning(
@@ -1971,6 +1975,8 @@ class StrategyEngine:
         candle: Candlestick | None = None,
     ) -> bool:
         """Avoid consuming a kill-switch rejection as benign health suppression."""
+        if signal.type in (SignalType.EXIT_LONG, SignalType.EXIT_SHORT):
+            return True
         if (
             self._kill_switch_halted
             and not self.execution_engine.order_event_stream_failed

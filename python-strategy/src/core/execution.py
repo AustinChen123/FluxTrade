@@ -6,6 +6,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal
+from functools import partial
 from typing import Callable, ContextManager, Optional, cast
 from sqlalchemy.orm import Session
 from src.core.models import (
@@ -399,27 +400,32 @@ class ExecutionEngine:
         executor: Callable[[Signal, ExitDecision], dict[str, object]],
     ) -> bool:
         """Audit and execute one venue-native, full-position EXIT operation."""
-        reconcile_generation = self._begin_authoritative_exit(timeout=30.0)
+        reconcile_generation = self._begin_authoritative_exit(
+            signal=signal,
+            resend=partial(
+                self.execute_authoritative_exit_signal, signal, candle, executor
+            ),
+        )
         if reconcile_generation is None:
-            self.logger.warning(
-                "Authoritative EXIT rejected by submission gate: strategy=%s "
-                "product=%s",
-                signal.strategy_id,
-                signal.product_id,
-            )
-            self._audit_non_submission(signal, candle, "submission_gate_halted")
+            self._log_exit_covered(signal)
+            self._audit_non_submission(signal, candle, "exit_covered_by_flatten")
             return False
-
         resume_after_exit = False
         try:
             self._assert_external_operation_allowed()
             decision = self._classify_exit_signal(signal)
             if decision is None or not decision.allowed:
                 reason = "not_exit" if decision is None else decision.reason
-                if (
-                    reason == "already_flat"
-                    and self._completed_verified_net_reduction_replay(signal)
-                ):
+                try:
+                    replayed = reason == "already_flat" and self._completed_verified_net_reduction_replay(signal)
+                except Exception:
+                    self.logger.exception(
+                        "Authoritative EXIT replay unavailable: strategy=%s product=%s reason=%s",
+                        signal.strategy_id, signal.product_id, reason,
+                    )
+                    self._alert_exit_refusal(signal, reason)
+                    raise
+                if replayed:
                     self.logger.info(
                         "Authoritative EXIT replay already completed: "
                         "strategy=%s product=%s",
@@ -435,6 +441,8 @@ class ExecutionEngine:
                     signal.product_id,
                     reason,
                 )
+                if decision is not None:
+                    self._alert_exit_refusal(signal, reason)
                 self._audit_non_submission(signal, candle, reason)
                 resume_after_exit = reason in {"not_exit", "already_flat"}
                 return False
@@ -479,6 +487,7 @@ class ExecutionEngine:
                     write_signal_audit_intent(db, audit)
 
             try:
+                self._submission_gate_owner.queue_authoritative_exit(reconcile_generation)
                 outcome = executor(signal, decision)
             except Exception as error:
                 if audit is not None:
@@ -580,6 +589,7 @@ class ExecutionEngine:
             or decision.quantity > decision.position_quantity
         ):
             raise ValueError("verified_net_reduction_exceeds_strategy_position")
+        self._submission_gate_owner.mark_authoritative_exit_sending()
         if preflight_remote_quantity < decision.quantity:
             raise ValueError("verified_net_reduction_exceeds_remote_position")
 
@@ -636,7 +646,7 @@ class ExecutionEngine:
             if adoption["action"] == "adopted":
                 return order_id
             if adoption.get("verification_blocked") or adoption.get("unresolved"):
-                self._submission_gate_owner.claim_reconcile_halt()
+                self._submission_gate_owner.latch_exit_failure()
             elif not adoption.get("terminal"):
                 self.order_manager.fail_order(order, str(error))
             self._record_order_rejection(
@@ -647,9 +657,12 @@ class ExecutionEngine:
             )
             raise
 
-    def _begin_authoritative_exit(self, *, timeout: float) -> int | None:
-        """Own the shared gate without counting this operation in its drain."""
-        return self._submission_gate_owner.begin_authoritative_exit(timeout=timeout)
+    def _begin_authoritative_exit(
+        self, *, signal: Signal, resend: Callable[[], object]
+    ) -> int | None:
+        return self._submission_gate_owner.begin_authoritative_exit(
+            signal=signal, resend=resend
+        )
 
     def _finish_authoritative_exit(
         self,
@@ -1361,6 +1374,7 @@ class ExecutionEngine:
     ) -> bool:
         """Exit one server-side position without deriving side or quantity locally."""
         self._assert_external_operation_allowed()
+        self._submission_gate_owner.mark_authoritative_exit_sending()
         return self.adapter.exit_authoritative_position(
             product_id,
             account_id=account_id,
@@ -1406,7 +1420,13 @@ class ExecutionEngine:
             raise RuntimeError("ExecutionEngine requires a database session")
         ensure(self._db_session)
 
-    def halt_and_drain(self, timeout: float = 30.0) -> bool:
+    def halt_and_drain(
+        self,
+        timeout: float = 30.0,
+        *,
+        include_entries: bool = True,
+        covers_closes: bool = True,
+    ) -> bool:
         """Halt new submissions and wait for in-flight ones to complete.
 
         Sets the submission gate so that any subsequent call to execute_signal
@@ -1416,10 +1436,33 @@ class ExecutionEngine:
         Returns True if all in-flight submissions completed within the timeout,
         False if the timeout was reached with work still in flight.
         """
-        return self._submission_gate_owner.halt_and_drain(timeout=timeout)
+        return self._submission_gate_owner.halt_and_drain(
+            timeout=timeout,
+            include_entries=include_entries,
+            covers_closes=covers_closes,
+        )
 
     def run_when_submissions_drained(self, callback: Callable[[], None]) -> None:
         self._submission_gate_owner.run_when_submissions_drained(callback)
+
+    def release_close_cover(
+        self, is_flat: Callable[[str], bool] | None = None
+    ) -> None:
+        self._submission_gate_owner.release_close_cover(is_flat)
+
+    def uncover_closes(self) -> None:
+        self._submission_gate_owner.uncover_closes()
+
+    def hand_back_uncovered_exits(
+        self, is_flat: Callable[[str], bool] | None = None
+    ) -> None:
+        self._submission_gate_owner.hand_back_uncovered_exits(is_flat)
+
+    def deferred_inline_handbacks(self) -> ContextManager[None]:
+        return self._submission_gate_owner.deferred_inline_handbacks()
+
+    def uncover_product(self, product_id: str) -> None:
+        self._submission_gate_owner.uncover_product(product_id)
 
     def resume_submissions(self) -> None:
         self._submission_gate_owner.resume_submissions()
@@ -1492,7 +1535,16 @@ class ExecutionEngine:
         Also places SL/TP/Trailing orders when specified in the signal.
         Returns the Order ID (Internal) if successful.
         """
-        admission_rejection = self._submission_gate_owner.try_begin_submission()
+        is_exit = signal.type in (SignalType.EXIT_LONG, SignalType.EXIT_SHORT)
+        if is_exit and not self._submission_gate_owner.begin_normal_exit(
+            signal, partial(self.execute_signal, signal, candle)
+        ):
+            self._log_exit_covered(signal)
+            self._audit_non_submission(signal, candle, "exit_covered_by_flatten")
+            return None
+        admission_rejection = (
+            None if is_exit else self._submission_gate_owner.try_begin_submission()
+        )
         if admission_rejection is not None:
             cause = (
                 "kill switch active"
@@ -1520,6 +1572,7 @@ class ExecutionEngine:
                     signal.product_id,
                     exit_decision.reason,
                 )
+                self._alert_exit_refusal(signal, exit_decision.reason)
                 self._audit_non_submission(
                     signal,
                     candle,
@@ -1538,7 +1591,10 @@ class ExecutionEngine:
                 exit_decision=exit_decision,
             )
         finally:
-            self._finish_submission()
+            if not is_exit:
+                self._finish_submission()
+            else:
+                self._submission_gate_owner.finish_normal_exit()
 
     def _execute_signal_core(
         self,
@@ -2218,13 +2274,43 @@ class ExecutionEngine:
             return signal.quantity
         return self.default_quantity
 
+    def _log_exit_covered(self, signal: Signal) -> None:
+        self.logger.warning(
+            "EXIT covered by running flatten: strategy=%s product=%s",
+            signal.strategy_id,
+            signal.product_id,
+        )
+
+    def _alert_exit_refusal(self, signal: Signal, reason: str) -> None:
+        if self.notification_sink is not None:
+            self.notification_sink.emit(
+                ProtectionAlert.create(
+                    event_type="exit_position_unavailable",
+                    severity="critical",
+                    reason=reason,
+                    strategy_id=signal.strategy_id,
+                    product_id=signal.product_id,
+                    entry_id=signal.strategy_id,
+                    evidence_id=f"{signal.product_id}:{signal.timestamp}:{reason}",
+                )
+            )
+
     def _classify_exit_signal(self, signal: Signal) -> ExitDecision | None:
         if signal.type not in (SignalType.EXIT_LONG, SignalType.EXIT_SHORT):
             return None
         try:
             position = self._load_strategy_position(signal)
+            if position is None:
+                return ExitDecision(False, "already_flat")
+            if (
+                position.strategy_id != signal.strategy_id
+                or position.product_id != signal.product_id
+            ):
+                return ExitDecision(False, "position_identity_mismatch")
+            position_quantity = Decimal(str(position.quantity))
+            position_side = getattr(position.side, "value", position.side)
         except Exception as error:
-            self._submission_gate_owner.claim_reconcile_halt()
+            self._submission_gate_owner.latch_exit_failure()
             self.logger.error(
                 "EXIT position lookup failed; submissions halted: "
                 "strategy=%s product=%s error=%s",
@@ -2233,20 +2319,15 @@ class ExecutionEngine:
                 error,
             )
             return ExitDecision(False, "position_unknown")
-        if position is None:
-            return ExitDecision(False, "already_flat")
-
-        position_side = getattr(position.side, "value", position.side)
         expected_side = (
             PositionSide.LONG.value
             if signal.type == SignalType.EXIT_LONG
             else PositionSide.SHORT.value
         )
         if position_side != expected_side:
-            self._submission_gate_owner.claim_reconcile_halt()
+            self._submission_gate_owner.latch_exit_failure()
             return ExitDecision(False, "position_side_mismatch")
 
-        position_quantity = Decimal(str(position.quantity))
         if position_quantity <= 0:
             return ExitDecision(False, "already_flat")
         requested_quantity = (

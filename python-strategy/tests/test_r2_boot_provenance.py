@@ -23,6 +23,9 @@ UNKNOWN = "unsourced_lockdown"
 FAILED = "state_verification_failed"
 
 
+_EXIT = {"signal": MagicMock(), "resend": MagicMock()}
+
+
 @pytest.fixture
 def boot(engine_factory):
     def create(event, redis, marker="CLEAN", safe=True):
@@ -181,8 +184,9 @@ def test_boot_without_lock(boot, marker, safe, cause, halted):
 def test_close_order_under_startup_lock(engine_factory):
     engine, _, _ = _runtime(engine_factory, LOCK)
     gate = engine.execution_engine._submission_gate_owner
-    generation = gate.begin_authoritative_exit(timeout=0)
+    generation = gate.begin_authoritative_exit(**_EXIT)
     assert generation is not None
+    gate.queue_authoritative_exit(generation)
     paused, release = Event(), Event()
 
     def pause(*args, **kwargs):
@@ -225,7 +229,10 @@ def test_close_order_under_startup_lock(engine_factory):
     assert trace.call_args_list == [
         call("engine", "portfolio_exit_compensation:failed")
     ]
-    assert gate.begin_authoritative_exit(timeout=0) is None
+    token = gate.begin_authoritative_exit(**_EXIT)
+    assert token is not None
+    gate.finish_authoritative_exit(resume_after_reconcile=True, reconcile_generation=token)
+    assert gate.submissions_halted
     engine._run_ops_kill_switch = type(engine)._run_ops_kill_switch.__get__(engine)
     start = monotonic()
     engine._handle_command({"command": "KILL_SWITCH", "params": {"reason": "now"}})
@@ -571,7 +578,10 @@ def test_clear_during_assessment(engine_factory, caplog, generic, point, outcome
     assert db["state"] == "OK" and cache[key] == LOCK
     assert engine._kill_switch_halted and gate.submissions_halted
     assert gate.try_begin_submission() == "kill_switch_halted"
-    assert gate.begin_authoritative_exit(timeout=0) is None
+    token = gate.begin_authoritative_exit(**_EXIT)
+    assert token is not None
+    gate.finish_authoritative_exit(resume_after_reconcile=True, reconcile_generation=token)
+    assert gate.submissions_halted
     engine._run_ops_kill_switch.assert_not_called()
 
     def write(name, value):
@@ -587,12 +597,12 @@ def test_clear_during_assessment(engine_factory, caplog, generic, point, outcome
     assert ops.persist_kill_switch_state.call_count == 1 + (point == "listener")
     assert cache[key] == ("OK" if outcome in ("ok", "lost_ack") else LOCK)
     assert engine._kill_switch_halted is gate.submissions_halted is (outcome != "ok")
-    generation = gate.begin_authoritative_exit(timeout=0)
-    assert (generation is not None) == (outcome == "ok")
-    if generation is not None:
-        gate.finish_authoritative_exit(
-            resume_after_reconcile=True, reconcile_generation=generation
-        )
+    generation = gate.begin_authoritative_exit(**_EXIT)
+    assert generation is not None
+    gate.finish_authoritative_exit(
+        resume_after_reconcile=True, reconcile_generation=generation
+    )
+    assert gate.submissions_halted is (outcome != "ok")
 
 
 @pytest.mark.parametrize("store", ["db", "redis"])
@@ -738,7 +748,7 @@ def test_unhashable_db_state_releases_clear_and_exit(engine_factory, signal_fact
 
     def check_exit():
         assert engine._runtime_signal_allowed(signal_factory(signal_type=SignalType.EXIT_LONG))
-        generation = gate.begin_authoritative_exit(timeout=0)
+        generation = gate.begin_authoritative_exit(**_EXIT)
         assert generation is not None
         gate.finish_authoritative_exit(resume_after_reconcile=True, reconcile_generation=generation)
 
@@ -817,7 +827,7 @@ def test_clear_during_diagnostic_get(engine_factory, caplog, reply, verdict, rea
             )
             engine._handle_command({"command": "CLEAR_KILL_SWITCH"})
             assert db["state"] == cache[engine._system_state_key] == "OK"
-            generation = gate.begin_authoritative_exit(timeout=0)
+            generation = gate.begin_authoritative_exit(**_EXIT)
             assert generation is not None
             gate.finish_authoritative_exit(
                 resume_after_reconcile=True, reconcile_generation=generation
