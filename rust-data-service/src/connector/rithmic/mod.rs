@@ -54,6 +54,9 @@ mod order_session;
 #[allow(dead_code)]
 pub(crate) mod order_runtime;
 
+#[cfg(test)]
+mod recorded_replay_tests;
+
 mod profile_lock;
 
 #[allow(dead_code)] // first production caller: R2g2
