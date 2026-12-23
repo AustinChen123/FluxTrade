@@ -2585,6 +2585,7 @@ mod tests {
                 confirmed_login(&registry, &key_for("p", plant));
             }
         }
+        confirmed_login(&registry, &key_for("p", "ticker"));
     }
 
     #[test]
