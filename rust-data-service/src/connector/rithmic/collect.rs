@@ -716,6 +716,104 @@ mod tests {
         assert_eq!(recorded, market_frames(100));
     }
 
+    async fn force_logout(listener: &TcpListener) {
+        let mut socket = serve_session(listener).await;
+        let forced = protocol::ForcedLogout {
+            template_id: 77,
+            ..Default::default()
+        };
+        send(&mut socket, codec::encode(&forced).unwrap()).await;
+    }
+
+    #[tokio::test]
+    async fn retry_wait_keeps_growing_between_failed_sessions() {
+        let _guard = crate::process_guard::flock();
+        let temp = tempdir().unwrap();
+        let (listener, profile) = local_profile().await;
+        let lake = Lake::open(temp.path().to_path_buf());
+        let run_id = lake.run_id().to_owned();
+        let (stop_tx, stop) = watch::channel(false);
+        let contracts = contracts();
+        let policy =
+            ReconnectPolicy::new(Duration::from_millis(50), Duration::from_secs(10)).unwrap();
+        let recording = record(
+            &profile.profile,
+            &contracts,
+            lake,
+            policy,
+            TEST_POLL,
+            open_clock,
+            stop,
+        );
+        let server = async {
+            force_logout(&listener).await;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            stop_tx.send(true).unwrap();
+        };
+        let (result, ()) = tokio::join!(recording, server);
+        result.unwrap();
+
+        let errors = names(&events(temp.path(), &run_id))
+            .iter()
+            .filter(|name| **name == "session_error")
+            .count();
+        assert!(errors < 10, "{errors} tries in one second");
+    }
+
+    #[tokio::test]
+    async fn stop_during_backoff_wait_is_immediate() {
+        let _guard = crate::process_guard::flock();
+        let temp = tempdir().unwrap();
+        let (listener, profile) = local_profile().await;
+        let lake = Lake::open(temp.path().to_path_buf());
+        let (stop_tx, stop) = watch::channel(false);
+        let sent = std::cell::Cell::new(Instant::now());
+        let server = async {
+            force_logout(&listener).await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            sent.set(Instant::now());
+            stop_tx.send(true).unwrap();
+        };
+        record_against(&profile, lake, Duration::from_secs(20), stop, server)
+            .await
+            .unwrap();
+        assert!(sent.get().elapsed() < Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn stop_closes_the_lake_off_the_runtime() {
+        let _guard = crate::process_guard::flock();
+        let temp = tempdir().unwrap();
+        let root = temp.path().join("missing");
+        let (listener, profile) = local_profile().await;
+        let lake = Lake::open(root.clone());
+        let (stop_tx, stop) = watch::channel(false);
+        let ticks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ticker_ticks = Arc::clone(&ticks);
+        let ticker = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                ticker_ticks.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        let at_logout = std::cell::Cell::new(0);
+        let server = async {
+            let mut socket = serve_session(&listener).await;
+            stop_tx.send(true).unwrap();
+            confirm_logout(&mut socket).await;
+            at_logout.set(ticks.load(Ordering::SeqCst));
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(500));
+                std::fs::create_dir(root).unwrap();
+            });
+        };
+        record_against(&profile, lake, Duration::from_millis(10), stop, server)
+            .await
+            .unwrap();
+        ticker.abort();
+        assert!(ticks.load(Ordering::SeqCst) - at_logout.get() >= 10);
+    }
+
     #[tokio::test]
     async fn dead_writer_exits_with_error() {
         let _guard = crate::process_guard::flock();
