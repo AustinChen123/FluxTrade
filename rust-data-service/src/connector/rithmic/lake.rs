@@ -52,6 +52,11 @@ impl Lake {
         )
     }
 
+    #[cfg(test)]
+    pub(super) fn with_dead_writer(root: PathBuf) -> Self {
+        Self::with_opener(root, Box::new(|_| panic!("the writer dies")))
+    }
+
     fn with_opener(root: PathBuf, opener: Opener) -> Self {
         let run_id = format!("{}-{}", now_ns(), std::process::id());
         let (sender, receiver) = mpsc::channel();

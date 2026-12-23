@@ -151,6 +151,17 @@ enum Commands {
     },
 
     #[cfg(feature = "rithmic")]
+    /// Records trades and best bid/offer of six dated contracts into the market-data lake.
+    RithmicCollect {
+        #[arg(long)]
+        profile: String,
+        #[arg(long)]
+        lake_dir: std::path::PathBuf,
+        #[command(flatten)]
+        contracts: crate::connector::rithmic::collect::Contracts,
+    },
+
+    #[cfg(feature = "rithmic")]
     /// Resolves one root symbol to Rithmic's current front-month contract.
     RithmicFrontMonth {
         #[arg(long)]
@@ -357,6 +368,16 @@ async fn run_application() -> anyhow::Result<()> {
                 has_account_summary = snapshot.account_summary.is_some(),
                 "Rithmic remote ledger snapshot completed"
             );
+        }
+
+        #[cfg(feature = "rithmic")]
+        Commands::RithmicCollect {
+            profile,
+            lake_dir,
+            contracts,
+        } => {
+            let stop = one_shot_stop()?;
+            crate::connector::rithmic::collect::run(&profile, contracts, lake_dir, stop).await?;
         }
 
         #[cfg(feature = "rithmic")]

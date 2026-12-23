@@ -4,7 +4,6 @@ mod bar;
 #[allow(dead_code)]
 mod codec;
 
-#[allow(dead_code)]
 pub(crate) mod collect;
 
 #[allow(dead_code)]
@@ -24,7 +23,6 @@ mod history;
 
 pub(crate) mod history_runtime;
 
-#[allow(dead_code)]
 mod lake;
 
 #[cfg(test)]

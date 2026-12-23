@@ -1,9 +1,23 @@
-use anyhow::{Context, Result};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use anyhow::{anyhow, Context, Result};
+use chrono::{DateTime, Utc};
+use serde_json::json;
+use tokio::sync::watch;
 use tracing::warn;
 
 use super::lake::Lake;
-use super::transport::PayloadOutcome;
-use super::{codec, front_month, protocol, session};
+use super::transport::{
+    self, ConnectionPreparation, PayloadOutcome, ReconnectBackoffs, ReconnectPolicy,
+    ReconnectRuntimeConfig, RetryCause,
+};
+use super::{codec, config, front_month, protocol, session};
+
+const RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
+const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
+const MAX_BACKOFF: Duration = Duration::from_secs(30);
 
 const SUBSCRIBED_BITS: [protocol::request_market_data_update::UpdateBits; 2] = [
     protocol::request_market_data_update::UpdateBits::LastTrade,
@@ -125,12 +139,481 @@ fn handle_frame(lake: &Lake, contracts: &Contracts, payload: Vec<u8>) -> Result<
     Ok(outcome)
 }
 
+pub(crate) async fn run(
+    profile: &str,
+    contracts: Contracts,
+    lake_dir: PathBuf,
+    stop: watch::Receiver<bool>,
+) -> Result<()> {
+    let policy = ReconnectPolicy::new(INITIAL_BACKOFF, MAX_BACKOFF)?;
+    let lake = Lake::open(lake_dir);
+    record(profile, &contracts, lake, policy, Utc::now, stop).await
+}
+
+async fn record<N>(
+    profile: &str,
+    contracts: &Contracts,
+    lake: Lake,
+    policy: ReconnectPolicy,
+    clock: N,
+    mut stop: watch::Receiver<bool>,
+) -> Result<()>
+where
+    N: Fn() -> DateTime<Utc> + Clone + Send + Sync + 'static,
+{
+    let runtime = config::load(profile, session::Plant::Ticker)?;
+    let startup = startup_payloads(contracts)?;
+    let up = AtomicBool::new(false);
+    let down = || -> std::io::Result<()> {
+        if up.swap(false, Ordering::SeqCst) {
+            lake.event(&json!({"event": "down"}))?;
+        }
+        Ok(())
+    };
+    lake.event(&json!({
+        "event": "run_start",
+        "run_id": lake.run_id(),
+        "version": env!("CARGO_PKG_VERSION"),
+    }))?;
+    let mut backoffs = ReconnectBackoffs::new(policy);
+    loop {
+        let result = transport::run_with_reconnect(
+            &runtime.url,
+            runtime.login.clone(),
+            startup.clone(),
+            |preparation| {
+                match preparation {
+                    ConnectionPreparation::Startup => {
+                        up.store(true, Ordering::SeqCst);
+                        lake.event(&json!({"event": "up"}))?;
+                        for (_, _, symbol) in contracts.dated() {
+                            for bit in SUBSCRIBED_BITS {
+                                lake.event(&json!({
+                                    "event": "subscribe",
+                                    "symbol": symbol,
+                                    "bit": bit as i32,
+                                }))?;
+                            }
+                        }
+                    }
+                    ConnectionPreparation::Retry => down()?,
+                }
+                Ok(())
+            },
+            |payload| handle_frame(&lake, contracts, payload),
+            ReconnectRuntimeConfig::new(RESPONSE_TIMEOUT, policy, clock.clone())
+                .with_stop(stop.clone()),
+        )
+        .await;
+        let Err(error) = result else { break };
+        down()?;
+        let text = format!("{error:#}");
+        warn!(error = %text, "Rithmic collector session failed; retrying");
+        lake.event(&json!({"event": "session_error", "text": text}))?;
+        tokio::select! {
+            () = tokio::time::sleep(backoffs.next_delay(RetryCause::Transport)) => {}
+            _ = stop.wait_for(|stopped| *stopped) => break,
+        }
+    }
+    lake.event(&json!({"event": "run_stop"}))?;
+    tokio::task::spawn_blocking(move || lake.close())
+        .await?
+        .map_err(|_| anyhow!("lake writer panicked"))
+}
+
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+    use std::time::Instant;
+
+    use futures_util::{SinkExt, StreamExt};
+    use serde_json::Value;
     use tempfile::tempdir;
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::time::timeout;
+    use tokio_tungstenite::{accept_async, tungstenite::Message, WebSocketStream};
 
     use super::super::lake::tests::read_run;
     use super::*;
+
+    type Socket = WebSocketStream<TcpStream>;
+
+    async fn send(socket: &mut Socket, payload: Vec<u8>) {
+        socket.send(Message::Binary(payload.into())).await.unwrap();
+    }
+
+    async fn receive(socket: &mut Socket) -> Vec<u8> {
+        match socket.next().await.unwrap().unwrap() {
+            Message::Binary(payload) => payload.to_vec(),
+            other => panic!("expected a binary message, got {other:?}"),
+        }
+    }
+
+    async fn serve_session(listener: &TcpListener) -> Socket {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut discovery = accept_async(stream).await.unwrap();
+        assert_eq!(
+            codec::template_id(&receive(&mut discovery).await).unwrap(),
+            16
+        );
+        let info = protocol::ResponseRithmicSystemInfo {
+            template_id: 17,
+            rp_code: vec!["0".into()],
+            system_name: vec!["test-system".into()],
+            has_aggregated_quotes: vec![true],
+            ..Default::default()
+        };
+        send(&mut discovery, codec::encode(&info).unwrap()).await;
+
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut socket = accept_async(stream).await.unwrap();
+        let login: protocol::RequestLogin = codec::decode(&receive(&mut socket).await).unwrap();
+        assert_eq!((login.template_id, login.infra_type), (10, Some(1)));
+        let accepted = protocol::ResponseLogin {
+            template_id: 11,
+            rp_code: vec!["0".into()],
+            heartbeat_interval: Some(30.0),
+            ..Default::default()
+        };
+        send(&mut socket, codec::encode(&accepted).unwrap()).await;
+        assert_eq!(codec::template_id(&receive(&mut socket).await).unwrap(), 18);
+        send(&mut socket, bare(19)).await;
+        let mut startup = Vec::new();
+        for _ in 0..18 {
+            startup.push(receive(&mut socket).await);
+        }
+        assert_eq!(startup, startup_payloads(&contracts()).unwrap());
+        socket
+    }
+
+    fn market_frames(volume: u64) -> Vec<Vec<u8>> {
+        let mut frames = Vec::new();
+        for (root, exchange, symbol) in contracts().dated() {
+            frames.push(
+                codec::encode(&protocol::ResponseFrontMonthContract {
+                    template_id: 114,
+                    user_msg: vec![root.into()],
+                    rp_code: vec!["0".into()],
+                    symbol: Some(root.into()),
+                    exchange: Some(exchange.into()),
+                    is_front_month_symbol: Some(true),
+                    trading_symbol: Some(symbol.into()),
+                    trading_exchange: Some(exchange.into()),
+                    ..Default::default()
+                })
+                .unwrap(),
+            );
+            frames.push(subscription_response(&format!("{symbol}:1"), "0"));
+            frames.push(subscription_response(&format!("{symbol}:2"), "0"));
+        }
+        for (_, _, symbol) in contracts().dated() {
+            let trade = |is_snapshot: bool, volume: u64| {
+                codec::encode(&protocol::LastTrade {
+                    template_id: 150,
+                    symbol: Some(symbol.into()),
+                    presence_bits: Some(9),
+                    is_snapshot: Some(is_snapshot),
+                    trade_size: Some(2),
+                    volume: Some(volume),
+                    ..Default::default()
+                })
+                .unwrap()
+            };
+            let quote = protocol::BestBidOffer {
+                template_id: 151,
+                symbol: Some(symbol.into()),
+                presence_bits: Some(3),
+                ..Default::default()
+            };
+            frames.push(trade(true, volume));
+            frames.push(codec::encode(&quote).unwrap());
+            frames.push(trade(false, volume + 2));
+        }
+        frames
+    }
+
+    async fn confirm_logout(socket: &mut Socket) {
+        assert_eq!(codec::template_id(&receive(socket).await).unwrap(), 12);
+        let logout = protocol::ResponseLogout {
+            template_id: 13,
+            rp_code: vec!["0".into()],
+            ..Default::default()
+        };
+        send(socket, codec::encode(&logout).unwrap()).await;
+        assert!(matches!(
+            socket.next().await.unwrap().unwrap(),
+            Message::Close(_)
+        ));
+    }
+
+    fn open_clock() -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339("2026-09-21T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc)
+    }
+
+    async fn local_profile() -> (TcpListener, config::TestProfile) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let profile = config::TestProfile::for_loopback(listener.local_addr().unwrap());
+        (listener, profile)
+    }
+
+    async fn record_against<F>(
+        profile: &config::TestProfile,
+        lake: Lake,
+        backoff: Duration,
+        stop: watch::Receiver<bool>,
+        server: F,
+    ) -> Result<()>
+    where
+        F: std::future::Future<Output = ()>,
+    {
+        let contracts = contracts();
+        let policy = ReconnectPolicy::new(backoff, backoff).unwrap();
+        let recording = record(&profile.profile, &contracts, lake, policy, open_clock, stop);
+        timeout(Duration::from_secs(30), async {
+            tokio::join!(recording, server).0
+        })
+        .await
+        .expect("the collector or the scripted server hung")
+    }
+
+    fn events(root: &Path, run_id: &str) -> Vec<Value> {
+        read_run(root, run_id)
+            .into_iter()
+            .filter(|record| record.kind == 1)
+            .map(|record| serde_json::from_slice(&record.body).unwrap())
+            .collect()
+    }
+
+    fn names(events: &[Value]) -> Vec<&str> {
+        events
+            .iter()
+            .map(|event| event["event"].as_str().unwrap())
+            .filter(|name| *name != "subscribe")
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn disconnect_is_a_visible_gap_and_resubscribes() {
+        let _guard = crate::process_guard::flock();
+        let temp = tempdir().unwrap();
+        let root = std::env::var_os("COLLECT_TEST_LAKE_DIR")
+            .map_or_else(|| temp.path().to_path_buf(), PathBuf::from);
+        let (listener, profile) = local_profile().await;
+        let lake = Lake::open(root.clone());
+        let run_id = lake.run_id().to_owned();
+        let (stop_tx, stop) = watch::channel(false);
+        let backoff = Duration::from_millis(500);
+        let server = async {
+            let mut socket = serve_session(&listener).await;
+            for frame in market_frames(100) {
+                send(&mut socket, frame).await;
+            }
+            send(&mut socket, vec![0xff]).await;
+            confirm_logout(&mut socket).await;
+            drop(socket);
+            let lost = Instant::now();
+            let mut socket = serve_session(&listener).await;
+            assert!(lost.elapsed() >= backoff, "no wait between tries");
+            for frame in market_frames(200) {
+                send(&mut socket, frame).await;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            stop_tx.send(true).unwrap();
+            confirm_logout(&mut socket).await;
+        };
+        record_against(&profile, lake, backoff, stop, server)
+            .await
+            .unwrap();
+
+        let events = events(&root, &run_id);
+        assert_eq!(
+            names(&events),
+            ["run_start", "up", "down", "session_error", "up", "run_stop"]
+        );
+        let subscribed: Vec<_> = events
+            .iter()
+            .filter(|event| event["event"] == "subscribe")
+            .map(|event| format!("{}:{}", event["symbol"].as_str().unwrap(), event["bit"]))
+            .collect();
+        let expected: Vec<_> = ["NQH7", "MNQH7", "ESH7", "MESH7", "GCG7", "MGCG7"]
+            .iter()
+            .flat_map(|symbol| [format!("{symbol}:1"), format!("{symbol}:2")])
+            .collect();
+        assert_eq!(subscribed, [expected.clone(), expected].concat());
+        let frames: Vec<_> = read_run(&root, &run_id)
+            .into_iter()
+            .filter(|record| record.kind == 0)
+            .map(|record| record.body)
+            .collect();
+        assert_eq!(frames, [market_frames(100), market_frames(200)].concat());
+    }
+
+    #[tokio::test]
+    async fn dropped_socket_is_a_visible_gap() {
+        let _guard = crate::process_guard::flock();
+        let temp = tempdir().unwrap();
+        let (listener, profile) = local_profile().await;
+        let lake = Lake::open(temp.path().to_path_buf());
+        let run_id = lake.run_id().to_owned();
+        let (stop_tx, stop) = watch::channel(false);
+        let backoff = Duration::from_millis(500);
+        let server = async {
+            drop(serve_session(&listener).await);
+            assert!(
+                timeout(Duration::from_millis(800), listener.accept())
+                    .await
+                    .is_err(),
+                "a new connection during the residual"
+            );
+            stop_tx.send(true).unwrap();
+        };
+        record_against(&profile, lake, backoff, stop, server)
+            .await
+            .unwrap();
+
+        let events: Vec<_> = read_run(temp.path(), &run_id)
+            .into_iter()
+            .filter(|record| record.kind == 1)
+            .map(|record| {
+                let event: Value = serde_json::from_slice(&record.body).unwrap();
+                (event, record.ts_recv_ns)
+            })
+            .collect();
+        let at = |name: &str| {
+            let found: Vec<_> = events
+                .iter()
+                .filter(|(event, _)| event["event"] == name)
+                .map(|(_, at)| *at)
+                .collect();
+            found
+        };
+        assert_eq!((at("up").len(), at("down").len()), (1, 1));
+        let refused = at("session_error")[0];
+        assert!(
+            refused - at("down")[0] >= backoff.as_nanos() as i64,
+            "the gap starts at the loss, not at the refusal"
+        );
+        assert_eq!(events.last().unwrap().0["event"], "run_stop");
+    }
+
+    #[tokio::test]
+    async fn collector_logs_in_to_ticker_only_and_stop_logs_out() {
+        let _guard = crate::process_guard::flock();
+        let temp = tempdir().unwrap();
+        let (listener, profile) = local_profile().await;
+        let lake = Lake::open(temp.path().to_path_buf());
+        let run_id = lake.run_id().to_owned();
+        let (stop_tx, stop) = watch::channel(false);
+        let server = async {
+            let mut socket = serve_session(&listener).await;
+            stop_tx.send(true).unwrap();
+            confirm_logout(&mut socket).await;
+        };
+        record_against(&profile, lake, Duration::from_millis(10), stop, server)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            names(&events(temp.path(), &run_id)),
+            ["run_start", "up", "run_stop"]
+        );
+    }
+
+    #[tokio::test]
+    async fn forced_logout_keeps_process_alive_and_obeys_registry() {
+        let _guard = crate::process_guard::flock();
+        let temp = tempdir().unwrap();
+        let (listener, profile) = local_profile().await;
+        let lake = Lake::open(temp.path().to_path_buf());
+        let run_id = lake.run_id().to_owned();
+        let (stop_tx, stop) = watch::channel(false);
+        let server = async {
+            let mut socket = serve_session(&listener).await;
+            let forced = protocol::ForcedLogout {
+                template_id: 77,
+                ..Default::default()
+            };
+            send(&mut socket, codec::encode(&forced).unwrap()).await;
+            drop(socket);
+            assert!(
+                timeout(Duration::from_millis(500), listener.accept())
+                    .await
+                    .is_err(),
+                "a new connection during the residual"
+            );
+            stop_tx.send(true).unwrap();
+        };
+        record_against(&profile, lake, Duration::from_millis(50), stop, server)
+            .await
+            .unwrap();
+
+        let events = events(temp.path(), &run_id);
+        let names = names(&events);
+        let (first, rest) = names.split_at(4);
+        assert_eq!(first, ["run_start", "up", "down", "session_error"]);
+        let (last, refusals) = rest.split_last().unwrap();
+        assert_eq!(*last, "run_stop");
+        assert!(!refusals.is_empty(), "the registry was not asked again");
+        assert!(refusals.iter().all(|name| *name == "session_error"));
+    }
+
+    #[tokio::test]
+    async fn dead_writer_exits_with_error() {
+        let _guard = crate::process_guard::flock();
+        let temp = tempdir().unwrap();
+        let (listener, profile) = local_profile().await;
+        let lake = Lake::with_dead_writer(temp.path().to_path_buf());
+        let (_stop_tx, stop) = watch::channel(false);
+        let server = async {
+            let mut socket = serve_session(&listener).await;
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            send(&mut socket, bare(150)).await;
+            confirm_logout(&mut socket).await;
+        };
+        let error = record_against(&profile, lake, Duration::from_millis(10), stop, server)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("lake writer is gone"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn collector_needs_no_redis_or_database() {
+        for source in [include_str!("collect.rs"), include_str!("lake.rs")] {
+            let (production, _) = source.split_once("mod tests {").unwrap();
+            for forbidden in ["crate::", "redis", "sqlx"] {
+                assert!(!production.contains(forbidden), "{forbidden}");
+            }
+            for used in production.split("use super::").skip(1) {
+                let statement = used.split(';').next().unwrap();
+                let modules: Vec<_> = match statement.strip_prefix('{') {
+                    Some(group) => group.trim_end_matches('}').split(',').collect(),
+                    None => vec![statement],
+                };
+                for module in modules {
+                    let module = module.split("::").next().unwrap().trim();
+                    assert!(
+                        [
+                            "",
+                            "codec",
+                            "config",
+                            "front_month",
+                            "lake",
+                            "protocol",
+                            "session",
+                            "transport",
+                        ]
+                        .contains(&module),
+                        "{module}"
+                    );
+                }
+            }
+        }
+    }
 
     fn contracts() -> Contracts {
         Contracts {

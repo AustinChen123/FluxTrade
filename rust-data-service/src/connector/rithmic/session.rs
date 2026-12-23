@@ -264,6 +264,15 @@ impl RithmicSession {
                 )
                 .into());
             }
+            tracing::info!(
+                has_aggregated_quotes = ?response
+                    .system_name
+                    .iter()
+                    .zip(&response.has_aggregated_quotes)
+                    .find(|(name, _)| **name == self.login.system_name)
+                    .map(|(_, aggregated)| *aggregated),
+                "Rithmic system information"
+            );
             Ok(())
         })();
         self.finish_response(result, SessionState::AwaitingReconnect)

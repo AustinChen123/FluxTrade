@@ -1028,7 +1028,7 @@ where
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum RetryCause {
+pub(super) enum RetryCause {
     Transport,
     Maintenance,
 }
@@ -1063,13 +1063,13 @@ pub(super) async fn stop_changed(stop: &mut Option<tokio::sync::watch::Receiver<
     }
 }
 
-struct ReconnectBackoffs {
+pub(super) struct ReconnectBackoffs {
     policy: ReconnectPolicy,
     transport: Duration,
 }
 
 impl ReconnectBackoffs {
-    fn new(policy: ReconnectPolicy) -> Self {
+    pub(super) fn new(policy: ReconnectPolicy) -> Self {
         Self {
             transport: policy.initial_backoff,
             policy,
@@ -1080,7 +1080,7 @@ impl ReconnectBackoffs {
         self.transport = self.policy.initial_backoff;
     }
 
-    fn next_delay(&mut self, cause: RetryCause) -> Duration {
+    pub(super) fn next_delay(&mut self, cause: RetryCause) -> Duration {
         let backoff = match cause {
             RetryCause::Transport => &mut self.transport,
             RetryCause::Maintenance => return Duration::ZERO,
