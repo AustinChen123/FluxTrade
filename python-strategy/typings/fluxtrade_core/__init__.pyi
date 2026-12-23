@@ -96,6 +96,8 @@ class Order:
     trigger_price: str | None
     trailing_distance: str | None
     linked_order_id: str | None
+    reduce_only: bool
+    parent_order_id: str | None
 
     def __init__(
         self,
@@ -110,6 +112,8 @@ class Order:
         trailing_distance: str | None = None,
         linked_order_id: str | None = None,
         strategy_id: str = "",
+        reduce_only: bool = False,
+        parent_order_id: str | None = None,
     ) -> None: ...
 
 class FillEvent:
@@ -201,6 +205,7 @@ class PyMatchingEngine:
         spot_fee_asset: str = "quote",
         market_slippage_bps: str = "0",
         market_slippage_price_tick: str | None = None,
+        spot_quantity_step: str | None = None,
     ) -> None: ...
     def submit_order(self, order: Order) -> str: ...
     def get_positions(self) -> dict[str, Position]: ...

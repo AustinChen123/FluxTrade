@@ -121,18 +121,10 @@ def _check_stop(reduction: Decimal, *, spot: bool = False) -> None:
     assert endpoint.working_orders == ()
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="AUDIT-B-02: stop reports two units and charges two after selling one",
-)
 def test_partial_exit_stop_quantity_and_fee() -> None:
     _check_stop(ONE)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="AUDIT-C-03: spot stop requests two units with only one remaining",
-)
 def test_spot_residual_stop_is_not_rejected() -> None:
     _check_stop(ONE, spot=True)
 

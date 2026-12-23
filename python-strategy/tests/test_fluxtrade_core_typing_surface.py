@@ -229,6 +229,8 @@ def test_stub_constructor_names_match_runtime_signatures() -> None:
             "trailing_distance",
             "linked_order_id",
             "strategy_id",
+            "reduce_only",
+            "parent_order_id",
         ),
         "Position": (
             "product_id",

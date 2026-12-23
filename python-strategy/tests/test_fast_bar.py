@@ -196,6 +196,18 @@ def test_prepare_fast_strategy_accepts_valid_structural_result_by_identity():
             ("SHORT", Decimal("2")),
             ("LONG", OrderSide.BUY, Decimal("1")),
         ),
+        (
+            SignalType.EXIT_LONG,
+            Decimal("2"),
+            ("LONG", Decimal("1")),
+            ("SHORT", OrderSide.SELL, Decimal("1")),
+        ),
+        (
+            SignalType.EXIT_SHORT,
+            Decimal("2"),
+            ("SHORT", Decimal("1")),
+            ("LONG", OrderSide.BUY, Decimal("1")),
+        ),
     ],
 )
 def test_fast_bar_order_intent_supported_state_matrix(
@@ -286,18 +298,6 @@ def test_fast_bar_rejects_unsupported_signal_type():
             ("LONG", Decimal("1")),
             None,
             "side mismatch",
-        ),
-        (
-            SignalType.EXIT_LONG,
-            ("LONG", Decimal("1")),
-            Decimal("2"),
-            "exceeds owned position",
-        ),
-        (
-            SignalType.EXIT_SHORT,
-            ("SHORT", Decimal("1")),
-            Decimal("2"),
-            "exceeds owned position",
         ),
     ],
 )
@@ -508,13 +508,9 @@ def test_fast_bar_exit_uses_owned_position_quantity(
     ("exit_intent", "reason"),
     [
         (SignalIntent(SignalType.EXIT_SHORT, quantity=Decimal("1")), "side mismatch"),
-        (
-            SignalIntent(SignalType.EXIT_LONG, quantity=Decimal("2")),
-            "exceeds owned position",
-        ),
     ],
 )
-def test_fast_bar_exit_rejects_mismatch_or_oversize(exit_intent, reason):
+def test_fast_bar_exit_rejects_mismatch(exit_intent, reason):
     runner = _fast_runner(
         SignalIntent(SignalType.LONG, quantity=Decimal("1")),
         exit_intent,
