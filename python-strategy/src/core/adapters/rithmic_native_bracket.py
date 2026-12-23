@@ -35,6 +35,14 @@ class NativeProtectionRequest:
     price: str
 
 
+def floor_short_target_price(
+    order_type: object, side: object, price: Decimal
+) -> Decimal:
+    if order_type == "take_profit" and side == "buy":
+        return max(price, Decimal("0"))
+    return price
+
+
 def audit_native_bracket_fill(
     repository: ConditionalOrderRepository,
     entry_order: ConditionalOrderRecord,
@@ -121,7 +129,11 @@ def audit_native_bracket_fill(
             remote_price = None
         if remote_price is None:
             payload["protection_confirmation"] = "pending_remote_event"
-        elif not remote_price.is_finite() or remote_price != expected_price:
+        elif not remote_price.is_finite() or remote_price != floor_short_target_price(
+            getattr(order, "type", None),
+            "buy" if getattr(entry_side, "value", entry_side) == "sell" else "sell",
+            expected_price,
+        ):
             payload["protection_confirmation"] = "conflict"
             failures.append(
                 _fill_audit_failure(order, "native_bracket_remote_price_mismatch")

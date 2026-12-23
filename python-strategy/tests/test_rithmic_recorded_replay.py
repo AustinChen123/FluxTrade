@@ -5,11 +5,18 @@ from types import SimpleNamespace
 
 import pytest
 
-from src.core.adapters.rithmic_native_bracket import build_native_bracket_plan
+from src.core.adapters.rithmic_native_bracket import (
+    audit_native_bracket_fill,
+    build_native_bracket_plan,
+)
+from src.core.adapters.rithmic_native_protection_event import (
+    process_native_protection_event,
+)
 from src.core.adapters.rithmic_order_observation import (
     project_rithmic_order_event,
     resolve_rithmic_order_event_identity,
 )
+from src.core.adapters.rithmic_order_event_stream import RithmicOrderEventStreamService
 from src.core.client_order_id import linked_client_order_id
 from src.core.models import OrderSide, OrderStatus
 from src.core.order_event_sync import OrderEventApplier
@@ -21,22 +28,21 @@ PRODUCTS = {("CME", "MNQH7"): PRODUCT_ID}
 FIXTURE = Path(__file__).parent / "fixtures" / "rithmic_trade1_order_events.json"
 
 
+def _projected(row):
+    event = SimpleNamespace(**row)
+    product_id, native_identity = resolve_rithmic_order_event_identity(
+        event, account_id="ACCOUNT", products_by_native_identity=PRODUCTS
+    )
+    return project_rithmic_order_event(
+        event,
+        product_id=product_id,
+        client_order_id=event.client_order_id,
+        native_identity=native_identity,
+    )
+
+
 def _recorded_events():
-    projected = []
-    for row in json.loads(FIXTURE.read_text()):
-        event = SimpleNamespace(**row)
-        product_id, native_identity = resolve_rithmic_order_event_identity(
-            event, account_id="ACCOUNT", products_by_native_identity=PRODUCTS
-        )
-        projected.append(
-            project_rithmic_order_event(
-                event,
-                product_id=product_id,
-                client_order_id=event.client_order_id,
-                native_identity=native_identity,
-            )
-        )
-    return projected
+    return [_projected(row) for row in json.loads(FIXTURE.read_text())]
 
 
 def _applier(order_manager):
@@ -130,14 +136,8 @@ def _incident_order(order_type, **values):
     )
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="AUDIT-F1: far take-profit distance crosses zero at the actual fill price",
-)
-def test_incident_take_profit_stays_positive_at_the_actual_fill():
+def test_incident_take_profit_is_still_sent_when_it_crosses_zero_at_the_fill():
     tick = Decimal("0.25")
-    actual_fill = Decimal("20000")
     plan = build_native_bracket_plan(
         [
             _incident_order("market", min_notional_reference_price=Decimal("20000.75")),
@@ -161,4 +161,68 @@ def test_incident_take_profit_stays_positive_at_the_actual_fill():
     if plan["stop_ticks"] != 400:
         raise RuntimeError("the stop loss must still be sent")
     target_ticks = plan["target_ticks"]
-    assert target_ticks is None or actual_fill - target_ticks * tick > 0
+    assert target_ticks == 80002
+
+
+@pytest.mark.parametrize("audit_first", [True, False])
+def test_clamped_short_take_profit_confirms_without_lockdown_or_close(
+    audit_first, mock_clock, mock_order_repo, order_factory
+):
+    applier = _applier(OrderManager(mock_order_repo, mock_clock, is_backtest=True))
+    entry = order_factory(
+        order_id="entry",
+        client_order_id="client-3",
+        product_id=PRODUCT_ID,
+        side="sell",
+        quantity=Decimal("1"),
+        status=OrderStatus.FILLED.value,
+        filled_price=Decimal("20000"),
+    )
+    target = order_factory(
+        order_id="target",
+        client_order_id="client-tp",
+        product_id=PRODUCT_ID,
+        order_type="take_profit",
+        side="buy",
+        price=None,
+        trigger_price=Decimal("0.25"),
+        quantity=Decimal("1"),
+        status=OrderStatus.SUBMITTED.value,
+    )
+    target.intent_payload = {
+        "placement_mode": "attach-at-entry",
+        "native_parent_basket_id": "basket-3",
+        "native_bracket_type": "target_and_stop_static",
+        "price_tick": "0.25",
+        "ticks": "80002",
+        "requested_price": "0.25",
+    }
+    mock_order_repo.add_order(entry)
+    mock_order_repo.add_order(target)
+    child = json.loads(FIXTURE.read_text())[0] | {
+        "client_order_id": "client-tp",
+        "basket_id": "basket-tp",
+        "exchange_order_id": "basket-tp",
+        "original_basket_id": "basket-3",
+        "bracket_type": "target_and_stop_static",
+        "price": "0",
+    }
+
+    def audit():
+        assert audit_native_bracket_fill(mock_order_repo, entry, [target]) == []
+
+    if audit_first:
+        audit()
+    result = process_native_protection_event(
+        mock_order_repo, _projected(child), applier.process_exchange_order_event
+    )
+    if not audit_first:
+        audit()
+
+    assert result["action"] == "applied", result
+    assert not RithmicOrderEventStreamService.requires_reconciliation(result)
+    assert target.intent_payload["expected_effective_price"] == "-0.50"
+    assert target.intent_payload["protection_confirmation"] == "confirmed"
+    assert target.trigger_price == Decimal("0")
+    assert set(mock_order_repo.orders) == {"entry", "target"}
+    assert mock_order_repo.trades == []

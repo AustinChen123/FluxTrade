@@ -561,3 +561,27 @@ def test_modify_request_projects_exact_provider_arguments_without_io():
     assert request.quantity == "1"
     assert request.leg_type == "stop_loss"
     assert request.price == "19999.00"
+
+
+@pytest.mark.parametrize(
+    "entry_side,leg_type,remote,confirmation",
+    [
+        ("sell", "take_profit", "0", "confirmed"),
+        ("sell", "take_profit", "0.25", "conflict"),
+        ("buy", "stop_loss", "0", "conflict"),
+    ],
+)
+def test_fill_audit_floors_only_the_short_take_profit_at_zero(
+    entry_side, leg_type, remote, confirmation
+):
+    leg = _native_leg(type=leg_type)
+    _payload(leg).update(ticks="8", remote_effective_price=remote)
+
+    audit_native_bracket_fill(
+        _NarrowConditionalRepository(),
+        _filled_entry(side=entry_side, filled_price=Decimal("1.50")),
+        [leg],
+    )
+
+    assert _payload(leg)["expected_effective_price"] == "-0.50"
+    assert _payload(leg)["protection_confirmation"] == confirmation

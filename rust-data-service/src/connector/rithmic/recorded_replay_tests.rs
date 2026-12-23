@@ -427,19 +427,108 @@ fn recorded_child_with_the_lowest_positive_price_keeps_the_stream_alive() {
 }
 
 #[test]
-#[ignore = "AUDIT-F1 repro: a negative take-profit price stops the order stream"]
 fn negative_child_price_does_not_stop_the_order_stream() {
     let events = replay(&entry_fill_after_child(-0.5)).unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].price, Some(dec!(0)));
     assert_eq!(events.last().unwrap().last_fill_price, Some(dec!(28096)));
 }
 
 #[test]
-#[ignore = "AUDIT-F1 repro: a negative take-profit price fails every ledger snapshot"]
 fn negative_child_price_does_not_fail_the_order_snapshot() {
     let mut child = recorded_child_with_price(-0.5);
     child.is_snapshot = Some(true);
     child.status = Some("open".to_string());
     child.quantity = Some(1);
     let payload = codec::encode(&child).unwrap();
-    ledger::decode_order_snapshot_event(&payload, KEY, &account()).unwrap();
+    match ledger::decode_order_snapshot_event(&payload, KEY, &account()).unwrap() {
+        OrderSnapshotEvent::Snapshot(order) => assert_eq!(order.price, Some(dec!(0))),
+        other => panic!("unexpected snapshot event {other:?}"),
+    }
+}
+
+fn history_child(price: f64) -> protocol::RithmicOrderNotification {
+    protocol::RithmicOrderNotification {
+        template_id: 351,
+        notify_type: Some(protocol::rithmic_order_notification::NotifyType::Open as i32),
+        is_snapshot: Some(true),
+        fcm_id: Some("FCM".to_string()),
+        ib_id: Some("IB".to_string()),
+        account_id: Some("ACCOUNT".to_string()),
+        basket_id: Some("basket-tp".to_string()),
+        original_basket_id: Some("basket-3".to_string()),
+        exchange: Some("CME".to_string()),
+        symbol: Some("MNQH7".to_string()),
+        status: Some("open".to_string()),
+        transaction_type: Some(protocol::rithmic_order_notification::TransactionType::Buy as i32),
+        price_type: Some(protocol::rithmic_order_notification::PriceType::Limit as i32),
+        quantity: Some(1),
+        price: Some(price),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn negative_short_take_profit_is_zero_in_order_history_and_351_snapshots() {
+    let payload = codec::encode(&history_child(-0.5)).unwrap();
+    match ledger::decode_order_history_event(&payload, KEY, &account(), "basket-tp").unwrap() {
+        ledger::OrderHistoryEvent::Notification(order) => {
+            assert_eq!(order.price, Some(dec!(0)))
+        }
+        other => panic!("unexpected history event {other:?}"),
+    }
+    match ledger::decode_order_snapshot_event(&payload, KEY, &account()).unwrap() {
+        OrderSnapshotEvent::Snapshot(order) => assert_eq!(order.price, Some(dec!(0))),
+        other => panic!("unexpected snapshot event {other:?}"),
+    }
+}
+
+#[test]
+fn other_negative_prices_are_still_rejected() {
+    use protocol::exchange_order_notification::{PriceType, TransactionType};
+    type Change = fn(&mut protocol::ExchangeOrderNotification);
+    let cases: [(&str, Change); 6] = [
+        ("long take-profit", |child| {
+            child.transaction_type = Some(TransactionType::Sell as i32)
+        }),
+        ("stop-market price", |child| {
+            child.price_type = Some(PriceType::StopMarket as i32)
+        }),
+        ("stop-limit price", |child| {
+            child.price_type = Some(PriceType::StopLimit as i32)
+        }),
+        ("trigger price", |child| child.trigger_price = Some(-0.5)),
+        ("average fill price", |child| {
+            child.avg_fill_price = Some(-0.5)
+        }),
+        ("infinite price", |child| {
+            child.price = Some(f64::NEG_INFINITY)
+        }),
+    ];
+    for (name, change) in cases {
+        let mut child = recorded_child_with_price(-0.5);
+        change(&mut child);
+        assert!(replay(&[codec::encode(&child).unwrap()]).is_err(), "{name}");
+        child.is_snapshot = Some(true);
+        let payload = codec::encode(&child).unwrap();
+        assert!(
+            ledger::decode_order_snapshot_event(&payload, KEY, &account()).is_err(),
+            "{name}"
+        );
+    }
+    let mut fill = recorded_child_with_price(-0.5);
+    fill.fill_price = Some(-0.5);
+    assert!(replay(&[codec::encode(&fill).unwrap()]).is_err());
+
+    let mut long = history_child(-0.5);
+    long.transaction_type =
+        Some(protocol::rithmic_order_notification::TransactionType::Sell as i32);
+    let mut stop = history_child(-0.5);
+    stop.price_type = Some(protocol::rithmic_order_notification::PriceType::StopMarket as i32);
+    for row in [long, stop] {
+        let payload = codec::encode(&row).unwrap();
+        assert!(
+            ledger::decode_order_history_event(&payload, KEY, &account(), "basket-tp").is_err()
+        );
+    }
 }

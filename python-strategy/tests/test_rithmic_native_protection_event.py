@@ -356,3 +356,48 @@ def test_take_profit_uses_limit_price_and_confirms() -> None:
     assert result["action"] == "applied"
     assert order.trigger_price == Decimal("101.25")
     repository.update_order_mock.assert_called_once_with(order)
+
+
+@pytest.mark.parametrize(
+    "order_type,side,remote,expected,action",
+    [
+        ("take_profit", "buy", "0", "-0.50", "applied"),
+        ("take_profit", "buy", "0", None, "applied"),
+        ("take_profit", "buy", "0", "0.25", "price_mismatch"),
+        ("take_profit", "buy", "-0.5", "-0.50", "price_missing"),
+        ("take_profit", "sell", "0", "-0.50", "price_missing"),
+        ("stop_loss", "buy", "0", "-0.50", "price_missing"),
+        ("stop_loss", "sell", "0", "-0.50", "price_missing"),
+    ],
+)
+def test_zero_is_a_price_only_for_a_short_take_profit(
+    order_type, side, remote, expected, action
+) -> None:
+    payload: dict[str, object] = {
+        "placement_mode": "attach-at-entry",
+        "native_parent_basket_id": "parent-1",
+        "native_bracket_type": "stop_only_static",
+    }
+    if expected is not None:
+        payload["expected_effective_price"] = expected
+    order = _order(type=order_type, side=side, intent_payload=payload)
+    price_key = "trigger_price" if order_type == "stop_loss" else "price"
+    raw = _NATIVE_EVENT_RAW | {
+        "price_type": "STOP_MARKET" if order_type == "stop_loss" else "limit",
+        price_key: remote,
+    }
+
+    result = process_native_protection_event(
+        _Repository(order),
+        _event(raw=raw),
+        lambda _event: {"action": "applied", "state": "open", "order_id": "order-1"},
+    )
+
+    if action == "applied":
+        assert result["action"] == "applied"
+        assert order.trigger_price == (
+            Decimal("99.00") if expected is None else Decimal("0")
+        )
+    else:
+        assert result["action"] == f"unresolved_native_protection_{action}"
+        assert order.trigger_price == Decimal("99.00")

@@ -4,6 +4,26 @@ use std::error::Error;
 use std::fmt::{Display, Formatter};
 use std::str::FromStr;
 
+pub(crate) fn floor_buy_limit_price(
+    price: Option<f64>,
+    transaction_type: Option<i32>,
+    price_type: Option<i32>,
+) -> Option<f64> {
+    const BUY: i32 = 1;
+    const LIMIT: i32 = 1;
+    match price {
+        Some(value)
+            if transaction_type == Some(BUY)
+                && price_type == Some(LIMIT)
+                && value.is_finite()
+                && value < 0.0 =>
+        {
+            Some(0.0)
+        }
+        other => other,
+    }
+}
+
 pub(crate) fn optional_nonnegative_decimal(
     value: Option<f64>,
     field: &str,

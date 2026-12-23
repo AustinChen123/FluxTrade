@@ -2,8 +2,8 @@ use super::{
     codec,
     ledger::{AccountIdentity, TransactionType},
     order_field_policy::{
-        optional_nonnegative_decimal_with_diagnostic, optional_quantity_with_diagnostic,
-        NumericFieldContext, QuantityFieldDiagnostic,
+        floor_buy_limit_price, optional_nonnegative_decimal_with_diagnostic,
+        optional_quantity_with_diagnostic, NumericFieldContext, QuantityFieldDiagnostic,
     },
     protocol,
 };
@@ -130,7 +130,11 @@ pub(crate) fn decode_order_event(
         quantity,
         unfilled_quantity,
         price: optional_nonnegative_decimal_with_diagnostic(
-            response.price,
+            floor_buy_limit_price(
+                response.price,
+                response.transaction_type,
+                response.price_type,
+            ),
             "order price",
             "price",
             numeric_context.clone(),
