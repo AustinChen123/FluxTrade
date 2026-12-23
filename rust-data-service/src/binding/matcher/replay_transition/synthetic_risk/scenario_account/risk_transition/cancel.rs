@@ -370,10 +370,6 @@ impl ScenarioAccount {
                     })
             })
     }
-    pub(in super::super) fn automatic_cancel(&mut self, input: &RequestInput) -> Result<(), Fault> {
-        self.automatic_cancel_checked(input, |_| Ok(()))
-    }
-
     pub(in super::super) fn automatic_cancel_checked(
         &mut self,
         input: &RequestInput,

@@ -42,6 +42,8 @@ from src.core.s3_exit_persistence import (
 )
 
 
+pytestmark = pytest.mark.integration
+
 if os.getenv("FLUXTRADE_RUN_POSTGRES_MIGRATION_TESTS") != "1":
     pytest.skip("set FLUXTRADE_RUN_POSTGRES_MIGRATION_TESTS=1 to enable isolated PostgreSQL tests", allow_module_level=True)
 
@@ -60,10 +62,8 @@ def migrated_pg() -> Iterator[tuple[sa.Engine, sessionmaker[Session]]]:
     try:
         with admin.connect() as conn:
             conn.execute(text(f'CREATE DATABASE "{name}"'))
-    except Exception as error:
+    finally:
         admin.dispose()
-        pytest.skip(f"isolated PostgreSQL database service unavailable: {type(error).__name__}")
-    admin.dispose()
     engine: sa.Engine | None = None
     root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "database"))
     cfg = Config(os.path.join(root, "alembic.ini"))

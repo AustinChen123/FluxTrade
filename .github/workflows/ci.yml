@@ -327,6 +327,15 @@ jobs:
     runs-on: ubuntu-latest
     needs: [rust-check, python-check]
     services:
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 5
       postgres:
         image: postgres:16-alpine
         env:
@@ -368,11 +377,6 @@ jobs:
             rust-data-service/target
           key: ${{ runner.os }}-cargo-${{ hashFiles('rust-data-service/Cargo.lock') }}
           restore-keys: ${{ runner.os }}-cargo-
-
-      - name: Build Rust library
-        working-directory: ./rust-data-service
-        run: RUSTFLAGS="-C link-arg=-undefined -C link-arg=dynamic_lookup" cargo build --lib --release
-        if: runner.os == 'macOS'
 
       - name: Build Rust library (Linux)
         working-directory: ./rust-data-service
@@ -424,6 +428,13 @@ jobs:
       - name: Run integration tests
         working-directory: ./python-strategy
         env:
+          FLUXTRADE_REDIS_INTEGRATION_URL: redis://127.0.0.1:6379/1
+          RITHMIC_TEST_REDIS_URL: redis://127.0.0.1:6379/0
+          POSTGRES_USER: fluxtrade
+          POSTGRES_PASSWORD: fluxtrade
+          POSTGRES_HOST: 127.0.0.1
+          POSTGRES_PORT: "5432"
+          POSTGRES_DB: postgres
           FLUXTRADE_RUN_POSTGRES_MIGRATION_TESTS: "1"
         run: uv run pytest -W error -m "integration or rust" -v
 

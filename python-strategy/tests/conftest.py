@@ -622,17 +622,6 @@ def mock_exchange_adapter():
 
 
 @pytest.fixture
-def realistic_mock_adapter():
-    """Provides a RealisticMockAdapter with sensible defaults."""
-    return RealisticMockAdapter(
-        fill_ratio=1.0,
-        slippage_bps=5,
-        reject_probability=0.0,
-        seed=42,
-    )
-
-
-@pytest.fixture
 def mock_redis_client():
     """Provides a mock Redis client."""
     mock = MagicMock()
@@ -694,55 +683,6 @@ def candlestick_factory():
         )
 
     return _create
-
-
-@pytest.fixture
-def candlestick_series_factory():
-    """Factory to create a series of Candlesticks for backtesting."""
-
-    def _create(
-        count: int = 100,
-        product_id: str = DEFAULT_PRODUCT_ID,
-        timeframe: str = DEFAULT_TIMEFRAME,
-        start_timestamp: int = 1704067200000,
-        start_price: Decimal = Decimal("42000.00"),
-        volatility: Decimal = Decimal("100.00"),
-    ) -> List[Candlestick]:
-        import random
-
-        candles = []
-        price = float(start_price)
-
-        for i in range(count):
-            change = random.gauss(0, float(volatility))
-            open_price = Decimal(str(round(price, 2)))
-            close_price = Decimal(str(round(price + change, 2)))
-            high = max(open_price, close_price) + Decimal(
-                str(abs(random.gauss(0, float(volatility) / 2)))
-            )
-            low = min(open_price, close_price) - Decimal(
-                str(abs(random.gauss(0, float(volatility) / 2)))
-            )
-
-            candles.append(
-                Candlestick(
-                    product_id=product_id,
-                    timeframe=timeframe,
-                    timestamp=start_timestamp + i * 60000,
-                    open=open_price,
-                    high=high.quantize(Decimal("0.01")),
-                    low=low.quantize(Decimal("0.01")),
-                    close=close_price,
-                    volume=Decimal(str(round(random.uniform(100, 1000), 2))),
-                )
-            )
-            price = float(close_price)
-
-        return candles
-
-    return _create
-
-
 
 
 @pytest.fixture

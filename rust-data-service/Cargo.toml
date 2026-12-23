@@ -44,6 +44,7 @@ csv = "1.4.0"
 prost = { version = "0.13.5", optional = true }
 
 [features]
+a2-services = []
 default = ["extension-module"]
 extension-module = ["pyo3/extension-module"]
 rithmic = ["dep:prost", "dep:crc32fast"]

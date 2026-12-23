@@ -575,3 +575,6 @@ mod tests {
         assert!(event_loop.await.unwrap().is_ok());
     }
 }
+
+#[cfg(test)]
+mod a2_gap;

@@ -747,3 +747,8 @@ mod tests {
         assert_eq!(trade.price, "16599.4".parse::<Decimal>().unwrap());
     }
 }
+#[cfg(test)]
+pub(crate) mod a2_interval;
+
+#[cfg(test)]
+mod a2_shutdown;

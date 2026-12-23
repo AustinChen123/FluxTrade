@@ -43,6 +43,7 @@ pub(crate) struct CashSpotLedger {
     pub(crate) base_asset: String,
     pub(crate) quote_asset: String,
     pub(crate) fee_asset: SpotFeeAsset,
+    quantity_step: Option<Decimal>,
     base_total: Decimal,
     quote_total: Decimal,
     base_reserved: Decimal,
@@ -56,6 +57,7 @@ impl CashSpotLedger {
         base_asset: String,
         quote_asset: String,
         fee_asset: SpotFeeAsset,
+        quantity_step: Option<Decimal>,
     ) -> Result<Self, String> {
         if initial_quote < Decimal::ZERO {
             return Err("cash_spot initial balance cannot be negative".to_string());
@@ -70,6 +72,7 @@ impl CashSpotLedger {
             base_asset,
             quote_asset,
             fee_asset,
+            quantity_step,
             base_total: Decimal::ZERO,
             quote_total: initial_quote,
             base_reserved: Decimal::ZERO,
@@ -210,11 +213,10 @@ impl CashSpotLedger {
             _ => return Err("cash_spot order side must be LONG or SHORT".to_string()),
         };
 
-        if required_base > self.base_available() {
+        if required_base > self.base_total {
             return Err(format!(
-                "cash_spot insufficient available {} at fill: required={required_base} available={}",
-                self.base_asset,
-                self.base_available()
+                "cash_spot insufficient {} at fill: required={required_base} total={}",
+                self.base_asset, self.base_total
             ));
         }
         if required_quote > self.quote_available() {
@@ -246,6 +248,20 @@ impl CashSpotLedger {
         }
     }
 
+    pub(crate) fn sellable(&self, owned: Decimal, fee_rate: Decimal) -> Decimal {
+        match (self.fee_asset, self.quantity_step) {
+            (SpotFeeAsset::Base, Some(step)) => {
+                let sellable = (owned / (step * (Decimal::ONE + fee_rate))).floor() * step;
+                if sellable > Decimal::ZERO {
+                    sellable
+                } else {
+                    owned
+                }
+            }
+            _ => owned,
+        }
+    }
+
     pub(crate) fn base_total(&self) -> Decimal {
         self.base_total
     }
@@ -255,7 +271,7 @@ impl CashSpotLedger {
     }
 
     pub(crate) fn base_available(&self) -> Decimal {
-        self.base_total - self.base_reserved
+        self.base_total - self.base_reserved()
     }
 
     pub(crate) fn quote_available(&self) -> Decimal {
@@ -263,7 +279,7 @@ impl CashSpotLedger {
     }
 
     pub(crate) fn base_reserved(&self) -> Decimal {
-        self.base_reserved
+        self.base_reserved.min(self.base_total)
     }
 
     pub(crate) fn quote_reserved(&self) -> Decimal {

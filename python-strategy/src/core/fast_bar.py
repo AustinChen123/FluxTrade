@@ -542,9 +542,7 @@ def _resolve_fast_bar_order_intent(
             "invalid_fast_bar_intent: owned position quantity must be positive"
         )
 
-    exit_quantity = position_quantity if quantity is None else quantity
-    if exit_quantity > position_quantity:
-        raise InvalidFastBarIntent(
-            "invalid_fast_bar_intent: exit quantity exceeds owned position"
-        )
+    exit_quantity = (
+        position_quantity if quantity is None else min(quantity, position_quantity)
+    )
     return order_side, trade_side, exit_quantity

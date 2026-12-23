@@ -302,6 +302,13 @@ impl BinanceConnector {
 
     #[allow(dead_code)]
     pub async fn subscribe_user_stream(&self, tx: mpsc::Sender<UserStreamEvent>) -> Result<()> {
+        #[cfg(test)]
+        let api_key = if a2_amount::PORT.get().is_some() {
+            "fixture".to_owned()
+        } else {
+            env::var("BINANCE_API_KEY").context("BINANCE_API_KEY not set")?
+        };
+        #[cfg(not(test))]
         let api_key = env::var("BINANCE_API_KEY").context("BINANCE_API_KEY not set")?;
         let listen_key = self.get_listen_key(&api_key).await?;
         info!("{LISTEN_KEY_ACQUIRED_MESSAGE}");
@@ -316,6 +323,11 @@ impl BinanceConnector {
 
         // Connect to WS
         let url = format!("wss://fstream.binance.com/ws/{}", listen_key);
+        #[cfg(test)]
+        let url = a2_amount::PORT
+            .get()
+            .map(|port| format!("ws://127.0.0.1:{port}"))
+            .unwrap_or(url);
         let ws_manager = WebSocketManager::new(&url);
         let exchange_id = self.exchange_id.clone();
 
@@ -481,6 +493,8 @@ impl ExchangeConnector for BinanceConnector {
             .join("/");
 
         let url = format!("wss://fstream.binance.com/stream?streams={}", streams);
+        #[cfg(test)]
+        let url = scripted_url(url, &streams);
         let ws_manager = WebSocketManager::new(&url);
 
         // We need a static-like way to use parse_trade or clone the connector
@@ -544,6 +558,8 @@ impl ExchangeConnector for BinanceConnector {
             .join("/");
 
         let url = format!("wss://fstream.binance.com/stream?streams={}", streams);
+        #[cfg(test)]
+        let url = scripted_url(url, &streams);
         let ws_manager = WebSocketManager::new(&url);
         let exchange_id = self.exchange_id.clone();
         let timeframe_str = timeframe.to_string();
@@ -613,6 +629,24 @@ impl ExchangeConnector for BinanceConnector {
             }
         }
         Ok(candles)
+    }
+}
+
+#[cfg(test)]
+thread_local! { pub(crate) static A2_PORTS: std::cell::Cell<Option<(u16,u16)>> = const { std::cell::Cell::new(None) }; }
+
+#[cfg(test)]
+fn scripted_url(url: String, streams: &str) -> String {
+    match A2_PORTS.get() {
+        Some((trade, candle)) => {
+            let port = if streams.ends_with("@aggTrade") {
+                trade
+            } else {
+                candle
+            };
+            format!("ws://127.0.0.1:{port}/stream?streams={streams}")
+        }
+        None => url,
     }
 }
 
@@ -821,7 +855,7 @@ mod tests {
     #[test]
     fn production_owner_does_not_hide_behind_an_unconditional_pending_future() {
         let source = include_str!("binance.rs");
-        let production = source.split_once("#[cfg(test)]").unwrap().0;
+        let production = source.split_once("#[cfg(test)]\nmod tests {").unwrap().0;
         assert!(!production.contains("std::future::pending::<()>().await;"));
         assert_eq!(production.matches("forward_binance_kline(").count(), 2);
     }
@@ -922,3 +956,12 @@ mod tests {
         assert_eq!(trade.side, "sell");
     }
 }
+
+#[cfg(test)]
+mod a2_shutdown;
+
+#[cfg(test)]
+mod a2_refresh;
+
+#[cfg(test)]
+mod a2_amount;

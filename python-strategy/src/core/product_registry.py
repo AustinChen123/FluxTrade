@@ -1,8 +1,5 @@
 """Centralized product ID ↔ exchange symbol mapping.
 
-Replaces ad-hoc _map_symbol() in ExchangeAdapter and PRODUCT_TO_CCXT
-in fetch_real_data.py with a single registry.
-
 Product ID formats:
   - spot: EXCHANGE:SYMBOL-SPOT (e.g. BINANCE:BTCUSDT-SPOT)
   - perpetual: EXCHANGE:SYMBOL-PERP (e.g. BINANCE:BTCUSDT-PERP)
@@ -403,8 +400,6 @@ def to_stream_key(product_id: str, timeframe: str) -> str:
 
 def resolve_exchange(product_id: str) -> tuple[str, str]:
     """Return (exchange_name, ccxt_symbol) tuple.
-
-    Drop-in replacement for fetch_real_data.resolve_exchange().
 
     Examples:
         >>> resolve_exchange("BINANCE:BTCUSDT-PERP")

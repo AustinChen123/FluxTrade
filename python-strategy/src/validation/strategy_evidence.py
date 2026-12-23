@@ -892,19 +892,6 @@ def _rust_candle(
     )
 
 
-def _rust_candle_from_python(candle: Candlestick) -> RustCandlestick:
-    return RustCandlestick(
-        product_id=candle.product_id,
-        timeframe=candle.timeframe,
-        timestamp=candle.timestamp,
-        open=str(candle.open),
-        high=str(candle.high),
-        low=str(candle.low),
-        close=str(candle.close),
-        volume=str(candle.volume),
-    )
-
-
 def _python_candle(candle: Any) -> Candlestick:
     return Candlestick(
         product_id=candle.product_id,

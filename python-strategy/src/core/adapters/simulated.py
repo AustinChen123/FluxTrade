@@ -3,7 +3,7 @@ import logging
 import uuid
 from dataclasses import dataclass
 from decimal import Decimal
-from typing import TYPE_CHECKING, Optional, List, Dict, Sequence
+from typing import TYPE_CHECKING, Any, Optional, List, Dict, Sequence
 from src.core.interfaces.exchange import (
     ExchangeError,
     ExchangeOrderSnapshot,
@@ -142,7 +142,11 @@ class CashSpotAccountSnapshot:
 
 def create_simulated_adapter(config: dict) -> "SimulatedAdapter":
     """Build the local matching adapter without importing live providers."""
+    local_engine: dict[str, Any] = (
+        {"report_dropped_exits": True} if config.get("mode") == "simulated" else {}
+    )
     return SimulatedAdapter(
+        **local_engine,
         initial_balance=Decimal(str(config.get("balance", 100000))),
         maker_fee=Decimal(str(config.get("maker_fee", 0))),
         taker_fee=Decimal(str(config.get("taker_fee", 0))),
@@ -167,6 +171,7 @@ class SimulatedAdapter(IExchangeAdapter):
         spot_fee_asset: str = "quote",
         external_funding_timeline: "ExternalFundingTimeline | None" = None,
         market_slippage_bps: Decimal = Decimal("0"),
+        report_dropped_exits: bool = False,
     ):
         (
             self.market_slippage_bps,
@@ -213,6 +218,12 @@ class SimulatedAdapter(IExchangeAdapter):
                 if market_slippage_price_tick is not None
                 else None
             ),
+            spot_quantity_step=(
+                str(self._cash_spot_spec.quantity_step)
+                if self._cash_spot_spec
+                and self._cash_spot_spec.quantity_step is not None
+                else None
+            ),
         )
         self._contract_multiplier = contract_multiplier
         self._precision_codec = precision_codec
@@ -230,6 +241,7 @@ class SimulatedAdapter(IExchangeAdapter):
             )
         self._order_map: Dict[str, Order] = {}
         self._pending_rejections: List[Dict] = []
+        self._report_dropped_exits = report_dropped_exits
         self._rust_supports_strategy_id = _RUST_HAS_STRATEGY_ID
 
     @property
@@ -636,6 +648,7 @@ class SimulatedAdapter(IExchangeAdapter):
             market_reference_price = candle.open
 
         self._capture_rejections()
+        self._reject_dropped_exits(rust_fills, candle.timestamp)
         self._apply_due_external_funding(
             timestamp=candle.timestamp,
             mark_price=candle.close,
@@ -697,6 +710,34 @@ class SimulatedAdapter(IExchangeAdapter):
                     "order": orm_order,
                     "reason": rejection["reason"],
                     "timestamp": int(rejection["timestamp"]),
+                }
+            )
+
+    def _reject_dropped_exits(self, rust_fills, timestamp: int) -> None:
+        if not self._report_dropped_exits:
+            return
+        exits = [
+            (oid, order)
+            for oid, order in self._order_map.items()
+            if (order.intent_payload or {}).get("reduce_only") is True
+        ]
+        if not exits:
+            return
+        live_ids = {o.id for o in self._engine.open_orders}
+        filled = {
+            (order.strategy_id, order.product_id)
+            for rf in rust_fills
+            if (order := self._order_map.get(rf.order_id)) is not None
+        }
+        for oid, order in exits:
+            if oid in live_ids or (order.strategy_id, order.product_id) in filled:
+                continue
+            del self._order_map[oid]
+            self._pending_rejections.append(
+                {
+                    "order": order,
+                    "reason": "reduce_only_exit_without_position",
+                    "timestamp": timestamp,
                 }
             )
 
@@ -818,6 +859,8 @@ class SimulatedAdapter(IExchangeAdapter):
             trigger_price=trigger_price,
             trailing_distance=trailing_distance,
             linked_order_id=linked_order_id,
+            reduce_only=(order.intent_payload or {}).get("reduce_only") is True,
+            parent_order_id=(order.intent_payload or {}).get("pending_entry_order_id"),
         )
         if self._rust_supports_strategy_id:
             kwargs["strategy_id"] = order.strategy_id or ""
