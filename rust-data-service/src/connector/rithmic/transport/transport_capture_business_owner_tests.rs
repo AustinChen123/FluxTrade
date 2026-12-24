@@ -163,7 +163,7 @@ async fn blocked_capture_writer_does_not_change_business_or_pending_disposition(
             });
             if disposition_case == "malformed_envelope" {
                 assert!(received.is_err());
-                assert!(order_runtime::handle_payload(
+                assert!(order_runtime::handle_one(
                     payload.clone(),
                     &account,
                     &mut pending,
@@ -173,7 +173,7 @@ async fn blocked_capture_writer_does_not_change_business_or_pending_disposition(
             } else {
                 assert_eq!(received.unwrap(), ConnectionEvent::Payload(payload.clone()));
                 let disposition =
-                    order_runtime::handle_payload(payload.clone(), &account, &mut pending, &events);
+                    order_runtime::handle_one(payload.clone(), &account, &mut pending, &events);
                 match disposition_case {
                     "valid" => {
                         assert!(disposition.is_ok());

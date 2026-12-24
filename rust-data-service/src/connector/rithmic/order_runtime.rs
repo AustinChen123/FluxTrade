@@ -17,6 +17,7 @@ use super::{
 use anyhow::{bail, ensure, Context, Result};
 use chrono::Utc;
 use std::{
+    collections::VecDeque,
     future::Future,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -152,6 +153,7 @@ impl OrderRuntimeHandle {
     pub(crate) fn submit(&self, order: NewOrder) -> Result<OrderAck> {
         self.request(|deadline, reply| Command::Submit {
             order,
+            close: false,
             deadline,
             reply,
         })
@@ -497,28 +499,25 @@ where
     N: Fn() -> chrono::DateTime<Utc>,
 {
     let sequence = AtomicU64::new(1);
-    let mut pending = None;
+    let mut in_flight = InFlight::default();
+    let mut lists = list_queue::ListQueue::default();
     let mut heartbeat_confirmations = 0_u32;
-    let mut replies = shared_line::StageReplies::default();
     let maintenance = || maintenance_active((policy.maintenance_now)());
     loop {
         if maintenance_active((policy.maintenance_now)()) {
-            fail_pending(&mut pending, "Rithmic order runtime paused for maintenance");
+            in_flight.fail("Rithmic order runtime paused for maintenance");
             return ConnectedExit::Maintenance;
         }
         tokio::select! {
             command = commands.recv() => match command {
                 Some(Command::Shutdown) | None => {
-                    fail_pending(&mut pending, "Rithmic order runtime stopped");
+                    in_flight.fail("Rithmic order runtime stopped");
                     return ConnectedExit::Shutdown;
                 }
                 Some(command) => {
                     if maintenance_active((policy.maintenance_now)()) {
                         reject_command(command, "Rithmic order runtime entered maintenance");
-                        fail_pending(
-                            &mut pending,
-                            "Rithmic order runtime paused for maintenance",
-                        );
+                        in_flight.fail("Rithmic order runtime paused for maintenance");
                         return ConnectedExit::Maintenance;
                     }
                     if !policy.submissions_allowed && command.is_submission() {
@@ -528,30 +527,9 @@ where
                         );
                         continue;
                     }
-                    // FU4: a snapshot runs with the real pending set; a close it yields meets busy below.
-                    let command = match command {
-                        Command::Snapshot { account_id, deadline, reply } => {
-                            let line = shared_line::SharedLine {
-                                connection,
-                                account,
-                                events,
-                                heartbeats: &mut heartbeat_confirmations,
-                                replies: &mut replies,
-                                live_update: false,
-                                pending: &mut pending,
-                                maintenance: &maintenance,
-                                failure: None,
-                            };
-                            match line.snapshot(commands, account_id, deadline, reply).await {
-                                Ok(None) => continue,
-                                Ok(Some(close)) => close,
-                                Err(exit) => return exit,
-                            }
-                        }
-                        command => command,
-                    };
-                    if pending.is_some() {
-                        reject_command(command, "Rithmic order runtime is busy");
+                    if let Command::Snapshot { account_id, deadline, reply } = command {
+                        in_flight.waiting.push_back((account_id, deadline, reply));
+                        in_flight.start_stage();
                         continue;
                     }
                     match begin_command(
@@ -564,10 +542,36 @@ where
                     )
                     .await
                     {
-                        Ok(next) => pending = next,
-                        Err(error) => {
-                            return write_failure(error, heartbeat_confirmations, &mut pending, events);
+                        Ok(Some(next)) => {
+                            if let order_pending::Pending::Lookup { request_key, .. } = &next {
+                                lists.sent_lookup(request_key);
+                            }
+                            in_flight.pending.push(next);
                         }
+                        Ok(None) => {}
+                        Err(error) => {
+                            return write_failure(error, heartbeat_confirmations, &mut in_flight, events);
+                        }
+                    }
+                }
+            },
+            step = list_queue::next_step(in_flight.stage.as_mut()), if in_flight.stage.is_some() => {
+                match step {
+                    list_queue::Step::Send(payload) => {
+                        let sent = match lists.sent_stage(&payload) {
+                            Ok(()) => connection.send_payload(payload).await,
+                            Err(error) => Err(error),
+                        };
+                        if let Err(error) = sent {
+                            return write_failure(error, heartbeat_confirmations, &mut in_flight, events);
+                        }
+                    }
+                    list_queue::Step::Done(result) => {
+                        if let Some(stage) = in_flight.stage.take() {
+                            let _ = stage.reply.send(result);
+                        }
+                        lists.stage_ended();
+                        in_flight.start_stage();
                     }
                 }
             },
@@ -576,16 +580,18 @@ where
                     heartbeat_confirmations = heartbeat_confirmations.saturating_add(1);
                 }
                 Ok(ConnectionEvent::Payload(payload)) => {
-                    if let Err(error) = replies.handle(payload, account, &mut pending, events) {
-                        return payload_failure(error, &mut pending, events);
+                    if let Err(error) =
+                        lists.handle(payload, account, &mut in_flight, events)
+                    {
+                        return payload_failure(error, &mut in_flight, events);
                     }
                 }
                 Err(error) => {
-                    return read_failure(error, maintenance(), heartbeat_confirmations, &mut pending, events);
+                    return read_failure(error, maintenance(), heartbeat_confirmations, &mut in_flight, events);
                 }
             },
-            () = tokio::time::sleep(Duration::from_millis(100)), if pending.is_some() => {
-                if let Some(exit) = expired_exit(&mut pending, heartbeat_confirmations) {
+            () = tokio::time::sleep(Duration::from_millis(100)), if !in_flight.pending.is_empty() => {
+                if let Some(exit) = expired_exit(&mut in_flight, heartbeat_confirmations) {
                     return exit;
                 }
             },
@@ -593,29 +599,66 @@ where
     }
 }
 
-/// run_connected's expiry arm body; a ledger snapshot runs it too (D3a FU-A).
-fn expired_exit(
-    pending: &mut Option<Pending>,
-    heartbeat_confirmations: u32,
-) -> Option<ConnectedExit> {
-    if pending.as_ref().is_some_and(pending_expired) {
-        fail_pending(
-            pending,
-            "Rithmic order command timed out; result is ambiguous",
-        );
-        return Some(retry_exit(heartbeat_confirmations));
-    }
-    None
+#[derive(Default)]
+struct InFlight {
+    pending: Vec<Pending>,
+    stage: Option<list_queue::Stage>,
+    waiting: VecDeque<(Option<String>, Instant, Reply<OrderStage>)>,
 }
 
-/// begin_command's write-error exit; a ledger stage write uses it too (D3a FU-B).
+impl InFlight {
+    fn start_stage(&mut self) {
+        while self.stage.is_none() {
+            let Some((account_id, deadline, reply)) = self.waiting.pop_front() else {
+                return;
+            };
+            if Instant::now() >= deadline {
+                let _ = reply.send(Err(anyhow::anyhow!(
+                    "Rithmic ledger snapshot command expired"
+                )));
+                continue;
+            }
+            self.stage = Some(list_queue::Stage::new(account_id, deadline, reply));
+        }
+    }
+
+    fn fail(&mut self, message: &str) {
+        for entry in self.pending.drain(..) {
+            fail_pending(&mut Some(entry), message);
+        }
+        let stage = self.stage.take().map(|stage| stage.reply);
+        let waiting = self.waiting.drain(..).map(|(_, _, reply)| reply);
+        for reply in stage.into_iter().chain(waiting) {
+            let _ = reply.send(Err(anyhow::anyhow!(message.to_string())));
+        }
+    }
+}
+
+fn expired_exit(in_flight: &mut InFlight, heartbeat_confirmations: u32) -> Option<ConnectedExit> {
+    if !in_flight.pending.iter().any(pending_expired) {
+        return None;
+    }
+    for entry in std::mem::take(&mut in_flight.pending) {
+        if pending_expired(&entry) {
+            fail_pending(
+                &mut Some(entry),
+                "Rithmic order command timed out; result is ambiguous",
+            );
+        } else {
+            in_flight.pending.push(entry);
+        }
+    }
+    in_flight.fail("Rithmic order command result is ambiguous");
+    Some(retry_exit(heartbeat_confirmations))
+}
+
 fn write_failure(
     error: anyhow::Error,
     heartbeat_confirmations: u32,
-    pending: &mut Option<Pending>,
+    in_flight: &mut InFlight,
     events: &std_mpsc::Sender<Result<OrderEvent>>,
 ) -> ConnectedExit {
-    fail_pending(pending, "Rithmic order command result is ambiguous");
+    in_flight.fail("Rithmic order command result is ambiguous");
     if is_retryable_connection_error(&error) {
         warn!(%error, "Rithmic order command write failed; reconnecting");
         return retry_exit(heartbeat_confirmations);
@@ -629,11 +672,11 @@ fn write_failure(
 
 fn payload_failure(
     error: anyhow::Error,
-    pending: &mut Option<Pending>,
+    in_flight: &mut InFlight,
     events: &std_mpsc::Sender<Result<OrderEvent>>,
 ) -> ConnectedExit {
     warn!(%error, "invalid Rithmic order payload; stopping runtime");
-    fail_pending(pending, "Rithmic order command result is ambiguous");
+    in_flight.fail("Rithmic order command result is ambiguous");
     let _ = events.send(Err(
         error.context("Rithmic order stream failed protocol validation")
     ));
@@ -644,14 +687,14 @@ fn read_failure(
     error: anyhow::Error,
     maintenance: bool,
     heartbeat_confirmations: u32,
-    pending: &mut Option<Pending>,
+    in_flight: &mut InFlight,
     events: &std_mpsc::Sender<Result<OrderEvent>>,
 ) -> ConnectedExit {
     if maintenance {
-        fail_pending(pending, "Rithmic order runtime paused for maintenance");
+        in_flight.fail("Rithmic order runtime paused for maintenance");
         return ConnectedExit::Maintenance;
     }
-    fail_pending(pending, "Rithmic order command result is ambiguous");
+    in_flight.fail("Rithmic order command result is ambiguous");
     if is_retryable_connection_error(&error) {
         warn!(%error, "Rithmic order connection lost; reconnecting");
         return retry_exit(heartbeat_confirmations);
@@ -666,32 +709,60 @@ fn read_failure(
 pub(super) fn handle_payload(
     payload: Vec<u8>,
     account: &AccountIdentity,
-    pending: &mut Option<Pending>,
+    pending: &mut Vec<Pending>,
     events: &std_mpsc::Sender<Result<OrderEvent>>,
 ) -> Result<()> {
     let template_id = order::template_id(&payload)?;
     if order_event::is_order_event(template_id) {
         if order_event::notification_is_snapshot(&payload)? {
-            return order_pending::update_pending_from_snapshot(pending, &payload, account);
+            let lookup = pending
+                .iter()
+                .find(|entry| matches!(entry, order_pending::Pending::Lookup { .. }))
+                .map(|entry| entry.request_key().to_string());
+            return order_pending::with_pending(pending, lookup.as_deref(), |entry| {
+                order_pending::update_pending_from_snapshot(entry, &payload, account)
+            });
         }
         let event = order_event::decode_order_event(&payload, account)?;
-        order_pending::update_pending_from_event(pending, &event)?;
+        for mut entry in std::mem::take(pending).into_iter().map(Some) {
+            order_pending::update_pending_from_event(&mut entry, &event)?;
+            pending.extend(entry);
+        }
         events
             .send(Ok(event))
             .map_err(|_| anyhow::anyhow!("Rithmic order event receiver stopped"))?;
         return Ok(());
     }
-    order_pending::handle_response(&payload, template_id, account, pending)
+    let request_key = list_queue::payload_key(&payload)?.or_else(|| match pending.as_slice() {
+        [only] => Some(only.request_key().to_string()),
+        _ => None,
+    });
+    order_pending::with_pending(pending, request_key.as_deref(), |entry| {
+        order_pending::handle_response(&payload, template_id, account, entry)
+    })
 }
 
-/// D11-D2b1/D2b2: a ledger ORDER stage on the runtime's own line (PM RULINGS D2 R1-R4, D2b2).
-mod shared_line {
+#[cfg(test)]
+pub(super) fn handle_one(
+    payload: Vec<u8>,
+    account: &AccountIdentity,
+    pending: &mut Option<Pending>,
+    events: &std_mpsc::Sender<Result<OrderEvent>>,
+) -> Result<()> {
+    let mut entries: Vec<Pending> = pending.take().into_iter().collect();
+    let result = handle_payload(payload, account, &mut entries, events);
+    *pending = entries.pop();
+    result
+}
+
+mod list_queue {
     use super::super::{
         codec,
         ledger_runtime::{self, OrderLine, StageRead},
     };
     use super::*;
-    use std::collections::VecDeque;
+    use std::pin::Pin;
+    use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
     const RITHMIC_ORDER_NOTIFICATION: i32 = 351;
     const SHOW_ORDERS_REQUEST: i32 = 320;
@@ -715,6 +786,8 @@ mod shared_line {
         ib_id: Option<String>,
         #[prost(string, optional, tag = "154008")]
         account_id: Option<String>,
+        #[prost(string, optional, tag = "110300")]
+        basket_id: Option<String>,
     }
 
     impl Envelope {
@@ -724,209 +797,222 @@ mod shared_line {
         }
     }
 
-    /// Stage requests whose terminal reply (the one with rp_code) has not arrived, oldest
-    /// first, each with whether it is a show_orders. Rithmic answers in request order, so the
-    /// oldest owns the next keyed reply and, for a show_orders, the unkeyed snapshot rows. Only
-    /// a sole entry is a running stage's own request; older ones are leftovers of a stage that
-    /// ended early and are drained before the next stage reads (R4, FU2). With none open,
-    /// `handle` is handle_payload unchanged.
-    #[derive(Default)]
-    pub(super) struct StageReplies {
-        open: VecDeque<(String, bool)>,
+    pub(super) fn payload_key(payload: &[u8]) -> Result<Option<String>> {
+        Ok(codec::decode::<Envelope>(payload)?
+            .user_msg
+            .into_iter()
+            .next())
     }
 
-    impl StageReplies {
-        fn sent(&mut self, payload: &[u8]) -> Result<()> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Asker {
+        Stage,
+        EndedStage,
+        Lookup,
+    }
+
+    struct Question {
+        key: String,
+        lists_orders: bool,
+        asker: Asker,
+    }
+
+    type RowKind = (i32, Option<String>);
+
+    #[derive(Default)]
+    pub(super) struct ListQueue {
+        open: VecDeque<Question>,
+        rows: Vec<(RowKind, Vec<u8>)>,
+    }
+
+    impl ListQueue {
+        pub(super) fn sent_lookup(&mut self, key: &str) {
+            self.open.push_back(Question {
+                key: key.to_string(),
+                lists_orders: true,
+                asker: Asker::Lookup,
+            });
+        }
+
+        pub(super) fn sent_stage(&mut self, payload: &[u8]) -> Result<()> {
             let sent: Envelope = codec::decode(payload)?;
-            ensure!(
-                sent.template_id != SHOW_ORDER_HISTORY_REQUEST,
-                "Rithmic order history is not supported on the shared ORDER line"
-            );
-            let key = sent.user_msg.into_iter().next().unwrap_or_default();
-            self.open
-                .push_back((key, sent.template_id == SHOW_ORDERS_REQUEST));
+            self.open.push_back(Question {
+                key: sent.user_msg.into_iter().next().unwrap_or_default(),
+                lists_orders: sent.template_id == SHOW_ORDERS_REQUEST,
+                asker: Asker::Stage,
+            });
             Ok(())
         }
 
-        /// Some(true): the running stage's own reply; Some(false): a leftover; None: not a
-        /// stage reply.
-        fn owner(&mut self, payload: &[u8]) -> Result<Option<bool>> {
-            let Some((key, orders)) = self.open.front() else {
-                return Ok(None);
-            };
-            let reply: Envelope = codec::decode(payload)?;
-            let own = self.open.len() == 1;
-            if reply.is_notification() {
-                if !(*orders && reply.is_snapshot == Some(true)) {
-                    return Ok(None);
+        pub(super) fn stage_ended(&mut self) {
+            for question in &mut self.open {
+                if question.asker == Asker::Stage {
+                    question.asker = Asker::EndedStage;
                 }
-            } else if reply.user_msg.first() != Some(key) {
-                return Ok(None);
-            } else if !reply.rp_code.is_empty() {
-                // FU3: any keyed terminal reply (321, Reject 75) closes the request.
-                self.open.pop_front();
             }
-            Ok(Some(own))
         }
 
-        /// The runtime path for a payload read outside a stage read.
         pub(super) fn handle(
             &mut self,
             payload: Vec<u8>,
             account: &AccountIdentity,
-            pending: &mut Option<Pending>,
+            in_flight: &mut InFlight,
             events: &std_mpsc::Sender<Result<OrderEvent>>,
         ) -> Result<()> {
-            if self.owner(&payload)?.is_some() {
-                return Ok(());
+            if self.open.is_empty() {
+                return handle_payload(payload, account, &mut in_flight.pending, events);
             }
-            handle_payload(payload, account, pending, events)
+            let reply: Envelope = codec::decode(&payload)?;
+            let index = if reply.is_notification() {
+                if reply.is_snapshot == Some(true) {
+                    if self.open.iter().any(|question| question.lists_orders) {
+                        let kind = (reply.template_id, reply.basket_id);
+                        self.rows
+                            .retain(|(held, _)| kind.1.is_none() || *held != kind);
+                        self.rows.push((kind, payload));
+                        return Ok(());
+                    }
+                    None
+                } else {
+                    let reading_orders = self
+                        .open
+                        .iter()
+                        .any(|question| question.asker == Asker::Stage && question.lists_orders);
+                    if let Some(stage) = in_flight.stage.as_ref().filter(|_| reading_orders) {
+                        if reply.fcm_id.as_deref() == Some(account.fcm_id.as_str())
+                            && reply.ib_id.as_deref() == Some(account.ib_id.as_str())
+                            && reply.account_id.as_deref() == Some(account.account_id.as_str())
+                        {
+                            stage.live_update.store(true, Ordering::Release);
+                        }
+                    }
+                    None
+                }
+            } else {
+                self.open
+                    .iter()
+                    .position(|question| reply.user_msg.first() == Some(&question.key))
+            };
+            let rows = if reply.template_id == 321 {
+                std::mem::take(&mut self.rows)
+            } else {
+                Vec::new()
+            };
+            let Some(index) = index else {
+                return handle_payload(payload, account, &mut in_flight.pending, events);
+            };
+            let question = &self.open[index];
+            let (asker, key) = (question.asker, question.key.clone());
+            if !reply.rp_code.is_empty() {
+                self.open.remove(index);
+            }
+            match asker {
+                Asker::Stage => {
+                    if let Some(stage) = &in_flight.stage {
+                        for payload in rows.into_iter().map(|(_, row)| row).chain([payload]) {
+                            let _ = stage.replies.send(payload);
+                        }
+                    }
+                    Ok(())
+                }
+                Asker::EndedStage => Ok(()),
+                Asker::Lookup => {
+                    for (_, row) in rows
+                        .into_iter()
+                        .filter(|(kind, _)| order_event::is_order_event(kind.0))
+                    {
+                        order_pending::with_pending(&mut in_flight.pending, Some(&key), |entry| {
+                            order_pending::update_pending_from_snapshot(entry, &row, account)
+                        })?;
+                    }
+                    handle_payload(payload, account, &mut in_flight.pending, events)
+                }
+            }
         }
     }
 
-    /// The runtime line as a stage sees it: replies to the stage request go to the stage,
-    /// every other payload takes the runtime path exactly as without a snapshot.
-    pub(super) struct SharedLine<'a, M> {
-        pub(super) connection: &'a mut RithmicConnection,
-        pub(super) account: &'a AccountIdentity,
-        pub(super) events: &'a std_mpsc::Sender<Result<OrderEvent>>,
-        pub(super) heartbeats: &'a mut u32,
-        pub(super) replies: &'a mut StageReplies,
-        pub(super) live_update: bool,
-        pub(super) pending: &'a mut Option<Pending>,
-        pub(super) maintenance: &'a M,
-        /// FU5: set when the line failed under the stage; the runtime exits with it.
-        pub(super) failure: Option<ConnectedExit>,
+    pub(super) struct Stage {
+        future: Pin<Box<dyn Future<Output = Result<OrderStage>> + Send>>,
+        requests: UnboundedReceiver<Vec<u8>>,
+        replies: UnboundedSender<Vec<u8>>,
+        live_update: Arc<AtomicBool>,
+        deadline: Instant,
+        pub(super) reply: Reply<OrderStage>,
     }
 
-    impl<M: Fn() -> bool> SharedLine<'_, M> {
-        /// Runs the stage until it ends, a close arrives (R3), Shutdown, or the deadline.
-        /// Ok(Some(close)): dispatch it now; Err: the runtime exits.
-        pub(super) async fn snapshot(
-            mut self,
-            commands: &mut mpsc::Receiver<Command>,
+    impl Stage {
+        pub(super) fn new(
             account_id: Option<String>,
             deadline: Instant,
             reply: Reply<OrderStage>,
-        ) -> std::result::Result<Option<Command>, ConnectedExit> {
-            if Instant::now() >= deadline {
-                let _ = reply.send(Err(anyhow::anyhow!(
-                    "Rithmic ledger snapshot command expired"
-                )));
-                return Ok(None);
-            }
-            let (result, next) = {
-                let stage = ledger_runtime::order_snapshot(&mut self, account_id.as_deref(), None);
-                tokio::pin!(stage);
-                loop {
-                    tokio::select! {
-                        result = &mut stage => break (result, None),
-                        command = commands.recv() => match command {
-                            Some(command) if command.is_close() => {
-                                let error = anyhow::anyhow!("Rithmic ledger snapshot ended for a close");
-                                break (Err(ledger_runtime::mark_retryable_ledger(error)), Some(command));
-                            }
-                            Some(Command::Shutdown) | None => {
-                                let error = anyhow::anyhow!("Rithmic order runtime stopped");
-                                break (Err(error), Some(Command::Shutdown));
-                            }
-                            Some(command) => reject_command(command, "Rithmic order runtime is busy"),
-                        },
-                        () = tokio::time::sleep_until(deadline.into()) => {
-                            break (Err(anyhow::anyhow!("Rithmic ledger snapshot timed out")), None);
-                        }
-                    }
-                }
+        ) -> Self {
+            let (request_tx, requests) = unbounded_channel();
+            let (replies, reply_rx) = unbounded_channel();
+            let live_update = Arc::new(AtomicBool::new(false));
+            let mut line = StageLine {
+                requests: request_tx,
+                replies: reply_rx,
+                live_update: Arc::clone(&live_update),
             };
-            let _ = reply.send(result);
-            if let Some(exit) = self.failure {
-                return Err(exit);
+            let future = Box::pin(async move {
+                ledger_runtime::order_snapshot(&mut line, account_id.as_deref(), None).await
+            });
+            Self {
+                future,
+                requests,
+                replies,
+                live_update,
+                deadline,
+                reply,
             }
-            if matches!(next, Some(Command::Shutdown)) {
-                fail_pending(self.pending, "Rithmic order runtime stopped");
-                return Err(ConnectedExit::Shutdown);
-            }
-            Ok(next)
-        }
-
-        /// A read payload: the stage's own reply, a dropped leftover, or the runtime path.
-        fn route(&mut self, payload: Vec<u8>, read: StageRead) -> Result<Option<Vec<u8>>> {
-            match self.replies.owner(&payload)? {
-                Some(true) => return Ok(Some(payload)),
-                Some(false) => return Ok(None),
-                None => {}
-            }
-            // R2: a live update for the account makes this show_orders attempt non-authoritative.
-            if matches!(read, StageRead::Orders) {
-                let (live, account) = (codec::decode::<Envelope>(&payload)?, self.account);
-                self.live_update |= live.is_notification()
-                    && live.is_snapshot != Some(true)
-                    && live.fcm_id.as_deref() == Some(account.fcm_id.as_str())
-                    && live.ib_id.as_deref() == Some(account.ib_id.as_str())
-                    && live.account_id.as_deref() == Some(account.account_id.as_str());
-            }
-            handle_payload(payload, self.account, self.pending, self.events)?;
-            Ok(None)
         }
     }
 
-    impl<M: Fn() -> bool> OrderLine for SharedLine<'_, M> {
-        async fn stage_send(&mut self, payload: Vec<u8>) -> Result<()> {
-            self.replies.sent(&payload)?;
-            if let Err(error) = self.connection.send_payload(payload).await {
-                // FU-B: the reconnect also drops the unanswered key pushed above.
-                let exit = write_failure(error, *self.heartbeats, self.pending, self.events);
-                self.failure = Some(exit);
-                bail!("Rithmic order line write failed during the ledger snapshot");
+    pub(super) enum Step {
+        Send(Vec<u8>),
+        Done(Result<OrderStage>),
+    }
+
+    pub(super) async fn next_step(stage: Option<&mut Stage>) -> Step {
+        let Some(stage) = stage else {
+            return std::future::pending().await;
+        };
+        tokio::select! {
+            biased;
+            Some(payload) = stage.requests.recv() => Step::Send(payload),
+            result = &mut stage.future => Step::Done(result),
+            () = tokio::time::sleep_until(stage.deadline.into()) => {
+                Step::Done(Err(anyhow::anyhow!("Rithmic ledger snapshot timed out")))
             }
-            Ok(())
+        }
+    }
+
+    pub(super) struct StageLine {
+        pub(super) requests: UnboundedSender<Vec<u8>>,
+        pub(super) replies: UnboundedReceiver<Vec<u8>>,
+        pub(super) live_update: Arc<AtomicBool>,
+    }
+
+    impl OrderLine for StageLine {
+        async fn stage_send(&mut self, payload: Vec<u8>) -> Result<()> {
+            ensure!(
+                codec::decode::<Envelope>(&payload)?.template_id != SHOW_ORDER_HISTORY_REQUEST,
+                "Rithmic order history is not supported on the shared ORDER line"
+            );
+            self.requests
+                .send(payload)
+                .context("Rithmic order line closed during the ledger snapshot")
         }
 
-        async fn stage_next(&mut self, read: StageRead) -> Result<Vec<u8>> {
-            loop {
-                // FU5: run_connected's read call and failure handling; FU-A: its expiry arm.
-                let event = tokio::select! {
-                    event = self.connection.next_event_guarded(self.maintenance) => event,
-                    () = tokio::time::sleep(Duration::from_millis(100)), if self.pending.is_some() => {
-                        if let Some(exit) = expired_exit(self.pending, *self.heartbeats) {
-                            self.failure = Some(exit);
-                            bail!("Rithmic order command timed out during the ledger snapshot");
-                        }
-                        continue;
-                    }
-                };
-                let payload = match event {
-                    Ok(ConnectionEvent::HeartbeatConfirmed) => {
-                        *self.heartbeats = self.heartbeats.saturating_add(1);
-                        continue;
-                    }
-                    Ok(ConnectionEvent::Payload(payload)) => payload,
-                    Err(error) => {
-                        let maintenance = (self.maintenance)();
-                        let exit = read_failure(
-                            error,
-                            maintenance,
-                            *self.heartbeats,
-                            self.pending,
-                            self.events,
-                        );
-                        self.failure = Some(exit);
-                        bail!("Rithmic order line failed during the ledger snapshot");
-                    }
-                };
-                match self.route(payload, read) {
-                    Ok(Some(payload)) => return Ok(payload),
-                    Ok(None) => {}
-                    Err(error) => {
-                        self.failure = Some(payload_failure(error, self.pending, self.events));
-                        bail!("Rithmic order stream failed during the ledger snapshot");
-                    }
-                }
-            }
+        async fn stage_next(&mut self, _read: StageRead) -> Result<Vec<u8>> {
+            self.replies
+                .recv()
+                .await
+                .context("Rithmic order line closed during the ledger snapshot")
         }
 
         fn take_live_update(&mut self) -> bool {
-            std::mem::take(&mut self.live_update)
+            self.live_update.swap(false, Ordering::AcqRel)
         }
     }
 }
@@ -1199,6 +1285,7 @@ mod tests {
         command_tx
             .send(Command::Submit {
                 order: test_order(),
+                close: false,
                 deadline: Instant::now() + Duration::from_secs(10),
                 reply: reply_tx,
             })
@@ -1451,6 +1538,7 @@ mod tests {
                     client_order_id: "blocked-after-failed-first-connect".to_string(),
                     ..test_order()
                 },
+                close: false,
                 deadline: Instant::now() + COMMAND_TIMEOUT,
                 reply: submit_tx,
             })
@@ -1710,6 +1798,7 @@ mod tests {
                     client_order_id: "blocked-after-reconnect".to_string(),
                     ..test_order()
                 },
+                close: false,
                 deadline: Instant::now() + COMMAND_TIMEOUT,
                 reply: submit_tx,
             })
@@ -1815,6 +1904,7 @@ mod tests {
         command_tx
             .send(Command::Submit {
                 order: test_order(),
+                close: false,
                 deadline: Instant::now() + COMMAND_TIMEOUT,
                 reply: submit_tx,
             })
@@ -1991,6 +2081,7 @@ mod tests {
         rejected(
             Command::Submit {
                 order: test_order(),
+                close: false,
                 deadline: Instant::now() + COMMAND_TIMEOUT,
                 reply,
             },
@@ -2068,9 +2159,11 @@ mod tests {
         let (cancel_tx, _) = std_mpsc::sync_channel(1);
         let (exit_tx, _) = std_mpsc::sync_channel(1);
         let (lookup_tx, _) = std_mpsc::sync_channel(1);
+        let (close_tx, _) = std_mpsc::sync_channel(1);
         let commands = [
             Command::Submit {
                 order: test_order(),
+                close: false,
                 deadline: Instant::now() + COMMAND_TIMEOUT,
                 reply: submit_tx,
             },
@@ -2117,11 +2210,17 @@ mod tests {
                 reply: lookup_tx,
             },
             Command::Shutdown,
+            Command::Submit {
+                order: test_order(),
+                close: true,
+                deadline: Instant::now() + COMMAND_TIMEOUT,
+                reply: close_tx,
+            },
         ];
 
         assert_eq!(
             commands.map(|command| command.is_submission()),
-            [true, true, true, false, false, false, false]
+            [true, true, true, false, false, false, false, false]
         );
     }
 
@@ -2425,6 +2524,7 @@ mod tests {
         command_tx
             .send(Command::Submit {
                 order: test_order(),
+                close: false,
                 deadline: match trigger {
                     PendingActorFailure::Timeout => Instant::now() + Duration::from_millis(20),
                     _ => Instant::now() + COMMAND_TIMEOUT,
@@ -2760,7 +2860,7 @@ mod tests {
         {
             *response_accepted = true;
         }
-        let error = handle_payload(
+        let error = handle_one(
             live_order_event_payload(NotifyType::Cancel, "basket-1"),
             &account,
             &mut pending,
@@ -2772,7 +2872,7 @@ mod tests {
         assert!(reply_rx.recv().unwrap().is_ok());
 
         let (mut pending, reply_rx) = pending_cancel();
-        let error = handle_payload(
+        let error = handle_one(
             live_order_event_payload(NotifyType::Status, "unrelated-basket"),
             &account,
             &mut pending,
@@ -2802,14 +2902,14 @@ mod tests {
         let (event_tx, _event_rx) = std_mpsc::channel();
         let (mut pending, reply_rx) = pending_submit();
 
-        handle_payload(reject("foreign-request"), &account, &mut pending, &event_tx).unwrap();
+        handle_one(reject("foreign-request"), &account, &mut pending, &event_tx).unwrap();
         assert!(matches!(pending, Some(Pending::Submit { .. })));
         assert!(matches!(
             reply_rx.try_recv(),
             Err(std_mpsc::TryRecvError::Empty)
         ));
 
-        handle_payload(reject("new-1"), &account, &mut pending, &event_tx).unwrap();
+        handle_one(reject("new-1"), &account, &mut pending, &event_tx).unwrap();
         assert!(pending.is_none());
         assert_eq!(
             reply_rx.recv().unwrap().unwrap_err().to_string(),
@@ -2984,15 +3084,15 @@ mod tests {
         let (events, _event_rx) = std_mpsc::channel();
 
         let (mut pending, rx) = pending_exit_position();
-        handle_payload(response(&["0"], &[]), &account, &mut pending, &events).unwrap();
+        handle_one(response(&["0"], &[]), &account, &mut pending, &events).unwrap();
         assert!(matches!(pending, Some(Pending::ExitPosition { .. })));
         assert!(matches!(rx.try_recv(), Err(std_mpsc::TryRecvError::Empty)));
-        handle_payload(response(&[], &["0"]), &account, &mut pending, &events).unwrap();
+        handle_one(response(&[], &["0"]), &account, &mut pending, &events).unwrap();
         assert!(pending.is_none());
         assert!(rx.recv().unwrap().is_ok());
 
         let (mut pending, rx) = pending_exit_position();
-        handle_payload(response(&[], &["9"]), &account, &mut pending, &events).unwrap();
+        handle_one(response(&[], &["9"]), &account, &mut pending, &events).unwrap();
         assert!(pending.is_none());
         assert!(rx.recv().unwrap().unwrap_err().to_string().contains("9"));
     }
@@ -3066,7 +3166,7 @@ mod tests {
         let (events, _) = std_mpsc::channel();
         let account = event("open", "basket-1").account;
 
-        handle_payload(
+        handle_one(
             response(&["0"], &[], Some("basket-1")),
             &account,
             &mut pending,
@@ -3076,7 +3176,7 @@ mod tests {
         assert!(rx.try_recv().is_err());
         assert!(matches!(pending, Some(Pending::Submit { .. })));
 
-        handle_payload(response(&[], &["0"], None), &account, &mut pending, &events).unwrap();
+        handle_one(response(&[], &["0"], None), &account, &mut pending, &events).unwrap();
         assert_eq!(rx.recv().unwrap().unwrap().basket_id, "basket-1");
         assert!(pending.is_none());
     }
@@ -3099,7 +3199,7 @@ mod tests {
         let (events, _) = std_mpsc::channel();
         let account = event("open", "basket-1").account;
 
-        handle_payload(
+        handle_one(
             response(&["0"], &[], Some("basket-1")),
             &account,
             &mut pending,
@@ -3109,7 +3209,7 @@ mod tests {
         assert!(rx.try_recv().is_err());
         assert!(matches!(pending, Some(Pending::Submit { .. })));
 
-        handle_payload(response(&[], &["0"], None), &account, &mut pending, &events).unwrap();
+        handle_one(response(&[], &["0"], None), &account, &mut pending, &events).unwrap();
         assert_eq!(rx.recv().unwrap().unwrap().basket_id, "basket-1");
         assert!(pending.is_none());
     }
@@ -3134,13 +3234,13 @@ mod tests {
             modify_event.price_type = Some("stop_market".to_string());
             modify_event.trigger_price = Some(dec!(19999));
             if response_first {
-                handle_payload(response.clone(), &account, &mut pending, &events).unwrap();
+                handle_one(response.clone(), &account, &mut pending, &events).unwrap();
                 assert!(rx.try_recv().is_err());
                 update_pending_from_event(&mut pending, &modify_event).unwrap();
             } else {
                 update_pending_from_event(&mut pending, &modify_event).unwrap();
                 assert!(rx.try_recv().is_err());
-                handle_payload(response.clone(), &account, &mut pending, &events).unwrap();
+                handle_one(response.clone(), &account, &mut pending, &events).unwrap();
             }
             assert!(rx.recv().unwrap().is_ok());
             assert!(pending.is_none());
@@ -3161,7 +3261,7 @@ mod tests {
         let (events, _) = std_mpsc::channel();
         let account = event("open", "child-1").account;
 
-        handle_payload(response, &account, &mut pending, &events).unwrap();
+        handle_one(response, &account, &mut pending, &events).unwrap();
 
         assert!(rx.recv().unwrap().is_err());
         assert!(pending.is_none());
@@ -3205,7 +3305,7 @@ mod tests {
         modify_event.trigger_price = Some(dec!(19999));
 
         update_pending_from_event(&mut pending, &modify_event).unwrap();
-        handle_payload(response, &account, &mut pending, &events).unwrap();
+        handle_one(response, &account, &mut pending, &events).unwrap();
 
         assert!(rx
             .recv()
@@ -3234,14 +3334,14 @@ mod tests {
         let (events, _) = std_mpsc::channel();
         let account = event("open", "basket-1").account;
 
-        handle_payload(
+        handle_one(
             response(&["0"], &[], "basket-1"),
             &account,
             &mut pending,
             &events,
         )
         .unwrap();
-        handle_payload(
+        handle_one(
             response(&[], &["0"], "basket-2"),
             &account,
             &mut pending,
@@ -3275,9 +3375,9 @@ mod tests {
         let (events, _) = std_mpsc::channel();
         let account = event("open", "basket-1").account;
 
-        handle_payload(response(&["0"], &[]), &account, &mut pending, &events).unwrap();
+        handle_one(response(&["0"], &[]), &account, &mut pending, &events).unwrap();
         assert!(rx.try_recv().is_err());
-        handle_payload(response(&[], &["0"]), &account, &mut pending, &events).unwrap();
+        handle_one(response(&[], &["0"]), &account, &mut pending, &events).unwrap();
         assert!(rx.try_recv().is_err());
         update_pending_from_event(&mut pending, &event("cancelled", "basket-1")).unwrap();
         assert!(rx.recv().unwrap().is_ok());
@@ -3477,11 +3577,9 @@ mod tests {
     mod shared_line_tests {
         use super::super::super::{
             config,
-            ledger_runtime::{
-                is_retryable_snapshot_error, order_snapshot, LedgerSnapshotFailure, RecoveryQuery,
-            },
+            ledger_runtime::{order_snapshot, LedgerSnapshotFailure, OrderLine},
         };
-        use super::super::shared_line::{SharedLine, StageReplies};
+        use super::super::list_queue::StageLine;
         use super::*;
 
         type Socket = WebSocketStream<TcpStream>;
@@ -3577,67 +3675,29 @@ mod tests {
             .unwrap()
         }
 
-        /// Runs a ledger ORDER stage on a SharedLine over a scripted line, then passes
-        /// `after` payloads through the runtime path. Returns the sorted snapshot baskets
-        /// and the baskets that reached events; fails if the client wrote anything more.
-        async fn shared_case<F, Fut>(
-            recovery: Option<RecoveryQuery<'_>>,
-            after: usize,
-            script: F,
-        ) -> (Result<Vec<String>>, Vec<String>)
+        async fn shared_case<F, Fut>(events: usize, script: F) -> (Result<Vec<String>>, Vec<String>)
         where
             F: FnOnce(Socket) -> Fut + Send + 'static,
             Fut: Future<Output = Socket> + Send + 'static,
         {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let profile = config::TestProfile::for_loopback(listener.local_addr().unwrap());
-            let server = tokio::spawn(async move {
-                let mut socket = serve_handshake(&listener).await;
-                send(&mut socket, heartbeat_response()).await;
-                script(socket).await
-            });
-            let runtime = config::load(&profile.profile, Plant::Order).unwrap();
-            let mut connection =
-                transport::connect(&runtime.url, runtime.login, Duration::from_secs(5))
-                    .await
-                    .unwrap();
-            let account = event("open", "unused").account;
-            let (events, received) = std_mpsc::channel();
-            let (mut replies, mut heartbeats) = (StageReplies::default(), 0);
-            let mut line = SharedLine {
-                connection: &mut connection,
-                account: &account,
-                events: &events,
-                heartbeats: &mut heartbeats,
-                replies: &mut replies,
-                live_update: false,
-                pending: &mut None,
-                maintenance: &|| false,
-                failure: None,
-            };
-            let result = order_snapshot(&mut line, None, recovery).await;
+            let runtime = Runtime::start(script).await;
+            let result = wait(runtime.snapshot().await);
             let result = result.map(|(_, orders, _, _)| orders.into_iter().map(|o| o.basket_id));
-            for _ in 0..after {
-                let Ok(ConnectionEvent::Payload(payload)) = connection.next_event().await else {
-                    panic!("expected a leftover or live payload");
-                };
-                // run_connected stops on any Err here, so Ok means the runtime stays alive.
-                replies
-                    .handle(payload, &account, &mut None, &events)
-                    .unwrap();
-            }
-            let server = timeout(Duration::from_secs(5), server).await;
-            let mut socket = server.expect("server script finished").unwrap();
-            let extra = timeout(Duration::from_millis(200), socket.next()).await;
-            assert!(extra.is_err(), "client wrote {extra:?}");
-            let baskets = received.try_iter().map(|event| event.unwrap().basket_id);
-            (result.map(Iterator::collect), baskets.collect())
+            let baskets = (0..events)
+                .map(|_| {
+                    let event = runtime.events.recv_timeout(Duration::from_secs(2));
+                    event.unwrap().unwrap().basket_id
+                })
+                .collect();
+            assert!(runtime.events.try_recv().is_err());
+            runtime.finish().await;
+            (result.map(Iterator::collect), baskets)
         }
 
-        #[tokio::test]
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn shared_line_interleaved_notifications_delivered() {
             let _guard = crate::process_guard::flock();
-            let (orders, events) = shared_case(None, 0, |mut socket| async move {
+            let (orders, events) = shared_case(3, |mut socket| async move {
                 serve_accounts(&mut socket, vec![], Some(live("W"))).await;
                 let (a, b) = (snap("A", "ACCOUNT"), snap("B", "ACCOUNT"));
                 let rows = vec![a.clone(), live("X"), b.clone(), other_351(), live("Y")];
@@ -3650,10 +3710,10 @@ mod tests {
             assert_eq!(events, ["W", "X", "Y"]);
         }
 
-        #[tokio::test]
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn shared_line_live_352_forces_reattempt() {
             let _guard = crate::process_guard::flock();
-            let (orders, events) = shared_case(None, 0, |mut socket| async move {
+            let (orders, events) = shared_case(1, |mut socket| async move {
                 serve_accounts(&mut socket, vec![], None).await;
                 show_orders(&mut socket, vec![snap("A", "ACCOUNT"), live("X")]).await;
                 show_orders(
@@ -3668,10 +3728,10 @@ mod tests {
             assert_eq!(events, ["X"]);
         }
 
-        #[tokio::test]
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn shared_line_drops_leftovers_after_early_end() {
             let _guard = crate::process_guard::flock();
-            let (orders, events) = shared_case(None, 3, |mut socket| async move {
+            let (orders, events) = shared_case(1, |mut socket| async move {
                 serve_accounts(&mut socket, vec![], None).await;
                 // The OTHER-account row ends the stage; B and the completion are left over.
                 let rows = vec![
@@ -3689,28 +3749,39 @@ mod tests {
             assert_eq!(events, ["Z"]);
         }
 
-        /// Also: a live update before show_orders does not cost a second attempt.
-        #[tokio::test]
-        async fn shared_line_refuses_order_history() {
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn shared_line_live_update_before_show_orders_costs_no_attempt() {
             let _guard = crate::process_guard::flock();
-            let basket_ids = ["A".to_string()];
-            let recovery = RecoveryQuery {
-                basket_ids: &basket_ids,
-                fill_start_index: 0,
-                fill_finish_index: 0,
-            };
-            let (orders, events) = shared_case(Some(recovery), 0, |mut socket| async move {
+            let (orders, events) = shared_case(1, |mut socket| async move {
                 serve_accounts(&mut socket, vec![], Some(live("W"))).await;
                 show_orders(&mut socket, vec![snap("A", "ACCOUNT")]).await;
                 socket
             })
             .await;
-            let error = format!("{:#}", orders.unwrap_err());
+            assert_eq!(orders.unwrap(), ["A"]);
+            assert_eq!(events, ["W"]);
+        }
+
+        #[tokio::test]
+        async fn shared_line_refuses_order_history() {
+            let (requests, mut written) = tokio::sync::mpsc::unbounded_channel();
+            let (_replies, replies) = tokio::sync::mpsc::unbounded_channel();
+            let mut line = StageLine {
+                requests,
+                replies,
+                live_update: Arc::default(),
+            };
+            let account = event("open", "unused").account;
+            let request =
+                super::super::super::ledger::show_order_history_request("k", &account, "A");
+            let error = line.stage_send(request.unwrap()).await.unwrap_err();
             assert!(
-                error.contains("not supported on the shared ORDER line"),
+                error
+                    .to_string()
+                    .contains("not supported on the shared ORDER line"),
                 "{error}"
             );
-            assert_eq!(events, ["W"]);
+            assert!(written.try_recv().is_err());
         }
 
         /// The order runtime on a scripted line: ORDER startup, then `script`.
@@ -3941,81 +4012,730 @@ mod tests {
             runtime.finish().await;
         }
 
+        fn exit_command(deadline: Instant, reply: Reply<()>) -> Command {
+            Command::ExitPosition {
+                position: ExitPosition {
+                    exchange: "CME".into(),
+                    symbol: "NQU6".into(),
+                    window_name: None,
+                },
+                deadline,
+                reply,
+            }
+        }
+
+        fn cancel_command(deadline: Instant, reply: Reply<()>) -> Command {
+            Command::Cancel {
+                basket_id: "X".into(),
+                deadline,
+                reply,
+            }
+        }
+
+        fn submit_command(close: bool) -> impl FnOnce(Instant, Reply<OrderAck>) -> Command {
+            move |deadline, reply| Command::Submit {
+                order: test_order(),
+                close,
+                deadline,
+                reply,
+            }
+        }
+
+        async fn answer_exit(socket: &mut Socket, key: String) {
+            let response = protocol::ResponseExitPosition {
+                template_id: 3505,
+                user_msg: vec![key],
+                rp_code: vec!["0".into()],
+                ..Default::default()
+            };
+            send(socket, codec::encode(&response).unwrap()).await;
+        }
+
+        async fn answer_cancel(socket: &mut Socket, key: String) {
+            let response = protocol::ResponseCancelOrder {
+                template_id: 317,
+                user_msg: vec![key],
+                basket_id: Some("X".into()),
+                rp_code: vec!["0".into()],
+                ..Default::default()
+            };
+            send(socket, codec::encode(&response).unwrap()).await;
+            let mut cancelled: protocol::ExchangeOrderNotification =
+                codec::decode(&live("X")).unwrap();
+            cancelled.status = Some("cancelled".into());
+            send(socket, codec::encode(&cancelled).unwrap()).await;
+        }
+
+        async fn answer_submit(socket: &mut Socket, key: String, basket_id: &str) {
+            let response = protocol::ResponseNewOrder {
+                template_id: 313,
+                user_msg: vec![key],
+                rp_code: vec!["0".into()],
+                basket_id: Some(basket_id.into()),
+                ..Default::default()
+            };
+            send(socket, codec::encode(&response).unwrap()).await;
+        }
+
+        fn once<T: std::fmt::Debug>(reply: std_mpsc::Receiver<Result<T>>) -> String {
+            let error = reply
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap_err();
+            assert!(reply.recv_timeout(Duration::from_secs(1)).is_err());
+            error.to_string()
+        }
+
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        async fn runtime_snapshot_close_preempts() {
+        async fn closes_are_written_while_an_entry_and_a_lookup_wait() {
             let _guard = crate::process_guard::flock();
-            let (started, mut in_flight) = tokio::sync::mpsc::unbounded_channel();
+            let (on_wire, mut all_written) = tokio::sync::mpsc::unbounded_channel();
+            let (release, released) = tokio::sync::oneshot::channel::<()>();
             let runtime = Runtime::start(|mut socket| async move {
-                // Each snapshot sends its login request; the close arrives before any answer.
-                let login = request(&mut socket, 300).await;
-                started.send(()).unwrap();
+                let lookup = request(&mut socket, 320).await;
+                let entry = request(&mut socket, 312).await;
                 let exit = request(&mut socket, 3504).await;
-                send(&mut socket, login_info(login, "0")).await;
-                for (handler, done) in [(vec!["0".into()], vec![]), (vec![], vec!["0".into()])] {
-                    let response = protocol::ResponseExitPosition {
-                        template_id: 3505,
-                        user_msg: vec![exit.clone()],
-                        rq_handler_rp_code: handler,
-                        rp_code: done,
-                        ..Default::default()
-                    };
-                    send(&mut socket, codec::encode(&response).unwrap()).await;
-                }
-                let login = request(&mut socket, 300).await;
-                started.send(()).unwrap();
                 let cancel = request(&mut socket, 316).await;
-                send(&mut socket, login_info(login, "0")).await;
-                let response = protocol::ResponseCancelOrder {
-                    template_id: 317,
-                    user_msg: vec![cancel],
-                    basket_id: Some("X".into()),
-                    rp_code: vec!["0".into()],
-                    ..Default::default()
+                let sized = request(&mut socket, 312).await;
+                on_wire.send(()).unwrap();
+                released.await.unwrap();
+                answer_submit(&mut socket, sized, "S").await;
+                answer_exit(&mut socket, exit).await;
+                answer_cancel(&mut socket, cancel).await;
+                answer_submit(&mut socket, entry, "E").await;
+                send(&mut socket, snap("A", "ACCOUNT")).await;
+                send(&mut socket, orders_done(lookup)).await;
+                socket
+            })
+            .await;
+            let lookup = runtime.lookup_sent().await;
+            let entry = runtime.send(submit_command(false)).await;
+            let exit = runtime.send(exit_command).await;
+            let cancel = runtime.send(cancel_command).await;
+            let sized = runtime.send(submit_command(true)).await;
+            timeout(Duration::from_secs(5), all_written.recv())
+                .await
+                .expect("closes on the wire");
+            assert!(entry.try_recv().is_err());
+            release.send(()).unwrap();
+            assert_eq!(wait(sized).unwrap().basket_id, "S");
+            wait(exit).unwrap();
+            wait(cancel).unwrap();
+            assert_eq!(wait(entry).unwrap().basket_id, "E");
+            assert_eq!(baskets(&[wait(lookup).unwrap().unwrap()]), ["A"]);
+            runtime.finish().await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn rows_belong_to_the_question_of_the_next_321() {
+            let _guard = crate::process_guard::flock();
+            let runtime = Runtime::start(|mut socket| async move {
+                let first = request(&mut socket, 320).await;
+                let second = request(&mut socket, 320).await;
+                send(&mut socket, snap("A", "ACCOUNT")).await;
+                send(&mut socket, orders_done(first)).await;
+                send(&mut socket, snap("B", "ACCOUNT")).await;
+                send(&mut socket, orders_done(second)).await;
+                let rejected = request(&mut socket, 320).await;
+                let next = request(&mut socket, 320).await;
+                let reject = protocol::Reject {
+                    template_id: 75,
+                    user_msg: vec![rejected],
+                    rp_code: vec!["1".into()],
                 };
-                send(&mut socket, codec::encode(&response).unwrap()).await;
-                let mut cancelled: protocol::ExchangeOrderNotification =
-                    codec::decode(&live("X")).unwrap();
-                cancelled.status = Some("cancelled".into());
-                send(&mut socket, codec::encode(&cancelled).unwrap()).await;
+                send(&mut socket, codec::encode(&reject).unwrap()).await;
+                send(&mut socket, snap("C", "ACCOUNT")).await;
+                send(&mut socket, orders_done(next)).await;
+                socket
+            })
+            .await;
+            for expected in [["A", "B"], ["", "C"]] {
+                let first = runtime.lookup_sent().await;
+                let second = runtime.lookup_sent().await;
+                for (reply, expected) in [first, second].into_iter().zip(expected) {
+                    match wait(reply) {
+                        Ok(order) => assert_eq!(baskets(&[order.unwrap()]), [expected]),
+                        Err(_) => assert_eq!(expected, ""),
+                    }
+                }
+            }
+            runtime.finish().await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn lookup_beside_a_silent_lookup_is_found() {
+            let _guard = crate::process_guard::flock();
+            let runtime = Runtime::start(|mut socket| async move {
+                request(&mut socket, 320).await;
+                let second = request(&mut socket, 320).await;
+                send(&mut socket, snap("B", "ACCOUNT")).await;
+                send(&mut socket, orders_done(second)).await;
+                socket
+            })
+            .await;
+            let _silent = runtime.lookup_sent().await;
+            let second = wait(runtime.lookup_sent().await).unwrap();
+            assert!(second.is_some());
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn lookup_after_an_expired_silent_lookup_is_never_absent() {
+            let _guard = crate::process_guard::flock();
+            let mut outcomes = Vec::new();
+            for wait_ms in (400_u64..500).step_by(10) {
+                let runtime = Runtime::start(|mut socket| async move {
+                    request(&mut socket, 320).await;
+                    let next = timeout(Duration::from_secs(3), socket.next()).await;
+                    if let Ok(Some(Ok(Message::Binary(payload)))) = next {
+                        if codec::template_id(&payload).unwrap() == 320 {
+                            let key = codec::decode::<protocol::RequestShowOrders>(&payload)
+                                .unwrap()
+                                .user_msg[0]
+                                .clone();
+                            send(&mut socket, snap("B", "ACCOUNT")).await;
+                            send(&mut socket, orders_done(key)).await;
+                        }
+                    }
+                    socket
+                })
+                .await;
+                let limit = Duration::from_millis(wait_ms);
+                let (reply, first) = std_mpsc::sync_channel(1);
+                let deadline = Instant::now() + limit;
+                runtime
+                    .commands
+                    .send(Command::Lookup {
+                        client_order_id: "client-1".into(),
+                        exchange: "CME".into(),
+                        symbol: "NQU6".into(),
+                        deadline,
+                        reply,
+                    })
+                    .await
+                    .unwrap();
+                let until = Instant::now() + limit;
+                let caller_timed_out = loop {
+                    if first.try_recv().is_ok() {
+                        break false;
+                    }
+                    if Instant::now() >= until {
+                        break true;
+                    }
+                    std::thread::sleep(Duration::from_micros(200));
+                };
+                let second = runtime.lookup_sent().await;
+                let second = second.recv_timeout(Duration::from_secs(5)).unwrap();
+                outcomes.push((
+                    wait_ms,
+                    caller_timed_out,
+                    second.map(|o| o.is_some()).map_err(|e| e.to_string()),
+                ));
+                runtime.task.abort();
+            }
+            assert!(outcomes.iter().all(|o| o.2 != Ok(false)));
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn lists_answered_out_of_order_reach_their_own_lookup() {
+            let _guard = crate::process_guard::flock();
+            let runtime = Runtime::start(|mut socket| async move {
+                let first = request(&mut socket, 320).await;
+                let second = request(&mut socket, 320).await;
+                send(&mut socket, snap("B", "ACCOUNT")).await;
+                send(&mut socket, orders_done(second)).await;
+                send(&mut socket, snap("A", "ACCOUNT")).await;
+                send(&mut socket, orders_done(first)).await;
+                socket
+            })
+            .await;
+            let first = runtime.lookup_sent().await;
+            let second = runtime.lookup_sent().await;
+            let second = wait(second);
+            let first = first.recv_timeout(Duration::from_secs(2));
+            assert!(second.unwrap().is_some() && first.unwrap().unwrap().is_some());
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn lookup_after_a_silent_snapshot_list_is_found() {
+            let _guard = crate::process_guard::flock();
+            let runtime = Runtime::start(|mut socket| async move {
                 serve_accounts(&mut socket, vec![], None).await;
+                request(&mut socket, 320).await;
                 show_orders(&mut socket, vec![snap("A", "ACCOUNT")]).await;
                 socket
             })
             .await;
+            let snapshot = runtime
+                .send(|_, reply| Command::Snapshot {
+                    account_id: None,
+                    deadline: Instant::now() + Duration::from_millis(400),
+                    reply,
+                })
+                .await;
+            assert!(wait(snapshot).is_err());
+            let found = wait(runtime.lookup_sent().await).unwrap();
+            assert!(found.is_some());
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn lookup_ahead_of_a_snapshot_keeps_its_rows() {
+            let _guard = crate::process_guard::flock();
+            let runtime = Runtime::start(|mut socket| async move {
+                let lookup = request(&mut socket, 320).await;
+                serve_accounts(&mut socket, vec![], None).await;
+                let stage = request(&mut socket, 320).await;
+                send(&mut socket, snap("L", "ACCOUNT")).await;
+                send(&mut socket, orders_done(lookup)).await;
+                send(&mut socket, snap("S", "ACCOUNT")).await;
+                send(&mut socket, orders_done(stage)).await;
+                socket
+            })
+            .await;
+            let lookup = runtime.lookup_sent().await;
             let snapshot = runtime.snapshot().await;
-            in_flight.recv().await.unwrap();
-            let exit = runtime
-                .send(|deadline, reply| Command::ExitPosition {
-                    position: ExitPosition {
+            assert_eq!(baskets(&[wait(lookup).unwrap().unwrap()]), ["L"]);
+            assert_eq!(baskets(&wait(snapshot).unwrap().1), ["S"]);
+            runtime.finish().await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn reply_without_a_key_fails_the_only_pending_command_at_once() {
+            let _guard = crate::process_guard::flock();
+            let runtime = Runtime::start(|mut socket| async move {
+                request(&mut socket, 312).await;
+                let response = protocol::ResponseNewOrder {
+                    template_id: 313,
+                    rp_code: vec!["0".into()],
+                    ..Default::default()
+                };
+                send(&mut socket, codec::encode(&response).unwrap()).await;
+                socket
+            })
+            .await;
+            let entry = runtime.send(submit_command(false)).await;
+            let error = format!("{:#}", wait(entry).unwrap_err());
+            assert!(error.contains("result is ambiguous"), "{error}");
+            assert!(!error.contains("timed out"), "{error}");
+            runtime.finish().await;
+        }
+
+        fn snap_351(basket_id: &str, symbol: &str) -> Vec<u8> {
+            codec::encode(&protocol::RithmicOrderNotification {
+                template_id: 351,
+                is_snapshot: Some(true),
+                user_tag: Some("client-1".into()),
+                notify_type: Some(13),
+                status: Some("open".into()),
+                fcm_id: Some("FCM".into()),
+                ib_id: Some("IB".into()),
+                account_id: Some("ACCOUNT".into()),
+                basket_id: Some(basket_id.into()),
+                exchange: Some("CME".into()),
+                symbol: (!symbol.is_empty()).then(|| symbol.into()),
+                transaction_type: Some(1),
+                quantity: Some(1),
+                price: Some(20_001.25),
+                price_type: Some(1),
+                total_fill_size: Some(0),
+                total_unfilled_size: Some(1),
+                ..Default::default()
+            })
+            .unwrap()
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn lookup_reads_only_352_rows_of_a_list() {
+            let _guard = crate::process_guard::flock();
+            for (rows, expected) in [
+                (vec![snap_351("A", "NQU6"), snap("A", "ACCOUNT")], true),
+                (vec![snap_351("Z", ""), snap("A", "ACCOUNT")], true),
+                (vec![snap_351("A", "NQU6")], false),
+            ] {
+                let runtime = Runtime::start(|mut socket| async move {
+                    let key = request(&mut socket, 320).await;
+                    for row in rows {
+                        send(&mut socket, row).await;
+                    }
+                    send(&mut socket, orders_done(key)).await;
+                    socket
+                })
+                .await;
+                let found = wait(runtime.lookup_sent().await).unwrap();
+                assert_eq!(found.is_some(), expected);
+                runtime.finish().await;
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn partial_rows_of_a_silent_lookup_do_not_stop_the_next_one() {
+            let _guard = crate::process_guard::flock();
+            for wait_ms in (400_u64..500).step_by(10) {
+                let runtime = Runtime::start(|mut socket| async move {
+                    request(&mut socket, 320).await;
+                    send(&mut socket, snap("A", "ACCOUNT")).await;
+                    let next = timeout(Duration::from_secs(3), socket.next()).await;
+                    if let Ok(Some(Ok(Message::Binary(payload)))) = next {
+                        if codec::template_id(&payload).unwrap() == 320 {
+                            let key = codec::decode::<protocol::RequestShowOrders>(&payload)
+                                .unwrap()
+                                .user_msg[0]
+                                .clone();
+                            send(&mut socket, snap("A", "ACCOUNT")).await;
+                            send(&mut socket, orders_done(key)).await;
+                        }
+                    }
+                    socket
+                })
+                .await;
+                let limit = Duration::from_millis(wait_ms);
+                let (reply, first) = std_mpsc::sync_channel(1);
+                runtime
+                    .commands
+                    .send(Command::Lookup {
+                        client_order_id: "client-1".into(),
                         exchange: "CME".into(),
                         symbol: "NQU6".into(),
-                        window_name: None,
-                    },
-                    deadline,
-                    reply,
-                })
-                .await;
-            let error = wait(snapshot).unwrap_err();
-            assert!(is_retryable_snapshot_error(&error), "{error:#}");
-            wait(exit).unwrap();
+                        deadline: Instant::now() + limit,
+                        reply,
+                    })
+                    .await
+                    .unwrap();
+                let until = Instant::now() + limit;
+                while first.try_recv().is_err() && Instant::now() < until {
+                    std::thread::sleep(Duration::from_micros(200));
+                }
+                let (reply, second) = std_mpsc::sync_channel(1);
+                runtime
+                    .commands
+                    .send(Command::Lookup {
+                        client_order_id: "client-1".into(),
+                        exchange: "CME".into(),
+                        symbol: "NQU6".into(),
+                        deadline: Instant::now() + Duration::from_secs(5),
+                        reply,
+                    })
+                    .await
+                    .unwrap();
+                let second = second.recv_timeout(Duration::from_secs(5)).unwrap();
+                assert!(!matches!(second, Ok(None)));
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                assert!(!runtime.task.is_finished());
+                runtime.task.abort();
+            }
+        }
 
-            let snapshot = runtime.snapshot().await;
-            in_flight.recv().await.unwrap();
-            let cancel = runtime
-                .send(|deadline, reply| Command::Cancel {
-                    basket_id: "X".into(),
-                    deadline,
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn partial_rows_of_a_silent_snapshot_do_not_stop_a_lookup() {
+            let _guard = crate::process_guard::flock();
+            let runtime = Runtime::start(|mut socket| async move {
+                serve_accounts(&mut socket, vec![], None).await;
+                request(&mut socket, 320).await;
+                send(&mut socket, snap("A", "ACCOUNT")).await;
+                show_orders(&mut socket, vec![snap("A", "ACCOUNT")]).await;
+                socket
+            })
+            .await;
+            let snapshot = runtime
+                .send(|_, reply| Command::Snapshot {
+                    account_id: None,
+                    deadline: Instant::now() + Duration::from_millis(400),
                     reply,
                 })
                 .await;
-            let error = wait(snapshot).unwrap_err();
-            assert!(is_retryable_snapshot_error(&error), "{error:#}");
+            assert!(wait(snapshot).is_err());
+            assert!(wait(runtime.lookup_sent().await).unwrap().is_some());
+            runtime.finish().await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn snapshot_after_a_rejected_list_gets_its_own_completion() {
+            let _guard = crate::process_guard::flock();
+            let runtime = Runtime::start(|mut socket| async move {
+                serve_accounts(&mut socket, vec![], None).await;
+                let reject = protocol::Reject {
+                    template_id: 75,
+                    user_msg: vec![request(&mut socket, 320).await],
+                    rp_code: vec!["1".into()],
+                };
+                send(&mut socket, codec::encode(&reject).unwrap()).await;
+                serve_accounts(&mut socket, vec![], None).await;
+                show_orders(&mut socket, vec![snap("C", "ACCOUNT")]).await;
+                socket
+            })
+            .await;
+            assert!(wait(runtime.snapshot().await).is_err());
+            let second = runtime
+                .send(|_, reply| Command::Snapshot {
+                    account_id: None,
+                    deadline: Instant::now() + Duration::from_secs(2),
+                    reply,
+                })
+                .await;
+            assert_eq!(baskets(&wait(second).unwrap().1), ["C"]);
+            runtime.finish().await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn reply_without_a_key_is_ignored_with_two_pending_commands() {
+            let _guard = crate::process_guard::flock();
+            let runtime = Runtime::start(|mut socket| async move {
+                let exit = request(&mut socket, 3504).await;
+                request(&mut socket, 312).await;
+                let unkeyed = protocol::ResponseExitPosition {
+                    template_id: 3505,
+                    rp_code: vec!["0".into()],
+                    ..Default::default()
+                };
+                send(&mut socket, codec::encode(&unkeyed).unwrap()).await;
+                answer_exit(&mut socket, exit).await;
+                socket
+            })
+            .await;
+            let exit = runtime.send(exit_command).await;
+            let _entry = runtime.send(submit_command(false)).await;
+            wait(exit).unwrap();
+            runtime.finish().await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn runtime_snapshot_goes_on_beside_closes_and_lookups() {
+            let _guard = crate::process_guard::flock();
+            let (started, mut in_flight) = tokio::sync::mpsc::unbounded_channel();
+            let runtime = Runtime::start(|mut socket| async move {
+                let login = request(&mut socket, 300).await;
+                started.send(()).unwrap();
+                let exit = request(&mut socket, 3504).await;
+                let cancel = request(&mut socket, 316).await;
+                answer_exit(&mut socket, exit).await;
+                answer_cancel(&mut socket, cancel).await;
+                let info = protocol::ResponseLoginInfo {
+                    template_id: 301,
+                    user_msg: vec![login],
+                    rp_code: vec!["0".into()],
+                    fcm_id: Some("FCM".into()),
+                    ib_id: Some("IB".into()),
+                    user_type: Some(3),
+                    ..Default::default()
+                };
+                send(&mut socket, codec::encode(&info).unwrap()).await;
+                let account = request(&mut socket, 302).await;
+                let row = protocol::ResponseAccountList {
+                    template_id: 303,
+                    user_msg: vec![account.clone()],
+                    rq_handler_rp_code: vec!["0".into()],
+                    fcm_id: Some("FCM".into()),
+                    ib_id: Some("IB".into()),
+                    account_id: Some("ACCOUNT".into()),
+                    ..Default::default()
+                };
+                send(&mut socket, codec::encode(&row).unwrap()).await;
+                let done = protocol::ResponseAccountList {
+                    template_id: 303,
+                    user_msg: vec![account],
+                    rp_code: vec!["0".into()],
+                    ..Default::default()
+                };
+                send(&mut socket, codec::encode(&done).unwrap()).await;
+                let stage = request(&mut socket, 320).await;
+                started.send(()).unwrap();
+                let lookup = request(&mut socket, 320).await;
+                send(&mut socket, snap("S", "ACCOUNT")).await;
+                send(&mut socket, orders_done(stage)).await;
+                send(&mut socket, snap("L", "ACCOUNT")).await;
+                send(&mut socket, orders_done(lookup)).await;
+                serve_accounts(&mut socket, vec![], None).await;
+                show_orders(&mut socket, vec![snap("T", "ACCOUNT")]).await;
+                socket
+            })
+            .await;
+            let snapshot = runtime.snapshot().await;
+            let second = runtime.snapshot().await;
+            in_flight.recv().await.unwrap();
+            let exit = runtime.send(exit_command).await;
+            let cancel = runtime.send(cancel_command).await;
+            wait(exit).unwrap();
             wait(cancel).unwrap();
+            in_flight.recv().await.unwrap();
+            let lookup = runtime.lookup_sent().await;
+            assert_eq!(baskets(&wait(snapshot).unwrap().1), ["S"]);
+            assert_eq!(baskets(&[wait(lookup).unwrap().unwrap()]), ["L"]);
+            assert_eq!(baskets(&wait(second).unwrap().1), ["T"]);
             let event = runtime.events.recv_timeout(Duration::from_secs(1)).unwrap();
             assert_eq!(event.unwrap().basket_id, "X");
-
-            assert_eq!(baskets(&wait(runtime.snapshot().await).unwrap().1), ["A"]);
             runtime.finish().await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn reconnect_reports_every_pending_once_and_the_sized_close_skips_the_gate() {
+            let _guard = crate::process_guard::flock();
+            let runtime = Runtime::start_on(false, |mut socket, listener| async move {
+                request(&mut socket, 312).await;
+                request(&mut socket, 3504).await;
+                request(&mut socket, 316).await;
+                request(&mut socket, 320).await;
+                request(&mut socket, 300).await;
+                drop(socket);
+                let mut socket = serve_order_startup(&listener).await;
+                let sized = request(&mut socket, 312).await;
+                answer_submit(&mut socket, sized, "S").await;
+                let key = request(&mut socket, 320).await;
+                send(&mut socket, snap("A", "ACCOUNT")).await;
+                send(&mut socket, orders_done(key)).await;
+                socket
+            })
+            .await;
+            let entry = runtime.send(submit_command(false)).await;
+            let exit = runtime.send(exit_command).await;
+            let cancel = runtime.send(cancel_command).await;
+            let lookup = runtime.lookup_sent().await;
+            let snapshot = runtime.snapshot().await;
+            let waiting = runtime.snapshot().await;
+            let lost = "Rithmic order command result is ambiguous";
+            for error in [
+                once(entry),
+                once(exit),
+                once(cancel),
+                once(lookup),
+                once(snapshot),
+                once(waiting),
+            ] {
+                assert_eq!(error, lost);
+            }
+            runtime.reconnected().await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert_eq!(
+                once(runtime.send(submit_command(false)).await),
+                "Rithmic order submission is blocked until reconciliation"
+            );
+            let sized = runtime.send(submit_command(true)).await;
+            assert_eq!(wait(sized).unwrap().basket_id, "S");
+            assert_eq!(baskets(&[runtime.lookup().await.unwrap().unwrap()]), ["A"]);
+            runtime.finish_with(2).await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn close_beside_an_expired_command_is_written_then_the_line_reconnects() {
+            let _guard = crate::process_guard::flock();
+            let runtime = Runtime::start_on(false, |mut socket, listener| async move {
+                request(&mut socket, 312).await;
+                request(&mut socket, 3504).await;
+                serve_order_startup(&listener).await
+            })
+            .await;
+            let (reply, entry) = std_mpsc::sync_channel(1);
+            runtime
+                .commands
+                .send(submit_command(false)(
+                    Instant::now() + Duration::from_millis(20),
+                    reply,
+                ))
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            let exit = runtime.send(exit_command).await;
+            assert_eq!(
+                once(entry),
+                "Rithmic order command timed out; result is ambiguous"
+            );
+            assert_eq!(once(exit), "Rithmic order command result is ambiguous");
+            runtime.reconnected().await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            runtime.finish_with(2).await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn shutdown_during_a_snapshot_reports_every_pending_once() {
+            let _guard = crate::process_guard::flock();
+            let (started, mut in_flight) = tokio::sync::mpsc::unbounded_channel();
+            let runtime = Runtime::start(|mut socket| async move {
+                request(&mut socket, 3504).await;
+                request(&mut socket, 300).await;
+                started.send(()).unwrap();
+                socket
+            })
+            .await;
+            let exit = runtime.send(exit_command).await;
+            let snapshot = runtime.snapshot().await;
+            let waiting = runtime.snapshot().await;
+            in_flight.recv().await.unwrap();
+            runtime.commands.send(Command::Shutdown).await.unwrap();
+            for error in [once(exit), once(snapshot), once(waiting)] {
+                assert_eq!(error, "Rithmic order runtime stopped");
+            }
+            timeout(Duration::from_secs(5), runtime.task)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn heartbeats_during_a_snapshot_count_towards_stability() {
+            let _guard = crate::process_guard::flock();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("ws://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                let mut socket = serve_order_startup_with_heartbeat(&listener, 1.0).await;
+                let mut heartbeats = 0;
+                while heartbeats < 2 {
+                    let Ok(Some(Ok(Message::Binary(payload)))) =
+                        timeout(Duration::from_secs(5), socket.next()).await
+                    else {
+                        panic!("expected a snapshot request or a heartbeat");
+                    };
+                    if codec::template_id(&payload).unwrap() == 18 {
+                        send(&mut socket, heartbeat_response()).await;
+                        heartbeats += 1;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            });
+            let (registry, profile) = super::super::super::transport::tests::fresh_test_registry();
+            let login = LoginParameters::new(
+                "test-user".to_string(),
+                "test-password".to_string(),
+                "test-system".to_string(),
+                "FluxTrade".to_string(),
+                "0.1.0".to_string(),
+                Plant::Order,
+            )
+            .unwrap()
+            .with_session_registry(registry, profile);
+            let (mut connection, account, user_type, routes) =
+                connect_and_prepare_runtime(RuntimeConfig { url, login }, Some("ACCOUNT"))
+                    .await
+                    .unwrap();
+            let (commands, mut command_rx) = mpsc::channel(1);
+            let (events, _received) = std_mpsc::channel();
+            let (reply, snapshot) = std_mpsc::sync_channel(1);
+            commands
+                .send(Command::Snapshot {
+                    account_id: None,
+                    deadline: Instant::now() + COMMAND_TIMEOUT,
+                    reply,
+                })
+                .await
+                .unwrap();
+            let exit = run_connected(
+                &mut connection,
+                &account,
+                user_type,
+                &routes,
+                &mut command_rx,
+                &events,
+                ConnectedPolicy {
+                    submissions_allowed: true,
+                    maintenance_now: &outside_maintenance,
+                },
+            )
+            .await;
+            assert_eq!(
+                exit,
+                ConnectedExit::Retry {
+                    connection_stable: true
+                }
+            );
+            assert!(wait(snapshot).is_err());
+            server.await.unwrap();
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4104,15 +4824,21 @@ mod tests {
             let _guard = crate::process_guard::flock();
             let runtime = Runtime::start(|mut socket| async move {
                 let key = early_end(&mut socket).await;
-                // The leftovers arrive only after the next snapshot's login request.
                 let leftovers = vec![snap("B", "ACCOUNT"), orders_done(key)];
                 serve_accounts(&mut socket, leftovers, None).await;
                 show_orders(&mut socket, vec![snap("C", "ACCOUNT")]).await;
                 socket
             })
             .await;
-            let error = format!("{:#}", wait(runtime.snapshot().await).unwrap_err());
-            assert!(error.contains("account mismatch"), "{error}");
+            let first = runtime
+                .send(|_, reply| Command::Snapshot {
+                    account_id: None,
+                    deadline: Instant::now() + Duration::from_millis(400),
+                    reply,
+                })
+                .await;
+            let error = wait(first).unwrap_err();
+            assert_eq!(error.to_string(), "Rithmic ledger snapshot timed out");
             assert_eq!(baskets(&wait(runtime.snapshot().await).unwrap().1), ["C"]);
             runtime.finish().await;
         }
@@ -4137,7 +4863,6 @@ mod tests {
             runtime.finish().await;
         }
 
-        /// FU5: a line failure under the stage stops the runtime exactly as run_connected does.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn snapshot_line_failure_stops_runtime_as_run_connected() {
             let _guard = crate::process_guard::flock();
@@ -4172,7 +4897,6 @@ mod tests {
             }
         }
 
-        /// FU4: a snapshot started while a Lookup is pending lets the Lookup's rows resolve it.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn snapshot_runs_with_pending_lookup() {
             let _guard = crate::process_guard::flock();
@@ -4191,8 +4915,6 @@ mod tests {
             runtime.finish().await;
         }
 
-        /// D3a FU-A: a command past its deadline is reaped under a snapshot as run_connected
-        /// reaps it, so a close sent next goes out after the reconnect instead of meeting busy.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn snapshot_reaps_expired_pending() {
             let _guard = crate::process_guard::flock();
@@ -4239,7 +4961,6 @@ mod tests {
                 })
                 .await;
             wait(exit).unwrap();
-            // run_connected's expiry arm reason.
             let error = wait(lookup).unwrap_err();
             assert_eq!(
                 error.to_string(),
@@ -4249,8 +4970,6 @@ mod tests {
             runtime.finish_with(2).await;
         }
 
-        /// D3a FU-B: a failed stage write reconnects as begin_command's write error does, so
-        /// no unanswered key claims a later Lookup's rows.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn stage_write_error_retry_exits() {
             let _guard = crate::process_guard::flock();

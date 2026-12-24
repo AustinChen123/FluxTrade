@@ -20,6 +20,7 @@ pub(super) type Reply<T> = std_mpsc::SyncSender<Result<T>>;
 pub(super) enum Command {
     Submit {
         order: NewOrder,
+        close: bool,
         deadline: Instant,
         reply: Reply<OrderAck>,
     },
@@ -50,7 +51,6 @@ pub(super) enum Command {
         deadline: Instant,
         reply: Reply<Option<OrderSnapshot>>,
     },
-    /// D11-D2b2: the ORDER half of a ledger snapshot on the runtime's line (recovery None, R1).
     Snapshot {
         account_id: Option<String>,
         deadline: Instant,
@@ -63,13 +63,8 @@ impl Command {
     pub(super) fn is_submission(&self) -> bool {
         matches!(
             self,
-            Self::Submit { .. } | Self::SubmitBracket { .. } | Self::Modify { .. }
+            Self::Submit { close: false, .. } | Self::SubmitBracket { .. } | Self::Modify { .. }
         )
-    }
-
-    /// R3: the commands that end a running snapshot instead of meeting busy.
-    pub(super) fn is_close(&self) -> bool {
-        matches!(self, Self::Cancel { .. } | Self::ExitPosition { .. })
     }
 }
 
@@ -86,6 +81,7 @@ pub(super) async fn begin_command(
             order: new_order,
             deadline,
             reply,
+            ..
         } => {
             if Instant::now() >= deadline {
                 let _ = reply.send(Err(anyhow::anyhow!("Rithmic order command expired")));
@@ -299,7 +295,6 @@ pub(super) async fn begin_command(
                 reply,
             }))
         }
-        // run_connected runs snapshots itself; they never become a Pending.
         Command::Snapshot { .. } | Command::Shutdown => Ok(None),
     }
 }

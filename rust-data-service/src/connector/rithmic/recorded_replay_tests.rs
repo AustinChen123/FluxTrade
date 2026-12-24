@@ -6,7 +6,7 @@ use super::{
     order_command::OrderAck,
     order_event::{notification_is_snapshot, OrderEvent},
     order_pending::{Pending, SubmitKind},
-    order_runtime::handle_payload,
+    order_runtime::handle_one,
     protocol,
 };
 use anyhow::Result;
@@ -103,7 +103,7 @@ fn replay(payloads: &[Vec<u8>]) -> Result<Vec<OrderEvent>> {
     let (sender, receiver) = mpsc::channel();
     let mut pending = None;
     for payload in payloads {
-        handle_payload(payload.clone(), &account(), &mut pending, &sender)?;
+        handle_one(payload.clone(), &account(), &mut pending, &sender)?;
     }
     drop(sender);
     receiver.into_iter().collect()
@@ -192,7 +192,7 @@ fn recorded_order_flow_acks_cancels_and_fills_in_wire_order() {
                 reply,
             });
         }
-        handle_payload(payload, &account(), &mut pending, &events).unwrap();
+        handle_one(payload, &account(), &mut pending, &events).unwrap();
         if let Some(Ok(ack)) = current.as_ref().map(|receiver| receiver.try_recv()) {
             acks.push(ack.unwrap());
             current = None;

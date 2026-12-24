@@ -64,6 +64,34 @@ pub(super) enum Pending {
     },
 }
 
+impl Pending {
+    pub(super) fn request_key(&self) -> &str {
+        match self {
+            Self::Submit { request_key, .. }
+            | Self::Cancel { request_key, .. }
+            | Self::Modify { request_key, .. }
+            | Self::ExitPosition { request_key, .. }
+            | Self::Lookup { request_key, .. } => request_key,
+        }
+    }
+}
+
+pub(super) fn with_pending<R>(
+    pending: &mut Vec<Pending>,
+    request_key: Option<&str>,
+    apply: impl FnOnce(&mut Option<Pending>) -> R,
+) -> R {
+    let index = pending
+        .iter()
+        .position(|entry| Some(entry.request_key()) == request_key);
+    let mut slot = index.map(|index| pending.remove(index));
+    let result = apply(&mut slot);
+    if let (Some(index), Some(entry)) = (index, slot) {
+        pending.insert(index, entry);
+    }
+    result
+}
+
 pub(super) fn handle_response(
     payload: &[u8],
     template_id: i32,
