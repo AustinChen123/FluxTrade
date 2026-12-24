@@ -1,7 +1,8 @@
 import hashlib
-from unittest.mock import MagicMock, call
+from unittest.mock import MagicMock, call, patch
 
 import pytest
+from redis.exceptions import ConnectionError as RedisConnectionError
 
 from src.core.strategy_command_idempotency import (
     claim_strategy_command_operation,
@@ -9,6 +10,7 @@ from src.core.strategy_command_idempotency import (
     mark_kill_switch_operation_completed,
     mark_strategy_command_operation_completed,
 )
+from src.core.strategy_command_listener import build_strategy_command_listener
 
 
 def _expected_key(namespace: str) -> str:
@@ -177,3 +179,24 @@ def test_kill_switch_completion_write_preserves_exact_contract_and_failure_log()
         "Unable to persist kill switch idempotency marker; "
         "future retries will execute safely"
     )
+
+
+def test_command_listener_survives_a_redis_read_error() -> None:
+    running = [True]
+    pubsub = MagicMock()
+    pubsub.get_message.side_effect = [
+        RedisConnectionError("away"),
+        {"type": "message", "data": '{"command": "KILL_SWITCH"}'},
+    ]
+    submit = MagicMock(side_effect=lambda _: running.clear())
+    with patch("src.core.strategy_command_listener.time.sleep"):
+        thread = build_strategy_command_listener(
+            pubsub_factory=lambda: pubsub,
+            is_running=lambda: bool(running),
+            assert_leadership=lambda: None,
+            submit_command=submit,
+        )
+        thread.start()
+        thread.join(5)
+
+    submit.assert_called_once_with({"command": "KILL_SWITCH"})

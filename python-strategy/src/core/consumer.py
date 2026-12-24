@@ -60,8 +60,13 @@ end
 return {1, result}
 """
 RENEW_OWNERSHIP_LEASE = """
-if redis.call('GET', KEYS[1]) == ARGV[1] then
+local owner = redis.call('GET', KEYS[1])
+if owner == ARGV[1] then
     return redis.call('PEXPIRE', KEYS[1], ARGV[2])
+end
+if not owner then
+    redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2])
+    return 1
 end
 return 0
 """
@@ -232,14 +237,16 @@ class DataConsumer:
         if renewed != 1:
             self._ownership_lost.set()
 
+    def _fenced_eval(self, script: str, *args: Any) -> Any:
+        response: Any = self.redis_client.eval(script, *args)
+        if isinstance(response, (list, tuple)) and response and int(response[0]) != 1:
+            self._renew_ownership()
+            if not self._ownership_lost.is_set():
+                response = self.redis_client.eval(script, *args)
+        return response
+
     def _assert_ownership(self) -> None:
-        if not self._ownership_active:
-            return
-        owner = self.redis_client.get(self._ownership_key)
-        if isinstance(owner, bytes):
-            owner = owner.decode()
-        if self._ownership_lost.is_set() or owner != self._ownership_token:
-            self._ownership_lost.set()
+        if self._ownership_active and self._ownership_lost.is_set():
             raise MarketStreamOwnershipError(
                 "market stream consumer ownership was lost"
             )
@@ -249,8 +256,10 @@ class DataConsumer:
         while not self._ownership_heartbeat_stop.wait(interval):
             try:
                 self._renew_ownership()
-            except (ConnectionError, OSError, RedisError):
-                self._ownership_lost.set()
+            except (ConnectionError, OSError, RedisError) as error:
+                logger.warning("Market stream ownership renewal failed: %s", error)
+            if self._ownership_heartbeat_stop.is_set():
+                self._delete_own_lease()
             if self._ownership_lost.is_set():
                 return
 
@@ -270,6 +279,10 @@ class DataConsumer:
         heartbeat = self._ownership_heartbeat
         if heartbeat is not None and heartbeat is not threading.current_thread():
             heartbeat.join(timeout=1)
+        self._delete_own_lease()
+        self._ownership_active = False
+
+    def _delete_own_lease(self) -> None:
         try:
             self.redis_client.eval(
                 RELEASE_OWNERSHIP_LEASE,
@@ -279,7 +292,6 @@ class DataConsumer:
             )
         except (ConnectionError, OSError, RedisError):
             pass
-        self._ownership_active = False
 
     def _establish_ownership(self) -> None:
         while self.running and not self._stop_requested.is_set():
@@ -447,21 +459,18 @@ class DataConsumer:
         claimed: list[tuple[str, dict]] = []
         deleted_ids: list[str] = []
         while True:
-            response = cast(
-                Any,
-                self.redis_client.eval(
-                    XAUTOCLAIM_WITH_QUARANTINE,
-                    3,
-                    stream_key,
-                    self._quarantine_key,
-                    self._ownership_key,
-                    self._ownership_token,
-                    self.group_name,
-                    self.consumer_name,
-                    self.pending_claim_idle_ms,
-                    cursor,
-                    1,
-                ),
+            response = self._fenced_eval(
+                XAUTOCLAIM_WITH_QUARANTINE,
+                3,
+                stream_key,
+                self._quarantine_key,
+                self._ownership_key,
+                self._ownership_token,
+                self.group_name,
+                self.consumer_name,
+                self.pending_claim_idle_ms,
+                cursor,
+                1,
             )
             if not isinstance(response, (list, tuple)) or not response:
                 raise MarketStreamPendingError(
@@ -515,7 +524,7 @@ class DataConsumer:
         *,
         allow_already_absent: bool = False,
     ) -> None:
-        response = self.redis_client.eval(
+        response = self._fenced_eval(
             FENCED_XACK,
             1,
             self._ownership_key,
@@ -702,18 +711,15 @@ class DataConsumer:
         self,
         stream_key: str,
     ) -> list[tuple[str, list[tuple[str, dict]]]]:
-        raw = cast(
-            Any,
-            self.redis_client.eval(
-                FENCED_XREADGROUP,
-                2,
-                self._ownership_key,
-                stream_key,
-                self._ownership_token,
-                self.group_name,
-                self.consumer_name,
-                1,
-            ),
+        raw = self._fenced_eval(
+            FENCED_XREADGROUP,
+            2,
+            self._ownership_key,
+            stream_key,
+            self._ownership_token,
+            self.group_name,
+            self.consumer_name,
+            1,
         )
         if not isinstance(raw, (list, tuple)) or not raw:
             raise MarketStreamPendingError(
@@ -918,18 +924,15 @@ class DataConsumer:
         self.assert_no_unresolved_deliveries()
         self._ensure_no_quarantined_delivery()
         streams = sorted(self._registered_streams | self._initialized_channels)
-        result = cast(
-            Any,
-            self.redis_client.eval(
-                FENCED_EPHEMERAL_GROUP_CLEANUP,
-                3 + len(streams),
-                self._ownership_key,
-                self._stream_registry_key,
-                self._quarantine_key,
-                *streams,
-                self._ownership_token,
-                self.group_name,
-            ),
+        result = self._fenced_eval(
+            FENCED_EPHEMERAL_GROUP_CLEANUP,
+            3 + len(streams),
+            self._ownership_key,
+            self._stream_registry_key,
+            self._quarantine_key,
+            *streams,
+            self._ownership_token,
+            self.group_name,
         )
         if not isinstance(result, (list, tuple)) or not result:
             raise MarketStreamPendingError(

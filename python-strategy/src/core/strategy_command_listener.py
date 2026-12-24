@@ -3,8 +3,11 @@
 import json
 import logging
 import threading
+import time
 from collections.abc import Callable
 from typing import Any
+
+from redis.exceptions import RedisError
 
 logger = logging.getLogger(__name__)
 
@@ -27,7 +30,12 @@ def build_strategy_command_listener(
                 "📡 Command Listener Started. Subscribed to 'cmd:strategy:control'"
             )
             while is_running():
-                message = pubsub.get_message(timeout=1.0)
+                try:
+                    message = pubsub.get_message(timeout=1.0)
+                except RedisError as error:
+                    event_logger.warning("Command listener read failed: %s", error)
+                    time.sleep(1)
+                    continue
                 if message is None or message["type"] != "message":
                     continue
                 try:

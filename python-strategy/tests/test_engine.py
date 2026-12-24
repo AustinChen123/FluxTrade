@@ -14,6 +14,7 @@ Covers:
 from contextlib import nullcontext
 from dataclasses import replace
 from decimal import Decimal
+import hashlib
 import inspect
 import json
 import logging
@@ -26,7 +27,9 @@ from typing import Any, cast
 from unittest.mock import MagicMock, call, patch, sentinel
 
 import pytest
+from redis.exceptions import ConnectionError as RedisConnectionError
 
+from src.core.consumer import DataConsumer
 from src.core.models import (
     Candlestick,
     OrderSide,
@@ -11746,3 +11749,225 @@ def test_reconnect_stream_restart_failure_stays_gated_then_retries(engine):
     assert reconnect.pending_generation is None
     assert reconnect.last_generation == 1
     assert engine.execution_engine.reconcile_owned_orders.call_count == 2
+
+
+def _kill_command(key: str = "kill-1") -> dict[str, object]:
+    return {
+        "command": "KILL_SWITCH",
+        "params": {"actor": "operator", "idempotency_key": key},
+    }
+
+
+def _completed_key(engine, key: str = "kill-1") -> str:
+    digest = hashlib.sha256(f"operator\0{key}".encode()).hexdigest()
+    return engine.runtime_environment.key(f"ops:kill-switch:idempotency:{digest}")
+
+
+def test_kill_receipt_stops_entries_while_round_db_and_entry_are_blocked(
+    engine, signal_factory
+):
+    release, round_held, entry_sent = (
+        threading.Event(),
+        threading.Event(),
+        threading.Event(),
+    )
+    adapter = engine.execution_engine.adapter
+    place_order = adapter.place_order
+
+    def blocked_send(*args, **kwargs):
+        entry_sent.set()
+        release.wait()
+        return place_order(*args, **kwargs)
+
+    def blocked_io(*_args, **_kwargs):
+        release.wait()
+
+    def periodic_round():
+        round_held.set()
+        release.wait()
+
+    adapter.place_order = MagicMock(side_effect=blocked_send)
+    engine.redis_client.get.side_effect = blocked_io
+    engine.redis_client.set.side_effect = blocked_io
+    engine.ops_safety.persist_kill_switch_state = MagicMock(side_effect=blocked_io)
+    engine._run_ops_kill_switch = MagicMock(return_value=_kill_switch_result())
+    workers = [
+        threading.Thread(
+            target=engine._run_runtime_recovery_exclusive,
+            args=(periodic_round,),
+            daemon=True,
+        ),
+        threading.Thread(
+            target=engine.execution_engine.execute_signal,
+            args=(signal_factory(),),
+            daemon=True,
+        ),
+    ]
+    for worker in workers:
+        worker.start()
+    try:
+        assert round_held.wait(5) and entry_sent.wait(5)
+
+        receipt = threading.Thread(
+            target=engine._receive_command, args=(_kill_command(),), daemon=True
+        )
+        receipt.start()
+        receipt.join(5)
+
+        assert not receipt.is_alive()
+        assert all(worker.is_alive() for worker in workers)
+        assert engine._runtime_signal_allowed(signal_factory()) is False
+        assert engine.execution_engine.execute_signal(signal_factory()) is None
+        assert adapter.place_order.call_count == 1
+        engine._run_ops_kill_switch.assert_not_called()
+    finally:
+        release.set()
+        for worker in workers:
+            worker.join(5)
+        engine.executor.shutdown(wait=True)
+    engine._run_ops_kill_switch.assert_called_once()
+
+
+def test_clear_after_kill_receipt_reopens_entries(engine, signal_factory):
+    engine.executor.submit = MagicMock()
+    engine.ops_safety.persist_kill_switch_state = MagicMock()
+    engine.ops_safety._positions = MagicMock(return_value=([], None))
+    engine.ops_safety._open_orders = MagicMock(return_value=[])
+    engine._receive_command(_kill_command())
+    assert engine._runtime_signal_allowed(signal_factory()) is False
+    adapter = engine.execution_engine.adapter
+    adapter.place_order = MagicMock(wraps=adapter.place_order)
+    engine.execution_engine._load_strategy_position = MagicMock(
+        return_value=Position(
+            strategy_id="test_strategy",
+            product_id="BINANCE:BTCUSDT-PERP",
+            side=PositionSide.LONG,
+            quantity=Decimal("0.1"),
+            entry_price=Decimal("42000"),
+            unrealized_pnl=Decimal("0"),
+        )
+    )
+    engine.execution_engine.execute_signal(
+        signal_factory(signal_type=SignalType.EXIT_LONG)
+    )
+    adapter.place_order.assert_called_once()
+    adapter.place_order.reset_mock()
+
+    engine._handle_command({"command": "CLEAR_KILL_SWITCH", "params": {}})
+
+    assert engine._runtime_signal_allowed(signal_factory()) is True
+    assert engine.execution_engine.execute_signal(signal_factory()) is not None
+    adapter.place_order.assert_called_once()
+
+
+@pytest.mark.parametrize("marker_type", [str, bytes])
+def test_completed_kill_loaded_at_start_sends_nothing(
+    engine, signal_factory, marker_type
+):
+    marker = _completed_key(engine)
+    engine.redis_client.scan_iter.return_value = [
+        marker.encode() if marker_type is bytes else marker
+    ]
+    engine.redis_client.get.side_effect = RuntimeError("redis away")
+    with patch("src.core.engine.build_strategy_command_listener"):
+        engine._start_command_listener()
+    engine.ops_safety.persist_kill_switch_state = MagicMock()
+    engine._run_ops_kill_switch = MagicMock()
+    engine.executor.submit = lambda call_, data: call_(data)
+
+    engine._receive_command(_kill_command())
+
+    assert engine._runtime_signal_allowed(signal_factory()) is True
+    engine._run_ops_kill_switch.assert_not_called()
+    engine.ops_safety.persist_kill_switch_state.assert_not_called()
+    engine.redis_client.scan_iter.assert_called_once_with(
+        match=engine.runtime_environment.key("ops:kill-switch:idempotency:*")
+    )
+
+    engine.executor.submit = MagicMock()
+    other_actor = _kill_command()
+    other_actor["params"] = {"actor": "other", "idempotency_key": "kill-1"}
+    engine._receive_command(other_actor)
+    assert engine._runtime_signal_allowed(signal_factory()) is False
+
+
+def test_kill_from_the_listener_stops_entries_before_any_worker_runs(
+    engine, signal_factory
+):
+    message = {"type": "message", "data": json.dumps(_kill_command())}
+
+    def one_message(**_kwargs):
+        engine.running = False
+        return message
+
+    engine.redis_client.pubsub.return_value.get_message.side_effect = one_message
+    engine.executor.submit = MagicMock()
+    engine.running = True
+
+    engine._start_command_listener()
+    engine.command_thread.join(5)
+
+    assert engine._runtime_signal_allowed(signal_factory()) is False
+
+
+def test_kill_completed_in_this_process_does_not_stop_entries_again(
+    engine, signal_factory
+):
+    engine._mark_kill_switch_operation_completed(
+        actor="operator", idempotency_key="kill-1"
+    )
+    engine.executor.submit = MagicMock()
+
+    engine._receive_command(_kill_command())
+
+    assert engine._runtime_signal_allowed(signal_factory()) is True
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        _kill_command("other"),
+        {"command": "KILL_SWITCH"},
+        {"cmd": "kill_switch", "params": "malformed"},
+    ],
+)
+def test_kill_with_unknown_id_or_failed_load_stops_entries(
+    engine, signal_factory, command
+):
+    engine.redis_client.scan_iter.side_effect = RuntimeError("redis away")
+    with patch("src.core.engine.build_strategy_command_listener"):
+        engine._start_command_listener()
+    engine.executor.submit = MagicMock()
+
+    engine._receive_command(command)
+
+    assert engine._runtime_signal_allowed(signal_factory()) is False
+
+
+def test_redis_away_keeps_leadership_entries_and_closes(
+    engine_factory, signal_factory
+):
+    redis_client = MagicMock()
+    with patch("src.core.consumer.create_redis_client", return_value=redis_client):
+        consumer = DataConsumer(channels=[], on_message_callback=MagicMock())
+    consumer._ownership_active = True
+    engine = engine_factory(leadership_guard=consumer.assert_service_ownership)
+    redis_client.get.side_effect = RedisConnectionError("away")
+    adapter = engine.execution_engine.adapter
+    adapter.place_order = MagicMock(wraps=adapter.place_order)
+
+    assert engine.execution_engine.execute_signal(signal_factory()) is not None
+    engine.execution_engine._load_strategy_position = MagicMock(
+        return_value=Position(
+            strategy_id="test_strategy",            product_id="BINANCE:BTCUSDT-PERP",
+            side=PositionSide.LONG,
+            quantity=Decimal("0.1"),
+            entry_price=Decimal("42000"),
+            unrealized_pnl=Decimal("0"),
+        )
+    )
+    engine.execution_engine.execute_signal(
+        signal_factory(signal_type=SignalType.EXIT_LONG)
+    )
+
+    assert adapter.place_order.call_count == 2

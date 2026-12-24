@@ -76,6 +76,41 @@ def mark_strategy_command_operation_completed(
         )
 
 
+def kill_switch_operation_key(
+    *,
+    key_builder: Callable[[str], str],
+    actor: str,
+    idempotency_key: str,
+) -> str:
+    return _operation_key(
+        key_builder=key_builder,
+        namespace="ops:kill-switch:idempotency",
+        actor=actor,
+        idempotency_key=idempotency_key,
+    )
+
+
+def load_completed_kill_switch_operations(
+    *,
+    redis_client: Any,
+    key_builder: Callable[[str], str],
+    event_logger: logging.Logger,
+) -> frozenset[str]:
+    try:
+        return frozenset(
+            key.decode() if isinstance(key, bytes) else key
+            for key in redis_client.scan_iter(
+                match=key_builder("ops:kill-switch:idempotency:*")
+            )
+        )
+    except Exception:
+        event_logger.exception(
+            "Unable to load completed kill switch markers; "
+            "treating them as not completed"
+        )
+        return frozenset()
+
+
 def kill_switch_operation_completed(
     *,
     redis_client: Any,
@@ -84,9 +119,8 @@ def kill_switch_operation_completed(
     idempotency_key: str,
     event_logger: logging.Logger,
 ) -> bool:
-    key = _operation_key(
+    key = kill_switch_operation_key(
         key_builder=key_builder,
-        namespace="ops:kill-switch:idempotency",
         actor=actor,
         idempotency_key=idempotency_key,
     )
@@ -108,9 +142,8 @@ def mark_kill_switch_operation_completed(
     idempotency_key: str,
     event_logger: logging.Logger,
 ) -> None:
-    key = _operation_key(
+    key = kill_switch_operation_key(
         key_builder=key_builder,
-        namespace="ops:kill-switch:idempotency",
         actor=actor,
         idempotency_key=idempotency_key,
     )

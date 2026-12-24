@@ -89,6 +89,8 @@ from src.core.strategy_command_listener import build_strategy_command_listener
 from src.core.strategy_command_idempotency import (
     claim_strategy_command_operation,
     kill_switch_operation_completed,
+    kill_switch_operation_key,
+    load_completed_kill_switch_operations,
     mark_kill_switch_operation_completed,
     mark_strategy_command_operation_completed,
 )
@@ -695,6 +697,7 @@ class StrategyEngine:
         self._health_monitor.redis_client = self.redis_client
         self.running = True
         self._kill_switch_halted = False
+        self._completed_kill_switches: frozenset[str] = frozenset()
         self.heartbeat_thread = None
         self.command_thread = None
         self.runtime_reconcile_thread = None
@@ -1083,17 +1086,38 @@ class StrategyEngine:
 
     def _start_command_listener(self):
         """Start the Redis strategy-control listener."""
+        self._completed_kill_switches |= load_completed_kill_switch_operations(
+            redis_client=self.redis_client,
+            key_builder=self.runtime_environment.key,
+            event_logger=logger,
+        )
         self.command_thread = build_strategy_command_listener(
             pubsub_factory=lambda: self.redis_client.pubsub(),
             is_running=lambda: self.running,
             assert_leadership=lambda: self._assert_runtime_leadership(),
-            submit_command=lambda data: self.executor.submit(
-                self._handle_command,
-                data,
-            ),
+            submit_command=self._receive_command,
             event_logger=logger,
         )
         self.command_thread.start()
+
+    def _receive_command(self, data: dict[str, object]) -> None:
+        command = str(data.get("command") or data.get("cmd") or "").upper()
+        if command == "KILL_SWITCH" and not self._is_completed_kill(data.get("params")):
+            self._halt_for_kill_switch()
+        self.executor.submit(self._handle_command, data)
+
+    def _is_completed_kill(self, params: object) -> bool:
+        if not isinstance(params, dict):
+            return False
+        idempotency_key = params.get("idempotency_key")
+        return isinstance(idempotency_key, str) and (
+            kill_switch_operation_key(
+                key_builder=self.runtime_environment.key,
+                actor=str(params.get("actor", "operator")),
+                idempotency_key=idempotency_key,
+            )
+            in self._completed_kill_switches
+        )
 
     def _handle_command(self, data: object):
         """Route one command through the venue-neutral dispatch owner."""
@@ -1133,6 +1157,10 @@ class StrategyEngine:
         actor: str,
         idempotency_key: str,
     ) -> bool:
+        if self._is_completed_kill(
+            {"actor": actor, "idempotency_key": idempotency_key}
+        ):
+            return True
         return kill_switch_operation_completed(
             redis_client=self.redis_client,
             key_builder=self.runtime_environment.key,
@@ -1147,6 +1175,13 @@ class StrategyEngine:
         actor: str,
         idempotency_key: str,
     ) -> None:
+        self._completed_kill_switches |= {
+            kill_switch_operation_key(
+                key_builder=self.runtime_environment.key,
+                actor=actor,
+                idempotency_key=idempotency_key,
+            )
+        }
         mark_kill_switch_operation_completed(
             redis_client=self.redis_client,
             key_builder=self.runtime_environment.key,

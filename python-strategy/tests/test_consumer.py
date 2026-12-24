@@ -11,6 +11,9 @@ Covers:
 
 import json
 import logging
+import threading
+import time
+from collections.abc import Callable
 from decimal import Decimal
 from io import StringIO
 from unittest.mock import MagicMock, call, patch
@@ -1632,3 +1635,157 @@ class TestCallbackFailureDiagnostics:
         consumer._record_callback_failure(
             "market_delivery", "_consume_loop", RuntimeError("callback failed")
         )
+
+
+class _LeaseStore:
+    def __init__(self):
+        self.owner = None
+        self.away = False
+        self.failures = 0
+        self.lease_ms = None
+        self.after_renew: Callable[[], object] = lambda: None
+        self.read_rejected = threading.Event()
+        self._lock = threading.Lock()
+
+    def _online(self):
+        if self.away:
+            self.failures += 1
+            raise RedisConnectionError("away")
+
+    def set(self, _key, value, *, nx, px):
+        self._online()
+        if self.owner is not None:
+            return None
+        self.owner = value
+        return True
+
+    def eval(self, script, _numkeys, *args):
+        self._online()
+        if script == RENEW_OWNERSHIP_LEASE:
+            with self._lock:
+                if self.owner is None and "'SET'" in script:
+                    self.owner, self.lease_ms = args[1], args[2]
+                renewed = 1 if self.owner == args[1] else 0
+            self.after_renew()
+            return renewed
+        if script == RELEASE_OWNERSHIP_LEASE:
+            if self.owner == args[1]:
+                self.owner = None
+            return 1
+        if script == FENCED_XREADGROUP:
+            if self.owner == args[2]:
+                return [1]
+            self.read_rejected.set()
+            return [0]
+        if script == FENCED_XACK:
+            return [1, 1] if self.owner == args[1] else [0]
+        raise AssertionError("unexpected Lua script")
+
+
+def _leased_consumer(lease_ms):
+    store = _LeaseStore()
+    with patch("src.core.consumer.create_redis_client", return_value=store):
+        consumer = DataConsumer(
+            channels=[], on_message_callback=MagicMock(), ownership_lease_ms=lease_ms
+        )
+    consumer._acquire_ownership()
+    return consumer, store
+
+
+def _until(condition):
+    deadline = time.monotonic() + 5
+    while not condition():
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+
+
+def test_redis_outage_past_lease_expiry_takes_the_lease_again():
+    consumer, store = _leased_consumer(150)
+    consumer._start_ownership_heartbeat()
+    try:
+        store.away, store.owner = True, None
+        _until(lambda: store.failures >= 3)
+        consumer._assert_ownership()
+        store.away = False
+        _until(lambda: store.owner == consumer._ownership_token)
+        consumer._assert_ownership()
+    finally:
+        consumer._ownership_heartbeat_stop.set()
+
+
+def test_rival_token_is_lost_leadership():
+    consumer, store = _leased_consumer(150)
+    consumer._start_ownership_heartbeat()
+    store.owner = "rival"
+
+    _until(consumer._ownership_lost.is_set)
+
+    with pytest.raises(MarketStreamOwnershipError):
+        consumer._assert_ownership()
+    assert store.owner == "rival"
+
+
+@pytest.mark.parametrize(
+    "fenced",
+    [
+        lambda consumer: consumer._read_next_owned_message("stream"),
+        lambda consumer: consumer._ack_message("stream", "1-0"),
+    ],
+    ids=["read", "ack"],
+)
+def test_fenced_call_on_expired_lease_takes_it_again(fenced):
+    consumer, store = _leased_consumer(10_000)
+    store.owner = None
+
+    fenced(consumer)
+
+    assert store.owner == consumer._ownership_token
+    assert store.lease_ms == 10_000
+    store.owner = "rival"
+    with pytest.raises(MarketStreamOwnershipError):
+        fenced(consumer)
+    assert store.owner == "rival"
+
+
+def test_two_renewals_of_an_expired_lease_never_read_our_token_as_a_rival():
+    consumer, store = _leased_consumer(10_000)
+    store.owner = None
+    both_answered = threading.Barrier(2, timeout=5)
+    store.after_renew = both_answered.wait
+    reader = threading.Thread(
+        target=consumer._read_next_owned_message, args=("stream",)
+    )
+    heartbeat = threading.Thread(target=consumer._renew_ownership)
+
+    reader.start()
+    assert store.read_rejected.wait(5)
+    heartbeat.start()
+    reader.join(10)
+    heartbeat.join(10)
+
+    assert not consumer._ownership_lost.is_set()
+    assert store.owner == consumer._ownership_token
+
+
+def test_heartbeat_outliving_the_release_does_not_keep_the_lease():
+    consumer, store = _leased_consumer(150)
+    renewing, released = threading.Event(), threading.Event()
+    renew = store.eval
+
+    def late_renewal(script, *args):
+        if script == RENEW_OWNERSHIP_LEASE:
+            renewing.set()
+            assert released.wait(10)
+        return renew(script, *args)
+
+    with patch.object(store, "eval", late_renewal):
+        consumer._start_ownership_heartbeat()
+        assert renewing.wait(5)
+        consumer._release_ownership()
+        assert store.owner is None
+        released.set()
+        heartbeat = consumer._ownership_heartbeat
+        assert heartbeat is not None
+        heartbeat.join(5)
+
+    assert store.owner is None
