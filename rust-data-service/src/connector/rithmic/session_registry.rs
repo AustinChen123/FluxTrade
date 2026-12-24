@@ -137,6 +137,7 @@ pub(crate) struct Reservation {
     registry: Registry,
     id: String,
     key: SessionKey,
+    hourly_cap: Option<usize>,
     sent: bool,
     logged_out: bool,
     ended: bool,
@@ -217,6 +218,14 @@ impl Registry {
     }
 
     pub(crate) fn reserve(&self, key: &SessionKey) -> Result<Reservation, Refusal> {
+        self.reserve_capped(key, None)
+    }
+
+    pub(crate) fn reserve_capped(
+        &self,
+        key: &SessionKey,
+        hourly_cap: Option<usize>,
+    ) -> Result<Reservation, Refusal> {
         let cap = plant_cap(&key.plant).ok_or_else(|| {
             Refusal::RegistryUnavailable(format!("unknown Rithmic plant {:?}", key.plant))
         })?;
@@ -261,7 +270,7 @@ impl Registry {
             if live + residual + 1 > cap {
                 return Err(Refusal::PlantCapReached { live, residual });
             }
-            check_quota(state, key, now_ms)?;
+            check_quota(state, key, hourly_cap, now_ms)?;
             state.entries.push(Entry {
                 id: id.clone(),
                 user: key.user.clone(),
@@ -281,6 +290,7 @@ impl Registry {
             registry: self.clone(),
             id,
             key: key.clone(),
+            hourly_cap,
             sent: false,
             logged_out: false,
             ended: false,
@@ -329,7 +339,7 @@ impl Reservation {
     pub(crate) fn mark_login_sent(&mut self) -> Result<(), Refusal> {
         self.registry.with_state(|state, now_ms| {
             check_latch(&self.registry.0.dir, &self.key.user, &self.key.system)?;
-            check_quota(state, &self.key, now_ms)?;
+            check_quota(state, &self.key, self.hourly_cap, now_ms)?;
             let entry = state
                 .entries
                 .iter_mut()
@@ -588,7 +598,12 @@ fn write_latch(path: &Path, record: &str) -> std::io::Result<()> {
         .map_or(Ok(()), |dir| File::open(dir)?.sync_all())
 }
 
-fn check_quota(state: &mut State, key: &SessionKey, now_ms: i64) -> Result<(), Refusal> {
+fn check_quota(
+    state: &mut State,
+    key: &SessionKey,
+    hourly_cap: Option<usize>,
+    now_ms: i64,
+) -> Result<(), Refusal> {
     state
         .logins
         .retain(|login| now_ms.saturating_sub(login.sent_ms) < QUOTA_WINDOW_MS);
@@ -599,7 +614,10 @@ fn check_quota(state: &mut State, key: &SessionKey, now_ms: i64) -> Result<(), R
             login.user == key.user && login.system == key.system && login.plant == key.plant
         })
         .count();
-    if hourly_quota(&key.plant).is_some_and(|quota| used >= quota) {
+    if hourly_quota(&key.plant)
+        .or(hourly_cap)
+        .is_some_and(|quota| used >= quota)
+    {
         return Err(Refusal::LoginQuotaExhausted);
     }
     Ok(())
@@ -2546,6 +2564,21 @@ mod tests {
         }
         let mut first = registry.reserve(&key_for("p", "history")).unwrap();
         let mut second = other.reserve(&key_for("q", "history")).unwrap();
+        assert_eq!(first.mark_login_sent(), Ok(()));
+        assert_eq!(second.mark_login_sent(), Err(Refusal::LoginQuotaExhausted));
+    }
+
+    #[test]
+    fn a_caller_cap_is_checked_again_at_the_send() {
+        let (_temp, registry, clock) = fixture();
+        let other = open_at(registry.0.dir.clone(), &clock);
+        for _ in 0..7 {
+            confirmed_login(&registry, &key_for("p", "pnl"));
+        }
+        let mut first = registry
+            .reserve_capped(&key_for("p", "pnl"), Some(8))
+            .unwrap();
+        let mut second = other.reserve_capped(&key_for("q", "pnl"), Some(8)).unwrap();
         assert_eq!(first.mark_login_sent(), Ok(()));
         assert_eq!(second.mark_login_sent(), Err(Refusal::LoginQuotaExhausted));
     }

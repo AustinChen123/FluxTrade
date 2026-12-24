@@ -244,13 +244,13 @@ impl<T> FlattenTimeout<T> for std::result::Result<Result<T>, tokio::time::error:
 }
 
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
-const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(30);
 const HISTORY_TIMEOUT: Duration = Duration::from_secs(120);
 const LOGIN_INFO_KEY: &str = "fluxtrade-ledger-login";
 const ACCOUNT_LIST_KEY: &str = "fluxtrade-ledger-accounts";
 const ORDER_SNAPSHOT_KEY: &str = "fluxtrade-ledger-orders";
 const FILL_HISTORY_KEY: &str = "fluxtrade-ledger-fills";
-const PNL_SNAPSHOT_KEY: &str = "fluxtrade-ledger-pnl";
+pub(crate) const PNL_SNAPSHOT_KEY: &str = "fluxtrade-ledger-pnl";
 const FILL_HISTORY_LIMIT: usize = 10_000;
 const ORDER_SNAPSHOT_MAX_ATTEMPTS: usize = 3;
 
@@ -874,7 +874,7 @@ fn accept_order_event(
     }
 }
 
-fn accept_pnl_event(
+pub(crate) fn accept_pnl_event(
     positions: &mut Vec<InstrumentPositionSnapshot>,
     instruments: &mut HashSet<(String, String)>,
     account_summary: &mut Option<AccountSummarySnapshot>,

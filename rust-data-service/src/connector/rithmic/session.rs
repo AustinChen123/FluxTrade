@@ -161,6 +161,7 @@ pub(crate) struct LoginParameters {
     plant: Plant,
     session_registry: Option<(PathBuf, String)>,
     aggregated_quotes: Option<bool>,
+    hourly_login_cap: Option<usize>,
 }
 
 impl LoginParameters {
@@ -172,6 +173,15 @@ impl LoginParameters {
     pub(crate) fn with_full_quotes(mut self) -> Self {
         self.aggregated_quotes = Some(false);
         self
+    }
+
+    pub(crate) fn with_hourly_login_cap(mut self, cap: usize) -> Self {
+        self.hourly_login_cap = Some(cap);
+        self
+    }
+
+    pub(crate) fn hourly_login_cap(&self) -> Option<usize> {
+        self.hourly_login_cap
     }
 
     pub(crate) fn user(&self) -> &str {
@@ -224,6 +234,7 @@ impl LoginParameters {
             plant,
             session_registry: None,
             aggregated_quotes: None,
+            hourly_login_cap: None,
         })
     }
 }

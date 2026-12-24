@@ -53,6 +53,8 @@ mod order_pending;
 
 mod order_session;
 
+pub(crate) mod pnl_runtime;
+
 #[allow(dead_code)]
 pub(crate) mod order_runtime;
 

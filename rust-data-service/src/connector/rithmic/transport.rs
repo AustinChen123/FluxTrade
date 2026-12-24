@@ -461,7 +461,7 @@ impl PayloadFailureKind {
             plant: "ticker".into(),
             profile: "p".into(),
         };
-        match session_reservation_target(Some((dir, key))) {
+        match session_reservation_target(Some((dir, key)), None) {
             Ok(_) => panic!("a latched ID must be refused"),
             Err(error) => error,
         }
@@ -1195,11 +1195,12 @@ pub(super) async fn connect_with_maintenance_guard_and_capture(
             },
         )
     });
+    let hourly_login_cap = login.hourly_login_cap();
     let mut session = RithmicSession::new(login);
 
     ensure_provider_io_allowed(maintenance_active.as_ref())
         .map_err(|error| mark_connect_phase(error, ConnectPhase::DiscoveryWebsocket))?;
-    let mut session_reservation = session_reservation_target(reservation_target)?;
+    let mut session_reservation = session_reservation_target(reservation_target, hourly_login_cap)?;
     ensure_provider_io_allowed(maintenance_active.as_ref())
         .map_err(|error| mark_connect_phase(error, ConnectPhase::DiscoveryWebsocket))?;
     let (mut discovery, _) = match timeout(response_timeout, connect_async(url)).await {
@@ -1330,6 +1331,7 @@ pub(super) async fn connect_with_maintenance_guard_and_capture(
 
 fn session_reservation_target(
     target: Option<(PathBuf, super::session_registry::SessionKey)>,
+    hourly_login_cap: Option<usize>,
 ) -> Result<super::session_registry::Reservation> {
     use super::session_registry::{Refusal, Registry};
 
@@ -1347,12 +1349,14 @@ fn session_reservation_target(
             ConnectPhase::DiscoveryWebsocket,
         )
     })?;
-    registry.reserve(&key).map_err(|refusal| {
-        mark_connect_phase(
-            anyhow::Error::new(refusal),
-            ConnectPhase::DiscoveryWebsocket,
-        )
-    })
+    registry
+        .reserve_capped(&key, hourly_login_cap)
+        .map_err(|refusal| {
+            mark_connect_phase(
+                anyhow::Error::new(refusal),
+                ConnectPhase::DiscoveryWebsocket,
+            )
+        })
 }
 
 fn ensure_provider_io_allowed<N>(maintenance_active: &N) -> Result<()>
