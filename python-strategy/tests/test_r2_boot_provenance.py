@@ -1030,6 +1030,25 @@ def test_new_lock_raises_p0(engine_factory, caplog, round_, cause, message):
 
 
 @pytest.mark.parametrize("round_", ["startup_check", "startup_resume"])
+def test_healthy_reread_is_quiet_and_closes_its_client(engine_factory, caplog, round_):
+    engine, _, cache = _runtime(
+        engine_factory, "OK", marker="CLEAN" if round_ == "startup_check" else "UNCLEAN"
+    )
+    reread_client = MagicMock()
+    reread_client.get.side_effect = cache.get
+    factory = engine._boot_state_service._startup_redis_factory
+    _at_reread(engine, round_, lambda: setattr(factory, "return_value", reread_client))
+    with caplog.at_level(logging.INFO):
+        engine.startup()
+    assert not engine._kill_switch_halted
+    assert [
+        r.getMessage() for r in caplog.records if r.levelno == logging.CRITICAL
+    ] == []
+    reread_client.get.assert_called_once_with(engine._system_state_key)
+    reread_client.close.assert_called_once_with()
+
+
+@pytest.mark.parametrize("round_", ["startup_check", "startup_resume"])
 def test_silent_redis_reread_is_bounded(engine_factory, round_):
     engine, _, _ = _runtime(
         engine_factory, "OK", marker="CLEAN" if round_ == "startup_check" else "UNCLEAN"

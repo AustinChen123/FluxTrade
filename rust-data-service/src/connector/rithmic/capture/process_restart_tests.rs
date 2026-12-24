@@ -58,18 +58,7 @@ fn fresh_os_process_restart_keeps_committed_capture_records_once() {
                     process_capture().health_counts().4,
                     "writer failure was not observed"
                 );
-                while !*process_capture()
-                    .counters
-                    .admission_closed
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                {
-                    assert!(
-                        std::time::Instant::now() < deadline,
-                        "writer did not close admission"
-                    );
-                    std::thread::yield_now();
-                }
+                owner.release_and_join();
                 before_action(
                     process_capture(),
                     Direction::Outbound,

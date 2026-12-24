@@ -38,6 +38,8 @@ pub(crate) struct Contracts {
     pub gc: String,
     #[arg(long)]
     pub mgc: String,
+    #[arg(long)]
+    pub mnq_depth: bool,
 }
 
 impl Contracts {
@@ -72,6 +74,23 @@ fn startup_payloads(contracts: &Contracts) -> Result<Vec<Vec<u8>>> {
             })?);
         }
     }
+    if contracts.mnq_depth {
+        payloads.push(codec::encode(&protocol::RequestDepthByOrderUpdates {
+            template_id: 117,
+            user_msg: vec![contracts.mnq.clone()],
+            request: Some(protocol::request_depth_by_order_updates::Request::Subscribe as i32),
+            symbol: Some(contracts.mnq.clone()),
+            exchange: Some("CME".into()),
+            depth_price: None,
+        })?);
+        payloads.push(codec::encode(&protocol::RequestDepthByOrderSnapshot {
+            template_id: 115,
+            user_msg: vec![contracts.mnq.clone()],
+            symbol: Some(contracts.mnq.clone()),
+            exchange: Some("CME".into()),
+            depth_price: None,
+        })?);
+    }
     Ok(payloads)
 }
 
@@ -79,6 +98,31 @@ fn concern(payload: &[u8], contracts: &Contracts) -> Result<Option<String>> {
     let template = codec::template_id(payload)?;
     let root = match template {
         150 | 151 => return Ok(None),
+        160 | 161 if contracts.mnq_depth => return Ok(None),
+        116 if contracts.mnq_depth => {
+            let response: protocol::ResponseDepthByOrderSnapshot = codec::decode(payload)?;
+            if !response.rp_code.is_empty() {
+                session::ensure_success(&response.rp_code).with_context(|| {
+                    format!(
+                        "Rithmic depth snapshot {} denied: {:?}",
+                        response.user_msg.join(","),
+                        response.rp_code
+                    )
+                })?;
+            }
+            return Ok(None);
+        }
+        118 if contracts.mnq_depth => {
+            let response: protocol::ResponseDepthByOrderUpdates = codec::decode(payload)?;
+            session::ensure_success(&response.rp_code).with_context(|| {
+                format!(
+                    "Rithmic depth subscription {} denied: {:?}",
+                    response.user_msg.join(","),
+                    response.rp_code
+                )
+            })?;
+            return Ok(None);
+        }
         101 => {
             let response: protocol::ResponseMarketDataUpdate = codec::decode(payload)?;
             session::ensure_success(&response.rp_code).with_context(|| {
@@ -205,6 +249,12 @@ where
                                     "bit": bit as i32,
                                 }))?;
                             }
+                        }
+                        if contracts.mnq_depth {
+                            lake.event(&json!({
+                                "event": "subscribe_depth",
+                                "symbol": contracts.mnq,
+                            }))?;
                         }
                     }
                     ConnectionPreparation::Retry => down()?,
@@ -978,6 +1028,7 @@ mod tests {
             mes: "MESH7".into(),
             gc: "GCG7".into(),
             mgc: "MGCG7".into(),
+            mnq_depth: false,
         }
     }
 
@@ -1016,6 +1067,142 @@ mod tests {
             rp_code: vec![code.into()],
         })
         .unwrap()
+    }
+
+    fn depth_frame(template_id: i32, user_msg: &str, rp_code: &[&str]) -> Vec<u8> {
+        codec::encode(&protocol::ResponseDepthByOrderUpdates {
+            template_id,
+            user_msg: vec![user_msg.into()],
+            rp_code: rp_code.iter().map(|code| code.to_string()).collect(),
+        })
+        .unwrap()
+    }
+
+    async fn receive_depth_requests(socket: &mut Socket) {
+        let updates: protocol::RequestDepthByOrderUpdates =
+            codec::decode(&receive(socket).await).unwrap();
+        assert_eq!(
+            (updates.template_id, updates.request, updates.depth_price),
+            (117, Some(1), None)
+        );
+        assert_eq!(updates.symbol.as_deref(), Some("MNQH7"));
+        assert_eq!(updates.exchange.as_deref(), Some("CME"));
+        let snapshot: protocol::RequestDepthByOrderSnapshot =
+            codec::decode(&receive(socket).await).unwrap();
+        assert_eq!((snapshot.template_id, snapshot.depth_price), (115, None));
+        assert_eq!(snapshot.symbol.as_deref(), Some("MNQH7"));
+        assert_eq!(snapshot.exchange.as_deref(), Some("CME"));
+    }
+
+    #[tokio::test]
+    async fn mnq_depth_is_recorded_raw_resubscribed_and_a_denial_keeps_the_session() {
+        let _guard = crate::process_guard::flock();
+        let temp = tempdir().unwrap();
+        let (listener, profile) = local_profile().await;
+        let lake = Lake::open(temp.path().to_path_buf());
+        let run_id = lake.run_id().to_owned();
+        let (stop_tx, stop) = watch::channel(false);
+        let contracts = Contracts {
+            mnq_depth: true,
+            ..contracts()
+        };
+        let backoff = Duration::from_millis(10);
+        let granted = [
+            depth_frame(118, "updates", &["0"]),
+            depth_frame(116, "row", &[]),
+            depth_frame(160, "first", &[]),
+            depth_frame(116, "end", &["0"]),
+            depth_frame(161, "event", &[]),
+            depth_frame(160, "second", &[]),
+        ];
+        let denied = depth_frame(118, "denied", &["13"]);
+        let after_denial = market_frames(200);
+        let server = async {
+            let mut socket = serve_session(&listener).await;
+            receive_depth_requests(&mut socket).await;
+            for frame in &granted {
+                send(&mut socket, frame.clone()).await;
+            }
+            send(&mut socket, vec![0xff]).await;
+            confirm_logout(&mut socket).await;
+            drop(socket);
+            let mut socket = serve_session(&listener).await;
+            receive_depth_requests(&mut socket).await;
+            send(&mut socket, denied.clone()).await;
+            for frame in &after_denial {
+                send(&mut socket, frame.clone()).await;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            stop_tx.send(true).unwrap();
+            confirm_logout(&mut socket).await;
+        };
+        let recording = record(
+            &profile.profile,
+            &contracts,
+            lake,
+            ReconnectPolicy::new(backoff, backoff).unwrap(),
+            transport::MAINTENANCE_POLL_DELAY,
+            open_clock,
+            stop,
+        );
+        timeout(Duration::from_secs(30), async {
+            tokio::join!(recording, server).0
+        })
+        .await
+        .expect("the collector or the scripted server hung")
+        .unwrap();
+
+        let mut expected = granted.to_vec();
+        expected.push(denied);
+        expected.extend(after_denial);
+        let recorded: Vec<_> = read_run(temp.path(), &run_id)
+            .into_iter()
+            .filter(|record| record.kind != 1)
+            .map(|record| record.body)
+            .collect();
+        assert_eq!(recorded, expected);
+        let events = events(temp.path(), &run_id);
+        assert_eq!(
+            names(&events),
+            [
+                "run_start",
+                "up",
+                "subscribe_depth",
+                "down",
+                "session_error",
+                "up",
+                "subscribe_depth",
+                "run_stop"
+            ]
+        );
+        assert!(events
+            .iter()
+            .filter(|event| event["event"] == "subscribe_depth")
+            .all(|event| event["symbol"] == "MNQH7"));
+    }
+
+    #[test]
+    fn depth_templates_are_known_only_with_the_flag() {
+        let on = Contracts {
+            mnq_depth: true,
+            ..contracts()
+        };
+        for quiet in [
+            depth_frame(116, "row", &[]),
+            depth_frame(116, "end", &["0"]),
+            depth_frame(118, "updates", &["0"]),
+            depth_frame(160, "first", &[]),
+            depth_frame(161, "event", &[]),
+        ] {
+            assert_eq!(concern(&quiet, &on).unwrap(), None);
+            let off = concern(&quiet, &contracts()).unwrap().unwrap();
+            assert!(off.contains("unknown Rithmic template"), "{off}");
+        }
+        for template in [116, 118] {
+            let denied = depth_frame(template, "MNQH7", &["13"]);
+            let error = format!("{:#}", concern(&denied, &on).unwrap_err());
+            assert!(error.contains("MNQH7 denied"), "{error}");
+        }
     }
 
     fn bare(template_id: i32) -> Vec<u8> {

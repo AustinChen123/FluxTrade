@@ -356,6 +356,7 @@ services:
 
 volumes:
   rithmic_session_registry:
+    name: fluxtrade_rithmic_session_registry
   postgres_data:
   control_plane_jobs:
   prometheus_data:
