@@ -1,4 +1,3 @@
-use crate::connector::emergency::EmergencyMitigation;
 use crate::environment::RuntimeEnvironment;
 use anyhow::Context;
 use redis::AsyncCommands;
@@ -10,6 +9,8 @@ use tracing::{error, info, warn};
 const HEARTBEAT_STALE_AFTER_MS: i64 = 5_000;
 const HEARTBEAT_MISSING_LIMIT: u32 = 5;
 const PLANNED_RESTART_GRACE: Duration = Duration::from_secs(30);
+const HEARTBEAT_LOST_ALERT: &str =
+    r#"{"event":"heartbeat_lost","severity":"P0","tier":"needs_you"}"#;
 
 #[derive(Debug, Default)]
 struct HeartbeatMonitor {
@@ -222,18 +223,13 @@ fn parse_boot_marker(marker: &str) -> Option<(String, String)> {
 
 pub struct Watchdog {
     redis_client: redis::Client,
-    mitigation: EmergencyMitigation,
     heartbeat_monitor: HeartbeatMonitor,
     planned_restart_grace: PlannedRestartGrace,
     environment: RuntimeEnvironment,
-    mitigation_latched: bool,
+    alert_latched: bool,
 }
 
-fn mitigation_allowed(
-    latched: &mut bool,
-    trigger: bool,
-    observation: &HeartbeatObservation,
-) -> bool {
+fn alert_allowed(latched: &mut bool, trigger: bool, observation: &HeartbeatObservation) -> bool {
     if matches!(observation, HeartbeatObservation::Healthy { .. }) {
         *latched = false;
         return false;
@@ -245,58 +241,21 @@ fn mitigation_allowed(
     false
 }
 
-enum MitigationOutcome {
-    SkippedNonLive,
-    VerifiedFlat,
-    Failed(anyhow::Error),
-}
-
-fn emergency_alert(outcome: MitigationOutcome) -> String {
-    let payload = match outcome {
-        MitigationOutcome::Failed(error) => serde_json::json!({
-            "event": "emergency_stop",
-            "severity": "P0",
-            "tier": "needs_you",
-            "mitigation": "failed",
-            "detail": format!("{error:#}"),
-        }),
-        MitigationOutcome::VerifiedFlat => serde_json::json!({
-            "event": "emergency_stop",
-            "severity": "info",
-            "tier": "auto_handled",
-            "mitigation": "verified_flat",
-        }),
-        MitigationOutcome::SkippedNonLive => serde_json::json!({
-            "event": "emergency_stop",
-            "severity": "info",
-            "tier": "auto_handled",
-            "mitigation": "skipped_non_live",
-        }),
-    };
-    payload.to_string()
-}
-
 impl Watchdog {
-    pub(crate) fn new(
-        redis_url: &str,
-        environment: RuntimeEnvironment,
-        mitigation: EmergencyMitigation,
-    ) -> anyhow::Result<Self> {
+    pub(crate) fn new(redis_url: &str, environment: RuntimeEnvironment) -> anyhow::Result<Self> {
         let redis_client = redis::Client::open(redis_url)?;
         Ok(Self {
             redis_client,
-            mitigation,
             heartbeat_monitor: HeartbeatMonitor::default(),
             planned_restart_grace: PlannedRestartGrace::default(),
             environment,
-            mitigation_latched: false,
+            alert_latched: false,
         })
     }
 
     pub async fn run(mut self) -> anyhow::Result<()> {
         let heartbeat_key = self.environment.key("heartbeat:python");
         let boot_state_key = self.environment.key("system:engine_boot_state");
-        let system_state_key = self.environment.key("system:state");
         let alert_key = self.environment.key("system:alert");
         info!(
             environment = self.environment.identity(),
@@ -373,55 +332,18 @@ impl Watchdog {
                 }
                 _ => {}
             }
-            let trigger =
-                mitigation_allowed(&mut self.mitigation_latched, decision.trigger, &observation);
+            let trigger = alert_allowed(&mut self.alert_latched, decision.trigger, &observation);
 
             if trigger {
                 error!("🚨 WATCHDOG TRIGGERED: Python heartbeat failure!");
 
-                // 1. Lock System
-                let lockdown_result = conn
-                    .set::<_, _, ()>(&system_state_key, "LOCKDOWN")
+                error!(
+                    alert = HEARTBEAT_LOST_ALERT,
+                    "P0 alert: Python heartbeat lost"
+                );
+                conn.publish::<_, _, ()>(&alert_key, HEARTBEAT_LOST_ALERT)
                     .await
-                    .context("Watchdog failed to persist LOCKDOWN");
-
-                // 2. KILL (Cancel Orders)
-                // This is the most critical part
-                let mitigation_outcome = if self.environment.allows_external_kill() {
-                    let result = self
-                        .mitigation
-                        .run()
-                        .await
-                        .context("Watchdog failed to execute external kill switch");
-                    match result {
-                        Ok(()) => {
-                            info!("Watchdog: Kill switch executed successfully.");
-                            MitigationOutcome::VerifiedFlat
-                        }
-                        Err(error) => MitigationOutcome::Failed(error),
-                    }
-                } else {
-                    info!(
-                        environment = self.environment.identity(),
-                        "Watchdog skipped external kill outside live environment"
-                    );
-                    MitigationOutcome::SkippedNonLive
-                };
-
-                // 3. Alert
-                let payload = emergency_alert(mitigation_outcome);
-                if payload.contains("\"severity\":\"P0\"") {
-                    error!(alert = %payload, "P0 alert: emergency mitigation failed");
-                } else {
-                    info!(alert = %payload, "Watchdog emergency alert");
-                }
-                let alert_result = conn
-                    .publish::<_, _, ()>(&alert_key, &payload)
-                    .await
-                    .context("Watchdog failed to publish alert");
-
-                lockdown_result?;
-                alert_result?;
+                    .context("Watchdog failed to publish alert")?;
 
                 // Sleep a bit to avoid rapid firing loop
                 sleep(Duration::from_secs(5)).await;
@@ -436,7 +358,45 @@ impl Watchdog {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::{Stream, StreamExt};
     use tokio::time::timeout;
+
+    async fn subscribe_alerts(
+        client: &redis::Client,
+        environments: &[&RuntimeEnvironment],
+    ) -> impl Stream<Item = redis::Msg> + Unpin {
+        let mut pubsub = client.get_async_connection().await.unwrap().into_pubsub();
+        for environment in environments {
+            pubsub
+                .subscribe(environment.key("system:alert"))
+                .await
+                .unwrap();
+        }
+        pubsub.into_on_message()
+    }
+
+    async fn expect_alert(
+        alerts: &mut (impl Stream<Item = redis::Msg> + Unpin),
+        environment: &RuntimeEnvironment,
+        within: Duration,
+    ) {
+        let message = timeout(within, alerts.next())
+            .await
+            .expect("watchdog must publish an alert")
+            .unwrap();
+        assert_eq!(message.get_channel_name(), environment.key("system:alert"));
+        assert_eq!(
+            message.get_payload::<String>().unwrap(),
+            r#"{"event":"heartbeat_lost","severity":"P0","tier":"needs_you"}"#
+        );
+    }
+
+    async fn expect_no_alert(
+        alerts: &mut (impl Stream<Item = redis::Msg> + Unpin),
+        during: Duration,
+    ) {
+        assert!(timeout(during, alerts.next()).await.is_err());
+    }
 
     #[test]
     fn latch_blocks_retrigger_until_healthy() {
@@ -444,18 +404,18 @@ mod tests {
         let stale = HeartbeatObservation::TriggerStale { age_ms: 6_000 };
         assert_eq!(
             [
-                mitigation_allowed(&mut latched, true, &stale),
-                mitigation_allowed(&mut latched, true, &stale),
-                mitigation_allowed(&mut latched, true, &stale),
+                alert_allowed(&mut latched, true, &stale),
+                alert_allowed(&mut latched, true, &stale),
+                alert_allowed(&mut latched, true, &stale),
             ],
             [true, false, false]
         );
-        assert!(!mitigation_allowed(
+        assert!(!alert_allowed(
             &mut latched,
             true,
             &HeartbeatObservation::TriggerMissing { count: 6 }
         ));
-        assert!(!mitigation_allowed(
+        assert!(!alert_allowed(
             &mut latched,
             true,
             &HeartbeatObservation::TriggerInvalid { count: 6 }
@@ -466,22 +426,22 @@ mod tests {
     fn healthy_clears_latch() {
         let mut latched = false;
         let stale = HeartbeatObservation::TriggerStale { age_ms: 6_000 };
-        assert!(mitigation_allowed(&mut latched, true, &stale));
-        assert!(!mitigation_allowed(
+        assert!(alert_allowed(&mut latched, true, &stale));
+        assert!(!alert_allowed(
             &mut latched,
             false,
             &HeartbeatObservation::Healthy { newly_armed: false }
         ));
-        assert!(mitigation_allowed(&mut latched, true, &stale));
+        assert!(alert_allowed(&mut latched, true, &stale));
 
         let mut latched = false;
-        assert!(mitigation_allowed(&mut latched, true, &stale));
-        assert!(!mitigation_allowed(
+        assert!(alert_allowed(&mut latched, true, &stale));
+        assert!(!alert_allowed(
             &mut latched,
             false,
             &HeartbeatObservation::Missing { count: 1 }
         ));
-        assert!(!mitigation_allowed(&mut latched, true, &stale));
+        assert!(!alert_allowed(&mut latched, true, &stale));
     }
 
     #[test]
@@ -508,61 +468,13 @@ mod tests {
         );
         assert_eq!(
             [
-                mitigation_allowed(&mut latched, first.trigger, &stale),
-                mitigation_allowed(&mut latched, second.trigger, &second_observation),
-                mitigation_allowed(&mut latched, fresh_decision.trigger, &fresh),
-                mitigation_allowed(&mut latched, last.trigger, &stale_again),
+                alert_allowed(&mut latched, first.trigger, &stale),
+                alert_allowed(&mut latched, second.trigger, &second_observation),
+                alert_allowed(&mut latched, fresh_decision.trigger, &fresh),
+                alert_allowed(&mut latched, last.trigger, &stale_again),
             ],
             [true, false, false, true]
         );
-    }
-
-    #[test]
-    fn alert_reports_failed_mitigation_as_p0() {
-        let cases = [
-            (
-                MitigationOutcome::Failed(anyhow::anyhow!("boom")),
-                "P0",
-                "needs_you",
-                "failed",
-            ),
-            (
-                MitigationOutcome::VerifiedFlat,
-                "info",
-                "auto_handled",
-                "verified_flat",
-            ),
-            (
-                MitigationOutcome::SkippedNonLive,
-                "info",
-                "auto_handled",
-                "skipped_non_live",
-            ),
-        ];
-        for (outcome, severity, tier, mitigation) in cases {
-            let payload = emergency_alert(outcome);
-            let value: serde_json::Value = serde_json::from_str(&payload).unwrap();
-            let expected_keys = if mitigation == "failed" {
-                vec!["detail", "event", "mitigation", "severity", "tier"]
-            } else {
-                vec!["event", "mitigation", "severity", "tier"]
-            };
-            let mut actual_keys = value
-                .as_object()
-                .unwrap()
-                .keys()
-                .map(String::as_str)
-                .collect::<Vec<_>>();
-            actual_keys.sort_unstable();
-            assert_eq!(actual_keys, expected_keys);
-            assert_eq!(value["event"], "emergency_stop");
-            assert_eq!(value["severity"], severity);
-            assert_eq!(value["tier"], tier);
-            assert_eq!(value["mitigation"], mitigation);
-            if mitigation == "failed" {
-                assert!(value["detail"].as_str().unwrap().contains("boom"));
-            }
-        }
     }
 
     #[test]
@@ -770,7 +682,7 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires an isolated Redis provided through B3_TEST_REDIS_URL"]
-    async fn test_timeout_locks_only_test_environment() {
+    async fn test_timeout_alerts_once_per_loss_without_state_writes() {
         let redis_url = std::env::var("B3_TEST_REDIS_URL")
             .expect("B3_TEST_REDIS_URL must point to an isolated Redis");
         let client = redis::Client::open(redis_url.as_str()).unwrap();
@@ -778,39 +690,66 @@ mod tests {
         let test_environment = RuntimeEnvironment::new("test").unwrap();
         let live_environment = RuntimeEnvironment::new("live").unwrap();
         let test_heartbeat_key = test_environment.key("heartbeat:python");
+        let live_heartbeat_key = live_environment.key("heartbeat:python");
         let test_state_key = test_environment.key("system:state");
         let live_state_key = live_environment.key("system:state");
+        let mut alerts = subscribe_alerts(&client, &[&test_environment, &live_environment]).await;
 
+        conn.set::<_, _, ()>(&test_state_key, "OK").await.unwrap();
         conn.set::<_, _, ()>(&live_state_key, "OK").await.unwrap();
         conn.set::<_, _, ()>(&test_heartbeat_key, "0")
             .await
             .unwrap();
 
-        let watchdog = Watchdog::new(
-            &redis_url,
-            test_environment,
-            EmergencyMitigation::LockdownOnly,
-        )
-        .unwrap();
+        let watchdog = Watchdog::new(&redis_url, test_environment.clone()).unwrap();
         let task = tokio::spawn(watchdog.run());
-        timeout(Duration::from_secs(3), async {
-            loop {
-                let state: Option<String> = conn.get(&test_state_key).await.unwrap();
-                if state.as_deref() == Some("LOCKDOWN") {
-                    break;
-                }
-                sleep(Duration::from_millis(25)).await;
-            }
-        })
-        .await
-        .unwrap();
-
+        expect_alert(&mut alerts, &test_environment, Duration::from_secs(3)).await;
+        expect_no_alert(&mut alerts, Duration::from_secs(8)).await;
+        let state: String = conn.get(&test_state_key).await.unwrap();
+        assert_eq!(state, "OK");
         let live_state: String = conn.get(&live_state_key).await.unwrap();
         assert_eq!(live_state, "OK");
-        assert!(!task.is_finished(), "test watchdog must remain active");
+        task.abort();
+        let _ = task.await;
+
+        conn.set::<_, _, ()>(&live_heartbeat_key, "0")
+            .await
+            .unwrap();
+        let watchdog = Watchdog::new(&redis_url, live_environment.clone()).unwrap();
+        let task = tokio::spawn(watchdog.run());
+        expect_alert(&mut alerts, &live_environment, Duration::from_secs(3)).await;
+        expect_no_alert(&mut alerts, Duration::from_secs(8)).await;
+        let state: String = conn.get(&live_state_key).await.unwrap();
+        assert_eq!(state, "OK");
+
+        conn.set::<_, _, ()>(&live_state_key, "LOCKDOWN")
+            .await
+            .unwrap();
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        conn.set::<_, _, ()>(&live_heartbeat_key, now_ms.to_string())
+            .await
+            .unwrap();
+        expect_no_alert(&mut alerts, Duration::from_millis(1_500)).await;
+        conn.set::<_, _, ()>(&live_heartbeat_key, "0")
+            .await
+            .unwrap();
+        expect_alert(&mut alerts, &live_environment, Duration::from_secs(3)).await;
+        expect_no_alert(&mut alerts, Duration::from_secs(1)).await;
+
+        let state: String = conn.get(&live_state_key).await.unwrap();
+        assert_eq!(state, "LOCKDOWN");
+        assert!(!task.is_finished(), "live watchdog must remain active");
         task.abort();
         let _: () = conn
-            .del(&[test_heartbeat_key, test_state_key, live_state_key])
+            .del(&[
+                test_heartbeat_key,
+                live_heartbeat_key,
+                test_state_key,
+                live_state_key,
+            ])
             .await
             .unwrap();
     }
@@ -841,8 +780,8 @@ mod tests {
         )
         .await
         .unwrap();
-        let watchdog =
-            Watchdog::new(&redis_url, environment, EmergencyMitigation::LockdownOnly).unwrap();
+        let mut alerts = subscribe_alerts(&client, &[&environment]).await;
+        let watchdog = Watchdog::new(&redis_url, environment.clone()).unwrap();
         let task = tokio::spawn(watchdog.run());
         sleep(Duration::from_millis(1_200)).await;
         let _: () = conn.del(&heartbeat_key).await.unwrap();
@@ -853,21 +792,11 @@ mod tests {
         )
         .await
         .unwrap();
-        sleep(Duration::from_secs(6)).await;
+        expect_no_alert(&mut alerts, Duration::from_secs(6)).await;
 
+        expect_alert(&mut alerts, &environment, Duration::from_secs(25)).await;
         let state: String = conn.get(&system_state_key).await.unwrap();
         assert_eq!(state, "OK");
-        timeout(Duration::from_secs(25), async {
-            loop {
-                let state: Option<String> = conn.get(&system_state_key).await.unwrap();
-                if state.as_deref() == Some("LOCKDOWN") {
-                    break;
-                }
-                sleep(Duration::from_millis(50)).await;
-            }
-        })
-        .await
-        .expect("planned restart deadline must trigger without a new missing window");
         task.abort();
         let _: () = conn
             .del(&[heartbeat_key, boot_state_key, system_state_key])
@@ -902,12 +831,8 @@ mod tests {
         .await
         .unwrap();
 
-        let watchdog = Watchdog::new(
-            &redis_url,
-            environment.clone(),
-            EmergencyMitigation::LockdownOnly,
-        )
-        .unwrap();
+        let mut alerts = subscribe_alerts(&client, &[&environment]).await;
+        let watchdog = Watchdog::new(&redis_url, environment.clone()).unwrap();
         let task = tokio::spawn(watchdog.run());
         sleep(Duration::from_millis(1_200)).await;
         let _: () = conn.del(&heartbeat_key).await.unwrap();
@@ -927,6 +852,7 @@ mod tests {
             .unwrap();
         sleep(Duration::from_millis(1_200)).await;
 
+        expect_no_alert(&mut alerts, Duration::from_millis(10)).await;
         let state: String = conn.get(&system_state_key).await.unwrap();
         assert_eq!(state, "OK");
         assert!(
@@ -948,8 +874,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let watchdog =
-            Watchdog::new(&redis_url, environment, EmergencyMitigation::LockdownOnly).unwrap();
+        let watchdog = Watchdog::new(&redis_url, environment).unwrap();
         let task = tokio::spawn(watchdog.run());
         sleep(Duration::from_millis(1_200)).await;
         let state: String = conn.get(&system_state_key).await.unwrap();
@@ -979,8 +904,7 @@ mod tests {
             .await
             .unwrap();
 
-        let watchdog =
-            Watchdog::new(&redis_url, environment, EmergencyMitigation::LockdownOnly).unwrap();
+        let watchdog = Watchdog::new(&redis_url, environment).unwrap();
         let task = tokio::spawn(watchdog.run());
         let result = timeout(Duration::from_secs(3), task)
             .await

@@ -465,7 +465,7 @@ async fn run_with_recovery_guarded(
 
 /// D11-D1: one snapshot on ORDER and PNL connections the caller holds, each already past its
 /// login heartbeat confirmation. Never logs either out; the caller keeps both on success or error.
-#[allow(dead_code)] // D3 holds both ends in emergency.rs and calls this.
+#[allow(dead_code)]
 pub(crate) async fn snapshot_on_connections(
     order_connection: &mut RithmicConnection,
     pnl_connection: &mut RithmicConnection,

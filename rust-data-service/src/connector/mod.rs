@@ -3,7 +3,6 @@ use anyhow::Result;
 pub mod backpack;
 pub mod binance;
 pub mod bybit;
-pub(crate) mod emergency;
 pub(crate) mod live_runtime;
 #[cfg(feature = "rithmic")]
 pub mod rithmic;

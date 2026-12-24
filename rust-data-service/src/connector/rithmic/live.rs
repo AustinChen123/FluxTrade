@@ -53,17 +53,12 @@ impl LiveOptions {
 
 pub(crate) struct ResolvedLiveOptions {
     profile: String,
-    account_id: String,
     product_id: String,
     exchange: String,
     symbol: String,
 }
 
 impl ResolvedLiveOptions {
-    pub(crate) fn watchdog_identity(&self) -> (&str, &str) {
-        (&self.profile, &self.account_id)
-    }
-
     pub(crate) fn configure(&self) -> Result<LiveConfig> {
         configure(
             &self.profile,
@@ -118,9 +113,10 @@ pub(crate) fn resolve_live_options(
         return Ok(None);
     }
 
+    let profile = profile.context("--rithmic-profile is required")?;
+    account_id.context("--rithmic-account-id is required")?;
     Ok(Some(ResolvedLiveOptions {
-        profile: profile.context("--rithmic-profile is required")?,
-        account_id: account_id.context("--rithmic-account-id is required")?,
+        profile,
         product_id: product_id.context("--rithmic-product-id is required")?,
         exchange: exchange.context("--rithmic-exchange is required")?,
         symbol: symbol.context("--rithmic-symbol is required")?,
@@ -837,7 +833,7 @@ mod tests {
         })
         .unwrap()
         .unwrap();
-        assert_eq!(resolved.watchdog_identity(), ("cli-profile", "CLI-ACCOUNT"));
+        assert_eq!(resolved.profile, "cli-profile");
         assert_eq!(resolved.product_id, "RITHMIC:MNQ-202609");
         assert_eq!(resolved.exchange, "CME");
         assert_eq!(resolved.symbol, "MNQU6");
@@ -854,7 +850,7 @@ mod tests {
         })
         .unwrap()
         .unwrap();
-        assert_eq!(resolved.watchdog_identity(), ("env-profile", "ENV-ACCOUNT"));
+        assert_eq!(resolved.profile, "env-profile");
         assert_eq!(resolved.product_id, "RITHMIC:MNQ-202609");
 
         let duplicate = vec!["rithmic".to_string(), "RITHMIC".to_string()];

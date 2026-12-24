@@ -798,7 +798,6 @@ mod tests {
         );
     }
 
-    use crate::normalized_optional_value;
     use futures_util::FutureExt;
     use std::process::{Command, Stdio};
 
@@ -1495,19 +1494,14 @@ mod tests {
     }
 
     #[test]
-    fn emergency_mitigation_is_connector_owned() {
+    fn watchdog_has_no_connector_dependency() {
         let main_source = include_str!("main.rs");
         let watchdog_source = include_str!("watchdog.rs");
-        let owner_source = include_str!("connector/emergency.rs");
         let main_product = product_source(main_source);
         let watchdog_product = product_source(watchdog_source);
 
         assert!(!main_product.contains("BackpackConnector"));
-        assert!(!main_product.contains("fn resolve_emergency_mitigation"));
-        assert!(!watchdog_product.contains("crate::connector::backpack"));
-        assert!(!watchdog_product.contains("crate::connector::rithmic"));
-        assert!(owner_source.contains("pub(crate) fn resolve"));
-        assert!(owner_source.contains("pub(crate) async fn run"));
+        assert!(!watchdog_product.contains("crate::connector"));
     }
 
     #[test]
@@ -1641,17 +1635,6 @@ mod tests {
             ]
         );
         assert_eq!(terminal_diagnostic(&error).task, "connector:rithmic");
-    }
-
-    #[test]
-    fn optional_environment_values_are_trimmed() {
-        assert_eq!(normalized_optional_value(None), None);
-        assert_eq!(normalized_optional_value(Some(String::new())), None);
-        assert_eq!(normalized_optional_value(Some("  ".to_string())), None);
-        assert_eq!(
-            normalized_optional_value(Some(" key ".to_string())),
-            Some("key".to_string())
-        );
     }
 
     #[test]

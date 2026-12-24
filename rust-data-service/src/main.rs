@@ -55,7 +55,6 @@ enum Commands {
         rithmic_profile: Option<String>,
 
         #[cfg(feature = "rithmic")]
-        /// Exact account ID used for emergency ledger reconciliation.
         #[arg(long, requires = "rithmic_profile")]
         rithmic_account_id: Option<String>,
 
@@ -495,18 +494,9 @@ async fn run_live_mode(
     // Spawn Watchdog task
     let watchdog_redis_url = redis_url.clone();
     let watchdog_environment = runtime_environment.clone();
-    let execution_venue = non_empty_env("EXCHANGE_ID");
-    let watchdog_mitigation = crate::connector::emergency::resolve(
-        &watchdog_environment,
-        execution_venue.as_deref(),
-        live_runtime.watchdog_identity(),
-    )?;
     join_set.spawn(async move {
-        let result = match crate::watchdog::Watchdog::new(
-            &watchdog_redis_url,
-            watchdog_environment,
-            watchdog_mitigation,
-        ) {
+        let result = match crate::watchdog::Watchdog::new(&watchdog_redis_url, watchdog_environment)
+        {
             Ok(wd) => wd.run().await,
             Err(e) => Err(anyhow::anyhow!("Failed to initialize Watchdog: {}", e)),
         };
@@ -576,16 +566,6 @@ async fn run_live_mode(
     info!("FluxTrade Data Service stopped.");
 
     Ok(())
-}
-
-fn non_empty_env(name: &str) -> Option<String> {
-    normalized_optional_value(std::env::var(name).ok())
-}
-
-fn normalized_optional_value(value: Option<String>) -> Option<String> {
-    value
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
 }
 
 #[cfg(test)]

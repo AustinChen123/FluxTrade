@@ -284,50 +284,6 @@ impl BackpackConnector {
     }
 
     #[allow(dead_code)]
-    pub async fn cancel_all_orders(&self) -> Result<()> {
-        let api_key = std::env::var("EXCHANGE_API_KEY").context("EXCHANGE_API_KEY not set")?;
-        let secret = std::env::var("EXCHANGE_SECRET").context("EXCHANGE_SECRET not set")?;
-
-        let timestamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis()
-            .to_string();
-        let window = "5000";
-        let instruction = "cancelAllOrders";
-
-        let signature_base64 = Self::sign(instruction, &timestamp, window, &secret)?;
-
-        info!("Watchdog: Executing cancelAllOrders on Backpack...");
-
-        let client = reqwest::Client::new();
-        let response = client
-            .delete("https://api.backpack.exchange/api/v1/orders")
-            .query(&[
-                ("instruction", instruction),
-                ("timestamp", &timestamp),
-                ("window", window),
-            ])
-            .header("X-API-Key", api_key)
-            .header("X-Timestamp", timestamp)
-            .header("X-Window", window)
-            .header("X-Signature", signature_base64)
-            .header("Content-Type", "application/json")
-            .send()
-            .await?;
-
-        if response.status().is_success() {
-            info!("Watchdog: Successfully cancelled all orders on Backpack.");
-        } else {
-            let text = response.text().await?;
-            error!("Watchdog: Failed to cancel orders: {}", text);
-            anyhow::bail!("Failed to cancel orders: {}", text);
-        }
-
-        Ok(())
-    }
-
-    #[allow(dead_code)]
     pub async fn subscribe_user_stream(&self, tx: mpsc::Sender<UserStreamEvent>) -> Result<()> {
         let (api_key, secret, ws_manager) = user_stream_settings()?;
         let connector_id = self.exchange_id.clone();

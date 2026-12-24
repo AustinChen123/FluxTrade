@@ -12,8 +12,6 @@ pub(super) mod capture;
 #[allow(dead_code)]
 mod config;
 
-pub(crate) mod emergency;
-
 mod front_month;
 
 pub(crate) mod front_month_runtime;

@@ -116,7 +116,7 @@ jobs:
           B3_TEST_REDIS_URL: redis://127.0.0.1:6379
         run: >-
           cargo test --no-default-features
-          watchdog::tests::test_timeout_locks_only_test_environment
+          watchdog::tests::test_timeout_alerts_once_per_loss_without_state_writes
           -- --ignored --exact
 
       - name: Run Redis publisher liveness isolation smoke

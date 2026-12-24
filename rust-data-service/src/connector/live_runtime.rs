@@ -53,8 +53,6 @@ pub(crate) struct LiveRuntime {
     binance_user_stream_enabled: bool,
     backpack_user_stream_enabled: bool,
     #[cfg(feature = "rithmic")]
-    rithmic_watchdog_identity: Option<(String, String)>,
-    #[cfg(feature = "rithmic")]
     rithmic_config: Option<super::rithmic::live::LiveConfig>,
 }
 
@@ -98,28 +96,19 @@ impl LiveRuntime {
             preflight_user_stream_credentials(&enabled_exchanges, &lookup)?;
 
         #[cfg(feature = "rithmic")]
-        let (rithmic_watchdog_identity, rithmic_config) = {
-            let resolved = super::rithmic::live::resolve_live_options(
-                &enabled_exchanges,
-                super::rithmic::live::LiveOptions::new(
-                    options.rithmic_profile,
-                    options.rithmic_account_id,
-                    options.rithmic_product_id,
-                    options.rithmic_exchange,
-                    options.rithmic_symbol,
-                ),
-                &lookup,
-            )?;
-            match resolved {
-                Some(resolved) => {
-                    let (profile, account_id) = resolved.watchdog_identity();
-                    let identity = Some((profile.to_string(), account_id.to_string()));
-                    let config = Some(resolved.configure()?);
-                    (identity, config)
-                }
-                None => (None, None),
-            }
-        };
+        let rithmic_config = super::rithmic::live::resolve_live_options(
+            &enabled_exchanges,
+            super::rithmic::live::LiveOptions::new(
+                options.rithmic_profile,
+                options.rithmic_account_id,
+                options.rithmic_product_id,
+                options.rithmic_exchange,
+                options.rithmic_symbol,
+            ),
+            &lookup,
+        )?
+        .map(|resolved| resolved.configure())
+        .transpose()?;
 
         let (symbols, backpack_symbols) = match resolved_symbols {
             Some(symbols) => symbols,
@@ -133,22 +122,8 @@ impl LiveRuntime {
             binance_user_stream_enabled,
             backpack_user_stream_enabled,
             #[cfg(feature = "rithmic")]
-            rithmic_watchdog_identity,
-            #[cfg(feature = "rithmic")]
             rithmic_config,
         })
-    }
-
-    pub(crate) fn watchdog_identity(&self) -> Option<(&str, &str)> {
-        #[cfg(feature = "rithmic")]
-        {
-            return self
-                .rithmic_watchdog_identity
-                .as_ref()
-                .map(|(profile, account_id)| (profile.as_str(), account_id.as_str()));
-        }
-        #[cfg(not(feature = "rithmic"))]
-        None
     }
 
     pub(crate) fn terminal_policy(&self) -> super::terminal::ConnectorTerminalPolicy {
@@ -862,7 +837,6 @@ mod tests {
         assert_eq!(runtime.backpack_symbols, ["SOL_USDC_PERP", "BTC_USDC_PERP"]);
         assert!(runtime.binance_user_stream_enabled);
         assert!(runtime.backpack_user_stream_enabled);
-        assert_eq!(runtime.watchdog_identity(), None);
     }
 
     #[test]
@@ -915,8 +889,7 @@ mod tests {
             .0;
         for operation in [
             "super::rithmic::live::resolve_live_options(",
-            "resolved.watchdog_identity()",
-            "resolved.configure()?",
+            "resolved.configure()",
         ] {
             assert_eq!(product.matches(operation).count(), 1, "{operation}");
         }

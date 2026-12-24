@@ -33,10 +33,6 @@ impl RuntimeEnvironment {
         format!("fluxtrade:{}:{}", self.0, suffix)
     }
 
-    pub fn allows_external_kill(&self) -> bool {
-        self.0 == "live"
-    }
-
     pub fn identity(&self) -> &str {
         &self.0
     }
@@ -54,8 +50,6 @@ mod tests {
         assert_eq!(live.key("system:state"), "fluxtrade:live:system:state");
         assert_eq!(test.key("system:state"), "fluxtrade:test:system:state");
         assert_ne!(live.key("heartbeat:python"), test.key("heartbeat:python"));
-        assert!(live.allows_external_kill());
-        assert!(!test.allows_external_kill());
     }
 
     #[test]

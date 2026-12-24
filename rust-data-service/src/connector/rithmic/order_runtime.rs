@@ -205,7 +205,7 @@ impl OrderRuntimeHandle {
     }
 
     /// D11-D2b2: the ORDER half of a ledger snapshot over this runtime's own connection.
-    #[allow(dead_code)] // D3 calls this from emergency.rs.
+    #[allow(dead_code)]
     pub(crate) fn ledger_snapshot(&self, account_id: Option<String>) -> Result<OrderStage> {
         self.request(|deadline, reply| Command::Snapshot {
             account_id,
