@@ -751,6 +751,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn live_provider_down_after_maintenance_stops_at_the_reconnect_ladder() {
+        let _guard = crate::process_guard::flock();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let connects = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accepted = Arc::clone(&connects);
+        let server = tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                accepted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                drop(stream);
+            }
+        });
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let clock = move || {
+            let text = if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 2 {
+                "2026-09-22T12:00:00Z"
+            } else {
+                "2026-09-21T21:59:59Z"
+            };
+            chrono::DateTime::parse_from_rfc3339(text)
+                .unwrap()
+                .with_timezone(&Utc)
+        };
+        let (event_tx, _event_rx) = mpsc::channel(4);
+        let (_stop_tx, stop_rx) = watch::channel(false);
+        assert!(timeout(
+            Duration::from_secs(4),
+            run_with_clock(teardown_config(url), event_tx, clock, stop_rx),
+        )
+        .await
+        .is_err());
+        assert_eq!(connects.load(std::sync::atomic::Ordering::SeqCst), 3);
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn live_external_stop_logs_out_before_returning() {
         let _guard = crate::process_guard::flock();
         live_external_stop_case(false).await;
