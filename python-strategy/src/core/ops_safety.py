@@ -16,16 +16,18 @@ Implementation notes for the implementer:
 from __future__ import annotations
 
 from collections.abc import Iterable
+from contextlib import nullcontext
 from copy import deepcopy
 import logging
 import threading
 from typing import Any, Callable, ContextManager
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
 from src.core.audit_service import write_system_event
 from src.core.execution import FlattenPending
+from src.core.execution_submission_gate import DrainCoordinatorUnavailable
 from src.core.models import OrderStatus
 from src.core.orm_models import SystemEvent
 from src.core.safe_diagnostics import safe_lockdown_reason
@@ -103,6 +105,7 @@ class OpsSafetyService:
         result: dict,
         operation_id: str | None = None,
     ) -> None:
+        self.release_close_cover()
         self._write_event_best_effort(
             actor=actor,
             reason=reason,
@@ -121,25 +124,29 @@ class OpsSafetyService:
         allow_async_recovery: bool = True,
         write_audit: bool = True,
     ) -> dict:
-        with self._kill_switch_lock:
+        with self._inline_handbacks_after(), self._kill_switch_lock:
             if self._recovery_pending:
                 if self._recovery_result is None:
                     raise RuntimeError("kill switch recovery state is inconsistent")
                 return deepcopy(self._recovery_result)
-            result, recovery_pending = self._run_kill_switch(
-                actor=actor,
-                reason=reason,
-                operation_id=operation_id,
-                position_loader=position_loader,
-                authoritative_account_id=authoritative_account_id,
-                write_audit=write_audit,
-            )
-            if recovery_pending and allow_async_recovery:
-                self._recovery_pending = True
-                self._recovery_result = deepcopy(result)
-                self._recovery_actor = actor
-                self._recovery_reason = reason
-                self._recovery_operation_id = operation_id
+            try:
+                result, recovery_pending = self._run_kill_switch(
+                    actor=actor,
+                    reason=reason,
+                    operation_id=operation_id,
+                    position_loader=position_loader,
+                    authoritative_account_id=authoritative_account_id,
+                    write_audit=write_audit,
+                )
+                if recovery_pending and allow_async_recovery:
+                    self._recovery_pending = True
+                    self._recovery_result = deepcopy(result)
+                    self._recovery_actor = actor
+                    self._recovery_reason = reason
+                    self._recovery_operation_id = operation_id
+            finally:
+                if authoritative_account_id is None:
+                    self._uncover_closes()
 
         if recovery_pending and allow_async_recovery:
             run_when_drained = getattr(
@@ -150,6 +157,13 @@ class OpsSafetyService:
             if callable(run_when_drained):
                 try:
                     run_when_drained(self._recover_after_submission_drain)
+                except DrainCoordinatorUnavailable as exc:
+                    with self._kill_switch_lock:
+                        self._end_recovery()
+                    self._record_recovery_failure(
+                        result,
+                        f"submission_drain_callback_registration_failed: {exc}",
+                    )
                 except Exception as exc:
                     self._record_recovery_failure(
                         result,
@@ -171,7 +185,7 @@ class OpsSafetyService:
                 self._recovery_result["recovery_failures"].append(dict(failure))
 
     def clear_kill_switch(self, *, persist_clear: Callable[[], None]) -> dict:
-        with self._kill_switch_lock:
+        with self._inline_handbacks_after(), self._kill_switch_lock:
             if self._recovery_pending:
                 return {"cleared": False, "reason": "recovery_pending"}
             try:
@@ -208,8 +222,8 @@ class OpsSafetyService:
             operation_id=operation_id,
         )
 
-    def latest_kill_switch_state(self) -> str | None:
-        payload = self._latest_state_payload("kill_switch_state")
+    def latest_kill_switch_state(self, *, startup: bool = False) -> str | None:
+        payload = self._latest_state_payload("kill_switch_state", startup=startup)
         if payload is None:
             return None
         state = payload.get("state")
@@ -223,8 +237,8 @@ class OpsSafetyService:
             event_subtype="engine_boot_state",
         )
 
-    def latest_engine_boot_state(self) -> dict[str, str] | None:
-        payload = self._latest_state_payload("engine_boot_state")
+    def latest_engine_boot_state(self, *, startup: bool = False) -> dict[str, str] | None:
+        payload = self._latest_state_payload("engine_boot_state", startup=startup)
         if payload is None:
             return None
         state = payload.get("state")
@@ -233,17 +247,25 @@ class OpsSafetyService:
             return None
         return {"state": state, "boot_id": boot_id}
 
-    def _latest_state_payload(self, event_subtype: str) -> dict | None:
+    def _latest_state_payload(
+        self, event_subtype: str, *, startup: bool = False
+    ) -> dict | None:
+        query = (
+            select(SystemEvent)
+            .where(
+                SystemEvent.event_type == "ops",
+                SystemEvent.event_subtype == event_subtype,
+            )
+            .order_by(SystemEvent.id.desc())
+            .limit(1)
+        )
         with self._db_session_factory() as session:
-            event = session.execute(
-                select(SystemEvent)
-                .where(
-                    SystemEvent.event_type == "ops",
-                    SystemEvent.event_subtype == event_subtype,
-                )
-                .order_by(SystemEvent.id.desc())
-                .limit(1)
-            ).scalar_one_or_none()
+            if startup and (bind := session.get_bind()).dialect.name == "postgresql":
+                with Session(bind.engine) as reader:
+                    reader.execute(text("SET LOCAL statement_timeout = '3000ms'"))
+                    event = reader.execute(query).scalar_one_or_none()
+            else:
+                event = session.execute(query).scalar_one_or_none()
         if not isinstance(event, SystemEvent) or not isinstance(event.payload, dict):
             return None
         return event.payload
@@ -305,7 +327,12 @@ class OpsSafetyService:
         }
 
         halt_and_drain = getattr(self._execution_engine, "halt_and_drain", None)
-        drained = not callable(halt_and_drain) or halt_and_drain(self._drain_timeout)
+        if not callable(halt_and_drain):
+            drained = True
+        elif authoritative_account_id is not None:
+            drained = halt_and_drain(self._drain_timeout, include_entries=False)
+        else:
+            drained = halt_and_drain(self._drain_timeout)
         if not drained:
             result["drain_timeout"] = True
             if write_audit:
@@ -333,6 +360,8 @@ class OpsSafetyService:
             and not result["flatten_failures"]
             and not result["recovery_failures"]
         )
+        if result["flatten_failures"] and authoritative_account_id is None:
+            self._uncover_closes()
         if drained and write_audit:
             self._write_event_best_effort(
                 actor=actor,
@@ -342,20 +371,67 @@ class OpsSafetyService:
             )
         return result, not drained
 
+    def release_close_cover(self) -> None:
+        release = getattr(self._execution_engine, "release_close_cover", None)
+        if callable(release):
+            release(self._verified_flat)
+
+    def _uncover_closes(self) -> None:
+        uncover = getattr(self._execution_engine, "uncover_closes", None)
+        if callable(uncover):
+            uncover()
+        self._hand_back_uncovered_exits()
+
+    def _inline_handbacks_after(self) -> ContextManager[None]:
+        defer: Callable[[], ContextManager[None]] | None = getattr(
+            self._execution_engine, "deferred_inline_handbacks", None
+        )
+        return defer() if callable(defer) else nullcontext()
+
+    def _hand_back_uncovered_exits(self) -> None:
+        hand_back = getattr(self._execution_engine, "hand_back_uncovered_exits", None)
+        if callable(hand_back):
+            hand_back(self._verified_flat)
+
+    def _verified_flat(self, product_id: str) -> bool:
+        positions, degraded_reason = self._positions()
+        return degraded_reason is None and not any(
+            position.product_id == product_id and position.quantity
+            for position in positions
+        )
+
+    def _uncover_product(self, product_id: str, hand_back: bool) -> None:
+        uncover = getattr(self._execution_engine, "uncover_product", None)
+        if callable(uncover):
+            uncover(product_id)
+        if hand_back:
+            self._hand_back_uncovered_exits()
+
+    def _end_recovery(self) -> None:
+        self._recovery_pending = False
+        self._recovery_result = None
+        self._recovery_operation_id = None
+
     def _recover_after_submission_drain(self) -> None:
-        with self._kill_switch_lock:
+        with self._inline_handbacks_after(), self._kill_switch_lock:
             if not self._recovery_pending or self._recovery_result is None:
                 return
-            result, recovery_pending = self._run_kill_switch(
-                actor=self._recovery_actor,
-                reason=self._recovery_reason,
-                operation_id=self._recovery_operation_id,
-                result=deepcopy(self._recovery_result),
-            )
-            self._recovery_pending = recovery_pending
-            self._recovery_result = deepcopy(result) if recovery_pending else None
-            if not recovery_pending:
-                self._recovery_operation_id = None
+            try:
+                result, recovery_pending = self._run_kill_switch(
+                    actor=self._recovery_actor,
+                    reason=self._recovery_reason,
+                    operation_id=self._recovery_operation_id,
+                    result=deepcopy(self._recovery_result),
+                )
+                self._recovery_pending = recovery_pending
+                self._recovery_result = deepcopy(result) if recovery_pending else None
+                if not recovery_pending:
+                    self._recovery_operation_id = None
+            except Exception:
+                self._end_recovery()
+                raise
+            finally:
+                self._uncover_closes()
 
     def _log_drain_timeout(self) -> None:
         in_flight = getattr(self._execution_engine, "_submissions_in_flight", None)
@@ -466,6 +542,7 @@ class OpsSafetyService:
                             "reason": "flatten_position_returned_none",
                         }
                     )
+                    self._uncover_product(product_id, authoritative_account_id is None)
             except Exception as exc:
                 self._logger.exception(
                     "Kill switch failed to flatten %s %s",
@@ -479,6 +556,7 @@ class OpsSafetyService:
                         "reason": str(exc),
                     }
                 )
+                self._uncover_product(product_id, authoritative_account_id is None)
 
         return orders, positions
 

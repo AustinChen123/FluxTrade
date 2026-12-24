@@ -1629,6 +1629,7 @@ async fn login_response_timeout_cancellation_settles_guard_once() {
     let (_temp, path) = ledger_path();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ws://{}", listener.local_addr().unwrap());
+    let (login_received, login_was_received) = tokio::sync::oneshot::channel();
     let server = tokio::spawn(async move {
         let mut discovery = accept_async(listener.accept().await.unwrap().0)
             .await
@@ -1659,18 +1660,21 @@ async fn login_response_timeout_cancellation_settles_guard_once() {
         let mut login = accept_async(listener.accept().await.unwrap().0)
             .await
             .unwrap();
+        assert_template(login.next().await.unwrap().unwrap(), 10);
+        login_received.send(()).unwrap();
         let _ = login.next().await;
-        tokio::time::sleep(Duration::from_millis(250)).await;
     });
-    let result = tokio::time::timeout(
-        Duration::from_millis(80),
-        connect(&url, login(), Duration::from_secs(2)),
-    )
-    .await;
-    if let Ok(Err(error)) = &result {
-        panic!("connect failed before cancellation: {error:#}");
-    }
-    assert!(result.is_err());
+    let task = tokio::spawn(async move {
+        connect(&url, login(), Duration::from_secs(2))
+            .await
+            .map(drop)
+    });
+    tokio::time::timeout(Duration::from_secs(5), login_was_received)
+        .await
+        .unwrap()
+        .unwrap();
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
     server.await.unwrap();
     let content = std::fs::read_to_string(&path).unwrap();
     assert_eq!(content.matches("\"event\":\"disconnect\"").count(), 1);
@@ -1714,16 +1718,15 @@ async fn initial_heartbeat_timeout_cancellation_after_login_ok_settles_guard_onc
     let reached_login_ok = std::sync::Arc::new(tokio::sync::Notify::new());
     super::super::login_ledger::pause_before_heartbeat_for_test(Some(reached_login_ok.clone()));
     let task = tokio::spawn(async move {
-        tokio::time::timeout(
-            Duration::from_millis(100),
-            connect(&url, login(), Duration::from_secs(2)),
-        )
-        .await
+        connect(&url, login(), Duration::from_secs(2))
+            .await
+            .map(drop)
     });
     tokio::time::timeout(Duration::from_secs(2), reached_login_ok.notified())
         .await
         .unwrap();
-    assert!(task.await.unwrap().is_err());
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
     super::super::login_ledger::pause_before_heartbeat_for_test(None);
     tokio::time::timeout(Duration::from_secs(5), server)
         .await
@@ -2479,11 +2482,17 @@ async fn ledger_order_stage_failure_still_hands_the_logout_to_the_finisher() {
 async fn script_pnl_stage(
     listener: TcpListener,
     rp_code: Vec<String>,
+    profile: std::sync::Arc<super::super::config::TestProfile>,
+    order_server: tokio::task::JoinHandle<()>,
 ) -> tokio_tungstenite::WebSocketStream<tokio::net::TcpStream> {
     use futures_util::SinkExt;
     let mut socket = serve_handshake(&listener, 30.0).await;
     super::tests::send_heartbeat_response(&mut socket).await;
     next_binary(&mut socket).await; // PNL snapshot request
+    order_server.await.unwrap();
+    while !ledger_order_entries(&profile.profile).is_empty() {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
     socket
         .send(tokio_tungstenite::tungstenite::Message::Binary(
             codec::encode(&protocol::ResponsePnLPositionSnapshot {
@@ -2532,9 +2541,10 @@ async fn run_ledger_through_pnl_stage(
     });
     let (got12_tx, got12_rx) = tokio::sync::oneshot::channel();
     let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+    let pnl_profile = std::sync::Arc::clone(&profile);
     let pnl_server = tokio::spawn(async move {
         confirm_ledger_logout(
-            script_pnl_stage(pnl_listener, rp_code).await,
+            script_pnl_stage(pnl_listener, rp_code, pnl_profile, order_server).await,
             got12_tx,
             reply_rx,
         )
@@ -2548,7 +2558,6 @@ async fn run_ledger_through_pnl_stage(
     )
     .await;
     order12_rx.await.unwrap();
-    order_server.await.unwrap();
     (profile, result, pnl_server, got12_rx, reply_tx)
 }
 
@@ -2602,4 +2611,372 @@ async fn ledger_pnl_stage_failure_still_hands_the_logout_to_the_finisher() {
     })
     .await
     .expect("ledger PNL failure logout hand-off test exceeded 15 s");
+}
+
+type ScriptSocket = tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>;
+
+async fn accept_login_request(listener: &TcpListener) -> ScriptSocket {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+    let (stream, _) = listener.accept().await.unwrap();
+    let mut discovery = accept_async(stream).await.unwrap();
+    assert_template(discovery.next().await.unwrap().unwrap(), 16);
+    discovery
+        .send(Message::Binary(
+            codec::encode(&protocol::ResponseRithmicSystemInfo {
+                template_id: 17,
+                rp_code: vec!["0".into()],
+                system_name: vec!["test-system".into()],
+                ..Default::default()
+            })
+            .unwrap()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let (stream, _) = listener.accept().await.unwrap();
+    let mut socket = accept_async(stream).await.unwrap();
+    assert_template(socket.next().await.unwrap().unwrap(), 10);
+    socket
+}
+
+async fn answer_login(mut socket: ScriptSocket, reply: Option<Vec<u8>>) {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+    if let Some(reply) = reply {
+        socket.send(Message::Binary(reply.into())).await.unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(1), socket.next()).await;
+    }
+}
+
+async fn serve_login_outcome(listener: &TcpListener, reply: Option<Vec<u8>>) {
+    answer_login(accept_login_request(listener).await, reply).await;
+}
+
+fn login_response(rp_code: &[&str], heartbeat_interval: f64) -> Vec<u8> {
+    codec::encode(&protocol::ResponseLogin {
+        template_id: 11,
+        rp_code: rp_code.iter().map(|code| code.to_string()).collect(),
+        heartbeat_interval: Some(heartbeat_interval),
+        ..Default::default()
+    })
+    .unwrap()
+}
+
+fn latch_files(registry_dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    std::fs::read_dir(registry_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("login-rejected")
+        })
+        .collect()
+}
+
+fn age_ended_sessions(registry_dir: &std::path::Path) {
+    let path = registry_dir.join("sessions.json");
+    let mut state: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    for entry in state["entries"].as_array_mut().unwrap() {
+        if let Some(ended) = entry["ended_ms"].as_i64() {
+            entry["ended_ms"] = (ended - 3_600_000).into();
+        }
+    }
+    std::fs::write(&path, serde_json::to_vec(&state).unwrap()).unwrap();
+}
+
+fn set_mode(path: &std::path::Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+fn latch_fixture(
+    listener: &TcpListener,
+    plant: super::super::session::Plant,
+) -> (super::super::config::TestProfile, std::path::PathBuf) {
+    set_open_clock();
+    let profile = super::super::config::TestProfile::for_loopback(listener.local_addr().unwrap());
+    let config = super::super::config::load(&profile.profile, plant).unwrap();
+    let registry_dir = config.login.session_registry().unwrap().0.to_owned();
+    (profile, registry_dir)
+}
+
+async fn connect_profile(profile: &str, plant: super::super::session::Plant) -> anyhow::Error {
+    let config = super::super::config::load(profile, plant).unwrap();
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(5),
+        connect(&config.url, config.login, Duration::from_secs(2)),
+    )
+    .await
+    .expect("connect returns the outcome at once");
+    match outcome {
+        Ok(_) => panic!("this login must fail"),
+        Err(error) => error,
+    }
+}
+
+async fn assert_no_socket(listener: &TcpListener) {
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), listener.accept())
+            .await
+            .is_err(),
+        "a further login reached the server"
+    );
+}
+
+async fn assert_latched(
+    listener: &TcpListener,
+    profile: &str,
+    plant: super::super::session::Plant,
+) {
+    let config = super::super::config::load(profile, plant).unwrap();
+    tokio::select! {
+        _ = listener.accept() => panic!("a further login reached the server"),
+        outcome = connect(&config.url, config.login, Duration::from_secs(2)) => {
+            let error = match outcome {
+                Ok(_) => panic!("a latched ID logged in"),
+                Err(error) => error,
+            };
+            assert!(format!("{error:#}").contains("login-rejected."), "{error:#}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn rejected_login_latches_across_restart() {
+    let _guard = crate::process_guard::flock();
+    use super::super::session::Plant::Ticker;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (profile, registry_dir) = latch_fixture(&listener, Ticker);
+    tokio::join!(
+        serve_login_outcome(&listener, Some(login_response(&["9"], 30.0))),
+        connect_profile(&profile.profile, Ticker),
+    );
+    assert_latched(&listener, &profile.profile, Ticker).await;
+    age_ended_sessions(&registry_dir);
+    assert_latched(&listener, &profile.profile, Ticker).await;
+
+    let files = latch_files(&registry_dir);
+    assert_eq!(files.len(), 1, "{files:?}");
+    assert_eq!(
+        files[0].file_name().unwrap().to_str().unwrap(),
+        "login-rejected.64756d6d792d75736572.746573742d73797374656d.json"
+    );
+    let record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&files[0]).unwrap()).unwrap();
+    assert_eq!(record["pid"], std::process::id());
+    assert_eq!(record["plant"], "ticker");
+    assert_eq!(record["stage"], "login_exchange");
+    assert_eq!(record["code"], 9);
+    assert!(record["time_ms"].as_i64().unwrap() > 0);
+}
+
+#[tokio::test]
+async fn login_reject_matrix() {
+    let _guard = crate::process_guard::flock();
+    use super::super::session::Plant::Ticker;
+    let reject = |template_id: i32| {
+        codec::encode(&protocol::Reject {
+            template_id,
+            rp_code: vec!["75".into()],
+            ..Default::default()
+        })
+        .unwrap()
+    };
+    let mut damaged = reject(75);
+    // rp_code (field 132766) holding one byte that is not UTF-8.
+    damaged.extend([0xf2, 0xe9, 0x40, 0x01, 0xff]);
+    assert_eq!(codec::template_id(&damaged).unwrap(), 75);
+    assert!(codec::decode::<protocol::Reject>(&damaged).is_err());
+    for (name, reply, latches) in [
+        ("11 non-zero", Some(login_response(&["9"], 30.0)), true),
+        ("11 non-numeric", Some(login_response(&["abc"], 30.0)), true),
+        ("75", Some(reject(75)), true),
+        ("75 damaged", Some(damaged), true),
+        ("77", Some(reject(77)), false),
+        ("missing code", Some(login_response(&[], 30.0)), false),
+        ("bad heartbeat", Some(login_response(&["0"], -1.0)), false),
+        ("dropped socket", None, false),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (profile, registry_dir) = latch_fixture(&listener, Ticker);
+        tokio::join!(
+            serve_login_outcome(&listener, reply),
+            connect_profile(&profile.profile, Ticker),
+        );
+        assert_eq!(
+            latch_files(&registry_dir).len(),
+            usize::from(latches),
+            "{name}"
+        );
+    }
+
+    for (name, frame) in [
+        ("discovery 75", reject(75)),
+        ("discovery 11", login_response(&["9"], 30.0)),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (profile, registry_dir) = latch_fixture(&listener, Ticker);
+        let server = async {
+            use futures_util::{SinkExt, StreamExt};
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut discovery = accept_async(stream).await.unwrap();
+            assert_template(discovery.next().await.unwrap().unwrap(), 16);
+            discovery
+                .send(tokio_tungstenite::tungstenite::Message::Binary(
+                    frame.into(),
+                ))
+                .await
+                .unwrap();
+        };
+        tokio::join!(server, connect_profile(&profile.profile, Ticker));
+        assert!(latch_files(&registry_dir).is_empty(), "{name}");
+    }
+}
+
+#[tokio::test]
+async fn second_ticker_login_never_sends_before_the_outcome() {
+    let _guard = crate::process_guard::flock();
+    use super::super::session::Plant::Ticker;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (profile, registry_dir) = latch_fixture(&listener, Ticker);
+    let second_while_the_first_waits = async {
+        let socket = accept_login_request(&listener).await;
+        let config = super::super::config::load(&profile.profile, Ticker).unwrap();
+        tokio::select! {
+            _ = listener.accept() => panic!("a second login started before the outcome"),
+            outcome = connect(&config.url, config.login, Duration::from_secs(2)) => {
+                assert!(outcome.is_err());
+            }
+        }
+        answer_login(socket, Some(login_response(&["9"], 30.0))).await;
+    };
+    tokio::join!(
+        second_while_the_first_waits,
+        connect_profile(&profile.profile, Ticker),
+    );
+    age_ended_sessions(&registry_dir);
+    assert_latched(&listener, &profile.profile, Ticker).await;
+}
+
+fn session_states(registry_dir: &std::path::Path, plant: &str) -> Vec<String> {
+    let state: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(registry_dir.join("sessions.json")).unwrap())
+            .unwrap();
+    state["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry["plant"] == plant)
+        .map(|entry| entry["state"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+async fn wait_for_latch(registry_dir: &std::path::Path) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while !latch_files(registry_dir).iter().any(|path| {
+        path.extension()
+            .is_some_and(|extension| extension == "json")
+    }) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the latch never appeared"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn latch_write_failure_keeps_the_reservation() {
+    let _guard = crate::process_guard::flock();
+    use super::super::session::Plant::Ticker;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (profile, registry_dir) = latch_fixture(&listener, Ticker);
+    let server = async {
+        let socket = accept_login_request(&listener).await;
+        set_mode(&registry_dir, 0o500);
+        answer_login(socket, Some(login_response(&["9"], 30.0))).await;
+    };
+    tokio::join!(server, connect_profile(&profile.profile, Ticker));
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    assert!(latch_files(&registry_dir).is_empty());
+    assert_eq!(session_states(&registry_dir, "ticker"), ["login_sent"]);
+    assert_no_socket(&listener).await;
+
+    let recovered_ms = chrono::Utc::now().timestamp_millis();
+    set_mode(&registry_dir, 0o700);
+    wait_for_latch(&registry_dir).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while session_states(&registry_dir, "ticker") != ["ended"] {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "reservation never released"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let state: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(registry_dir.join("sessions.json")).unwrap())
+            .unwrap();
+    assert!(
+        state["entries"][0]["ended_ms"].as_i64().unwrap() >= recovered_ms,
+        "the reservation ended before the latch could be written"
+    );
+    age_ended_sessions(&registry_dir);
+    assert_latched(&listener, &profile.profile, Ticker).await;
+}
+
+#[tokio::test]
+async fn pnl_reject_with_a_failing_latch_write_returns_and_latches_later() {
+    let _guard = crate::process_guard::flock();
+    let order_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let pnl_listener = std::sync::Arc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
+    let ledger = tempfile::tempdir().unwrap();
+    super::super::login_ledger::set_test_path(ledger.path().join("login.jsonl"));
+    let (profile, registry_dir) = latch_fixture(&order_listener, super::super::session::Plant::Pnl);
+    let profile = std::sync::Arc::new(profile);
+    let (order12_tx, _order12_rx) = tokio::sync::oneshot::channel();
+    let (order_reply_tx, order_reply_rx) = tokio::sync::oneshot::channel();
+    order_reply_tx.send(()).unwrap();
+    let order_script = script_order_stage_then_switch_profile(
+        order_listener,
+        std::sync::Arc::clone(&profile),
+        pnl_listener.local_addr().unwrap(),
+        "2026-09-21T16:00:00Z",
+        None,
+    );
+    let order_server = tokio::spawn(async move {
+        confirm_ledger_logout(order_script.await, order12_tx, order_reply_rx).await;
+    });
+    let server_listener = std::sync::Arc::clone(&pnl_listener);
+    let server_dir = registry_dir.clone();
+    let pnl_server = tokio::spawn(async move {
+        let socket = accept_login_request(&server_listener).await;
+        order_server.await.unwrap();
+        set_mode(&server_dir, 0o500);
+        answer_login(socket, Some(login_response(&["9"], 30.0))).await;
+    });
+    let snapshot = || {
+        super::super::ledger_runtime::run_with_recovery_guarded_for_test(
+            &profile.profile,
+            None,
+            None,
+            pnl_test_guard(None),
+        )
+    };
+    let result = tokio::time::timeout(Duration::from_secs(5), snapshot()).await;
+    pnl_server.await.unwrap();
+    assert!(result.expect("the snapshot call returns").is_err());
+    assert!(latch_files(&registry_dir).is_empty());
+
+    set_mode(&registry_dir, 0o700);
+    wait_for_latch(&registry_dir).await;
+    let again = tokio::time::timeout(Duration::from_secs(5), snapshot())
+        .await
+        .expect("the refused snapshot returns");
+    assert!(again.is_err());
+    assert_no_socket(&pnl_listener).await;
+    super::super::login_ledger::disable_for_test();
 }

@@ -4,6 +4,8 @@ mod bar;
 #[allow(dead_code)]
 mod codec;
 
+pub(crate) mod collect;
+
 #[allow(dead_code)]
 pub(super) mod capture;
 
@@ -20,6 +22,8 @@ pub(crate) mod front_month_runtime;
 mod history;
 
 pub(crate) mod history_runtime;
+
+mod lake;
 
 #[cfg(test)]
 #[path = "last_trade_snapshot.rs"]
@@ -53,6 +57,9 @@ mod order_session;
 
 #[allow(dead_code)]
 pub(crate) mod order_runtime;
+
+#[cfg(test)]
+mod recorded_replay_tests;
 
 mod profile_lock;
 

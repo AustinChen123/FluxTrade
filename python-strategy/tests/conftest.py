@@ -1059,3 +1059,25 @@ def engine_factory(mock_db_session, mock_clock, mock_exchange_adapter):
     from unittest.mock import patch
 
     return _create
+
+
+def prepare_boot_engine(engine):
+    engine.notification_dispatcher.start = MagicMock()
+    for name in (
+        "_start_command_listener",
+        "_reconcile_startup_balance",
+        "_initialize_strategy_state_cache_on_startup",
+        "_start_strategy_state_subscriber_on_startup",
+        "_restore_owned_runtimes_on_startup",
+        "_start_exchange_order_event_stream",
+        "_start_heartbeat",
+        "_start_runtime_reconciliation",
+        "scan_strategies",
+        "_restore_active_strategies_on_startup",
+    ):
+        setattr(engine, name, MagicMock())
+    engine._reconcile_recoverable_orders_on_startup = MagicMock(
+        return_value={"auto_resume_safe": True}
+    )
+    engine._run_ops_kill_switch = MagicMock(return_value={})
+    return engine

@@ -1,13 +1,20 @@
 from __future__ import annotations
 
 import threading
-import time
 import sys
+import time
 from unittest.mock import MagicMock
 
 import pytest
 
-from src.core.execution_submission_gate import ExecutionSubmissionGate
+from src.core.execution_submission_gate import (
+    DrainCoordinatorUnavailable,
+    ExecutionSubmissionGate,
+)
+from src.core.models import SignalType
+
+
+_EXIT = {"signal": MagicMock(), "resend": MagicMock()}
 
 
 def _gate() -> tuple[ExecutionSubmissionGate, MagicMock]:
@@ -73,7 +80,7 @@ def test_resuming_each_halt_never_clears_the_other() -> None:
     assert gate.submissions_halted is False
 
 
-def test_order_event_stream_failure_is_process_lifetime_and_blocks_all_money_paths() -> (
+def test_order_event_stream_failure_is_process_lifetime_and_blocks_new_risk() -> (
     None
 ):
     gate, _logger = _gate()
@@ -84,7 +91,9 @@ def test_order_event_stream_failure_is_process_lifetime_and_blocks_all_money_pat
 
     assert gate.order_event_stream_failed is True
     assert gate.try_begin_submission() == "order_event_stream_failed"
-    assert gate.begin_authoritative_exit(timeout=0) is None
+    token = gate.begin_authoritative_exit(**_EXIT)
+    assert token is not None
+    gate.finish_authoritative_exit(resume_after_reconcile=True, reconcile_generation=token)
     assert gate.in_flight == 0
 
 
@@ -265,58 +274,40 @@ def test_tracked_then_raw_safety_claim_advances_two_generations() -> None:
     assert gate.reconcile_halted is True
 
 
-def test_authoritative_begin_rejects_existing_halts_without_mutation() -> None:
+def test_authoritative_begin_preserves_existing_halts() -> None:
     kill_gate, _logger = _gate()
-    kill_gate.halt_and_drain(timeout=0)
+    kill_gate.halt_and_drain(timeout=0, covers_closes=False)
     kill_generation = kill_gate.generation
-    assert kill_gate.begin_authoritative_exit(timeout=0) is None
+    token = kill_gate.begin_authoritative_exit(**_EXIT)
+    assert token is not None
+    kill_gate.finish_authoritative_exit(resume_after_reconcile=True, reconcile_generation=token)
     assert kill_gate.generation == kill_generation
     assert kill_gate.in_flight == 0
 
     reconcile_gate, _logger = _gate()
     reconcile_gate.claim_reconcile_halt()
     reconcile_generation = reconcile_gate.generation
-    assert reconcile_gate.begin_authoritative_exit(timeout=0) is None
+    token = reconcile_gate.begin_authoritative_exit(**_EXIT)
+    assert token is not None
+    reconcile_gate.finish_authoritative_exit(resume_after_reconcile=True, reconcile_generation=token)
     assert reconcile_gate.generation == reconcile_generation
     assert reconcile_gate.in_flight == 0
 
 
-def test_authoritative_timeout_preserves_reconcile_halt() -> None:
+def test_authoritative_exit_does_not_drain_or_finish_an_entry() -> None:
     gate, _logger = _gate()
     assert gate.try_begin_submission() is None
-
-    assert gate.begin_authoritative_exit(timeout=0) is None
-
-    assert gate.reconcile_halted is True
-    assert gate.in_flight == 1
-    gate.finish_submission()
-
-
-def test_kill_raised_while_authoritative_begin_waits_preserves_both_halts() -> None:
-    gate, _logger = _gate()
-    assert gate.try_begin_submission() is None
-    result: list[int | None] = []
-    started_waiting = threading.Event()
-
-    def begin() -> None:
-        started_waiting.set()
-        result.append(gate.begin_authoritative_exit(timeout=1))
-
-    thread = threading.Thread(target=begin)
-    thread.start()
-    assert started_waiting.wait(timeout=1)
-    deadline = time.monotonic() + 1
-    while not gate.reconcile_halted and time.monotonic() < deadline:
-        time.sleep(0.001)
-    assert gate.reconcile_halted is True
+    token = gate.begin_authoritative_exit(**_EXIT)
+    assert token is not None
+    assert gate.reconcile_halted
+    assert gate.try_begin_submission() == "reconcile_halted"
+    assert gate.in_flight == 2
     assert gate.halt_and_drain(timeout=0) is False
+    gate.finish_authoritative_exit(resume_after_reconcile=True, reconcile_generation=token)
+    assert gate.in_flight == 1
+    assert gate.submissions_halted
+    assert not gate.reconcile_halted
     gate.finish_submission()
-    thread.join(timeout=1)
-
-    assert not thread.is_alive()
-    assert result == [None]
-    assert gate.submissions_halted is True
-    assert gate.reconcile_halted is True
     assert gate.in_flight == 0
 
 
@@ -325,11 +316,14 @@ def test_authoritative_finish_obeys_explicit_resume_disposition(
     resume_after_reconcile: bool,
 ) -> None:
     gate, _logger = _gate()
-    generation = gate.begin_authoritative_exit(timeout=0)
+    generation = gate.begin_authoritative_exit(**_EXIT)
     assert generation is not None
     assert gate.in_flight == 1
     assert gate.authoritative_exit_active is True
-    assert gate.begin_authoritative_exit(timeout=0) is None
+    second = gate.begin_authoritative_exit(**_EXIT)
+    assert second is not None and second != generation
+    gate.finish_authoritative_exit(resume_after_reconcile=True, reconcile_generation=second)
+    assert gate.authoritative_exit_active
 
     gate.finish_authoritative_exit(
         resume_after_reconcile=resume_after_reconcile,
@@ -350,7 +344,7 @@ def test_authoritative_finish_drains_queued_callbacks_with_error_context(
     gate = ExecutionSubmissionGate(
         lambda: logger.exception("Submission drain callback failed")
     )
-    generation = gate.begin_authoritative_exit(timeout=0)
+    generation = gate.begin_authoritative_exit(**_EXIT)
     assert generation is not None
     sentinel = RuntimeError("authoritative callback sentinel")
     calls: list[str] = []
@@ -362,6 +356,9 @@ def test_authoritative_finish_drains_queued_callbacks_with_error_context(
         reconcile_generation=generation,
     )
 
+    deadline = time.monotonic() + 3
+    while calls != ["after-error"] and time.monotonic() < deadline:
+        time.sleep(0.01)
     assert calls == ["after-error"]
     assert error_contexts == [sentinel]
     logger.exception.assert_called_once_with("Submission drain callback failed")
@@ -371,7 +368,7 @@ def test_authoritative_finish_drains_queued_callbacks_with_error_context(
 
 def test_authoritative_finish_never_clears_newer_generation_or_kill_halt() -> None:
     gate, _logger = _gate()
-    generation = gate.begin_authoritative_exit(timeout=0)
+    generation = gate.begin_authoritative_exit(**_EXIT)
     assert generation is not None
     newer_generation = gate.claim_reconcile_halt()
     assert gate.halt_and_drain(timeout=0) is False
@@ -385,3 +382,148 @@ def test_authoritative_finish_never_clears_newer_generation_or_kill_halt() -> No
     assert gate.submissions_halted is True
     assert gate.reconcile_halted is True
     assert gate.generation == newer_generation
+
+
+def test_covered_closes_coalesce_until_resume() -> None:
+    gate, _logger = _gate()
+    gate.halt_and_drain(timeout=0)
+    assert gate.begin_normal_exit(**_EXIT) is False
+    assert gate.begin_authoritative_exit(**_EXIT) is None
+    assert gate.in_flight == 0
+    gate.resume_submissions()
+    assert gate.begin_normal_exit(**_EXIT) is True
+    gate.finish_normal_exit()
+    token = gate.begin_authoritative_exit(**_EXIT)
+    assert token is not None
+    gate.finish_authoritative_exit(
+        resume_after_reconcile=True, reconcile_generation=token
+    )
+
+
+def test_closes_only_drain_ignores_entry_and_its_lock() -> None:
+    gate, _logger = _gate()
+    assert gate.try_begin_submission() is None
+    with gate._condition:
+        result: list[bool] = []
+        worker = threading.Thread(
+            target=lambda: result.append(
+                gate.halt_and_drain(timeout=1, include_entries=False)
+            )
+        )
+        worker.start()
+        worker.join(3)
+    assert result == [True]
+    assert gate.submissions_halted
+    gate.finish_submission()
+
+
+def test_halt_for_reconcile_skips_queued_close() -> None:
+    gate, _logger = _gate()
+    token = gate.begin_authoritative_exit(**_EXIT)
+    assert token is not None
+    gate.queue_authoritative_exit(token)
+    assert gate.halt_for_reconcile(timeout=0.2)
+    gate.mark_authoritative_exit_sending()
+    assert not gate.halt_for_reconcile(timeout=0.05)
+    gate.finish_authoritative_exit(
+        resume_after_reconcile=True, reconcile_generation=token
+    )
+
+
+def test_pending_recovery_is_requeued_after_second_drain_timeout() -> None:
+    gate, _logger = _gate()
+    runs: list[bool] = []
+
+    def recovery() -> None:
+        if not runs:
+            gate.begin_normal_exit(**_EXIT)
+        runs.append(gate.halt_and_drain(timeout=0.05, covers_closes=False))
+
+    assert gate.begin_normal_exit(**_EXIT)
+    gate.run_when_submissions_drained(recovery)
+    gate.finish_normal_exit()
+    deadline = time.monotonic() + 3
+    while runs != [False] and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert runs == [False]
+    gate.finish_normal_exit()
+    while len(runs) < 2 and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert runs == [False, True]
+
+
+def _refuse_start(monkeypatch):
+    def start(thread):
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(threading.Thread, "start", start)
+
+
+def test_coordinator_start_failure_refuses_registration_only(monkeypatch):
+    errors = []
+    gate = ExecutionSubmissionGate(lambda: errors.append("error"))
+    assert gate.begin_normal_exit(**_EXIT)
+    calls = []
+    _refuse_start(monkeypatch)
+    with pytest.raises(DrainCoordinatorUnavailable):
+        gate.run_when_submissions_drained(lambda: calls.append("drained"))
+    assert not gate._coordinator_running
+    assert not gate._drain_callbacks.get("pending")
+    gate._drain_callbacks["pending"] = [lambda: calls.append("stranded")]
+    gate.finish_normal_exit()
+    assert not gate._coordinator_running
+    assert not calls
+    assert errors == ["error", "error"]
+
+
+def test_dying_coordinator_resets_running_flag(monkeypatch):
+    gate = ExecutionSubmissionGate(lambda: None)
+    gate._coordinator_running = True
+
+    def die():
+        raise RuntimeError("coordinator died")
+
+    monkeypatch.setattr(gate, "_detach_callbacks_if_drained_locked", die)
+    with pytest.raises(RuntimeError, match="coordinator died"):
+        gate._coordinate()
+    assert not gate._coordinator_running
+
+
+def test_handback_runs_when_its_thread_cannot_start(monkeypatch, signal_factory):
+    errors = []
+    gate = ExecutionSubmissionGate(lambda: errors.append("error"))
+    signal = signal_factory(signal_type=SignalType.EXIT_LONG)
+    calls = []
+    assert gate.halt_and_drain(timeout=0)
+    assert not gate.begin_normal_exit(signal, lambda: calls.append("resent"))
+    _refuse_start(monkeypatch)
+    gate.release_close_cover(lambda product_id: False)
+    gate.release_close_cover(lambda product_id: False)
+    assert calls == ["resent"]
+    assert errors == ["error"]
+
+
+def test_new_halt_covers_a_previously_failed_product(signal_factory):
+    gate = ExecutionSubmissionGate(lambda: None)
+    signal = signal_factory(signal_type=SignalType.EXIT_LONG)
+    assert gate.halt_and_drain(timeout=0)
+    gate.uncover_product(signal.product_id)
+    assert gate.begin_normal_exit(signal, lambda: None)
+    gate.finish_normal_exit()
+    gate.release_close_cover()
+    assert gate.halt_and_drain(timeout=0)
+    assert not gate.begin_normal_exit(signal, lambda: None)
+
+
+def test_hand_back_sends_only_uncovered_exits(monkeypatch, signal_factory):
+    gate = ExecutionSubmissionGate(lambda: None)
+    signal = signal_factory(signal_type=SignalType.EXIT_LONG)
+    calls = []
+    assert gate.halt_and_drain(timeout=0)
+    assert not gate.begin_normal_exit(signal, lambda: calls.append("resent"))
+    _refuse_start(monkeypatch)
+    gate.hand_back_uncovered_exits()
+    assert calls == []
+    gate.uncover_product(signal.product_id)
+    gate.hand_back_uncovered_exits()
+    assert calls == ["resent"]

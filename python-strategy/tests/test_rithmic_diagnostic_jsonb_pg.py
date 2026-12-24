@@ -218,6 +218,7 @@ def test_diagnostic_jsonb_recovers_after_rejected_insert(diagnostic_pg: support.
             now_seconds=lambda: 0.0,
             publish_authoritative_balance=lambda **_values: None,
             logger=logging.getLogger("f4-jsonb-startup"),
+            maintenance_active=lambda: False,
         )
         startup_summary = startup_recovery.reconcile_startup()
         assert startup_summary["safe_diagnostic"] == startup_envelope

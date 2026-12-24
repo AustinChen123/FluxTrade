@@ -374,14 +374,14 @@ async fn reconnect_runtime_stop_during_quiescent_wait_returns() {
             .await
         });
         timeout(Duration::from_secs(2), async {
-            while attempts.load(Ordering::SeqCst) < 3 {
+            while attempts.load(Ordering::SeqCst) < 4 {
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
         })
         .await
         .unwrap();
         tokio::time::sleep(Duration::from_millis(20)).await;
-        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+        assert_eq!(attempts.load(Ordering::SeqCst), 4);
         assert!(!task.is_finished());
         let at = Instant::now();
         tx.send(true).unwrap();

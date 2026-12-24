@@ -20,6 +20,15 @@ impl std::fmt::Display for Refusal {
                 formatter,
                 "rithmic session registry refused: plant cap reached (live: {live}, residual: {residual})"
             ),
+            Self::LoginRejectedLatched(path) => write!(
+                formatter,
+                "rithmic session registry refused: a rejected login is latched in {}; only the owner removes it",
+                path.display()
+            ),
+            Self::LoginQuotaExhausted => write!(
+                formatter,
+                "rithmic session registry refused: hourly login quota used up"
+            ),
             Self::RegistryUnavailable(reason) => write!(
                 formatter,
                 "rithmic session registry unavailable: {reason}"
@@ -41,6 +50,14 @@ fn plant_cap(plant: &str) -> Option<usize> {
 }
 /// RITHMIC_SESSION_PLAN.md:117, 130-134: conservative ended-session holdoff.
 const RESIDUAL_WINDOW_MS: i64 = 15 * 60 * 1000;
+const QUOTA_WINDOW_MS: i64 = 60 * 60 * 1000;
+fn hourly_quota(plant: &str) -> Option<usize> {
+    match plant {
+        "ticker" => Some(4),
+        "history" => Some(8),
+        _ => None,
+    }
+}
 const DROP_LOCK_BUDGET: std::time::Duration = std::time::Duration::from_millis(100);
 const LOCK_BUSY: &str = "registry lock busy";
 static SHARED: LazyLock<Mutex<HashMap<PathBuf, Registry>>> = LazyLock::new(Default::default);
@@ -58,6 +75,8 @@ pub(crate) enum Refusal {
     SameProfilePlantLive,
     PlantCapReached { live: usize, residual: usize },
     RegistryUnavailable(String),
+    LoginRejectedLatched(PathBuf),
+    LoginQuotaExhausted,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -75,9 +94,19 @@ struct Entry {
     ended_ms: Option<i64>,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+struct Login {
+    user: String,
+    system: String,
+    plant: String,
+    sent_ms: i64,
+}
+
 #[derive(Default, Serialize, Deserialize)]
 struct State {
     entries: Vec<Entry>,
+    #[serde(default)]
+    logins: Vec<Login>,
 }
 
 struct Inner {
@@ -107,6 +136,7 @@ pub(crate) struct Registry(Arc<Inner>);
 pub(crate) struct Reservation {
     registry: Registry,
     id: String,
+    key: SessionKey,
     sent: bool,
     logged_out: bool,
     ended: bool,
@@ -201,6 +231,7 @@ impl Registry {
         };
         self.with_state(|state, now_ms| {
             normalize_entries(&self.0.dir, state, now_ms)?;
+            check_latch(&self.0.dir, &key.user, &key.system)?;
             // Entries retained as non-ended were observed alive during this operation's normalization.
             for entry in &state.entries {
                 if entry.user == key.user
@@ -230,6 +261,7 @@ impl Registry {
             if live + residual + 1 > cap {
                 return Err(Refusal::PlantCapReached { live, residual });
             }
+            check_quota(state, key, now_ms)?;
             state.entries.push(Entry {
                 id: id.clone(),
                 user: key.user.clone(),
@@ -248,6 +280,7 @@ impl Registry {
         Ok(Reservation {
             registry: self.clone(),
             id,
+            key: key.clone(),
             sent: false,
             logged_out: false,
             ended: false,
@@ -295,6 +328,8 @@ impl Registry {
 impl Reservation {
     pub(crate) fn mark_login_sent(&mut self) -> Result<(), Refusal> {
         self.registry.with_state(|state, now_ms| {
+            check_latch(&self.registry.0.dir, &self.key.user, &self.key.system)?;
+            check_quota(state, &self.key, now_ms)?;
             let entry = state
                 .entries
                 .iter_mut()
@@ -302,10 +337,43 @@ impl Reservation {
                 .ok_or_else(|| unavailable("reservation is missing"))?;
             entry.state = "login_sent".into();
             entry.login_sent_ms = Some(now_ms);
+            state.logins.push(Login {
+                user: self.key.user.clone(),
+                system: self.key.system.clone(),
+                plant: self.key.plant.clone(),
+                sent_ms: now_ms,
+            });
             Ok(())
         })?;
         self.sent = true;
         Ok(())
+    }
+
+    pub(crate) fn latch_login_reject(self, code: Option<u32>) {
+        let path = latch_path(&self.registry.0.dir, &self.key.user, &self.key.system);
+        let record = serde_json::json!({
+            "time_ms": (self.registry.0.clock)(),
+            "pid": std::process::id(),
+            "plant": self.key.plant,
+            "stage": "login_exchange",
+            "code": code,
+        })
+        .to_string();
+        let Err(error) = write_latch(&path, &record) else {
+            tracing::error!(path = %path.display(), "Rithmic login rejected; latch written");
+            return;
+        };
+        tracing::error!(path = %path.display(), %error, "Rithmic login rejected; latch write failed, retrying");
+        let Some(finisher) = super::logout_finisher::global() else {
+            return;
+        };
+        finisher.spawn_tracked(async move {
+            let _reservation = self;
+            while write_latch(&path, &record).is_err() {
+                tokio::time::sleep(DROP_LOCK_BUDGET).await;
+            }
+            tracing::error!(path = %path.display(), "Rithmic login rejected; latch written");
+        });
     }
 
     /// Call only after the server answered RequestLogout with ResponseLogout rp_code "0" (RITHMIC_SESSION_PLAN.md:249); R2 wires the caller.
@@ -478,6 +546,63 @@ fn registry_lock_is_busy(registry: &Registry) -> bool {
         flock(&lock, FlockOperation::NonBlockingLockExclusive),
         Err(rustix::io::Errno::AGAIN)
     )
+}
+
+fn latch_path(dir: &Path, user: &str, system: &str) -> PathBuf {
+    let hex = |text: &str| {
+        text.bytes()
+            .fold(String::new(), |hex, byte| format!("{hex}{byte:02x}"))
+    };
+    dir.join(format!("login-rejected.{}.{}.json", hex(user), hex(system)))
+}
+
+fn check_latch(dir: &Path, user: &str, system: &str) -> Result<(), Refusal> {
+    let path = latch_path(dir, user, system);
+    match fs::metadata(&path) {
+        Ok(_) => {
+            tracing::error!(path = %path.display(), "Rithmic login refused; latch file present");
+            Err(Refusal::LoginRejectedLatched(path))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err(unavailable("cannot read login reject latch")),
+    }
+}
+
+fn write_latch(path: &Path, record: &str) -> std::io::Result<()> {
+    let temporary = path.with_file_name(format!("login-rejected-{}.tmp", nonce()));
+    let written = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(&temporary)
+        .and_then(|mut file| {
+            file.write_all(record.as_bytes())?;
+            file.sync_all()
+        })
+        .and_then(|()| fs::rename(&temporary, path));
+    if written.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    written?;
+    path.parent()
+        .map_or(Ok(()), |dir| File::open(dir)?.sync_all())
+}
+
+fn check_quota(state: &mut State, key: &SessionKey, now_ms: i64) -> Result<(), Refusal> {
+    state
+        .logins
+        .retain(|login| now_ms.saturating_sub(login.sent_ms) < QUOTA_WINDOW_MS);
+    let used = state
+        .logins
+        .iter()
+        .filter(|login| {
+            login.user == key.user && login.system == key.system && login.plant == key.plant
+        })
+        .count();
+    if hourly_quota(&key.plant).is_some_and(|quota| used >= quota) {
+        return Err(Refusal::LoginQuotaExhausted);
+    }
+    Ok(())
 }
 
 fn normalize_entries(dir: &Path, state: &mut State, now_ms: i64) -> Result<(), Refusal> {
@@ -1113,6 +1238,7 @@ mod tests {
         fs::write(
             dir.join("sessions.json"),
             serde_json::to_vec(&State {
+                logins: Vec::new(),
                 entries: vec![Entry {
                     id: "dead-login-sent".into(),
                     user: "user-a".into(),
@@ -2266,5 +2392,206 @@ mod tests {
         let sent = login(&registry, &key("p"));
         drop(sent);
         assert!(registry.reserve(&key("p")).is_ok());
+    }
+
+    #[test]
+    fn latch_covers_all_plants_and_profiles_of_the_id() {
+        let (_temp, registry, _clock) = fixture();
+        write_latch(&latch_path(&registry.0.dir, "u", "s"), "{}").unwrap();
+        for plant in ["ticker", "order", "pnl", "history"] {
+            for profile in ["a", "b"] {
+                let key = SessionKey {
+                    user: "u".into(),
+                    system: "s".into(),
+                    plant: plant.into(),
+                    profile: profile.into(),
+                };
+                assert!(matches!(
+                    registry.reserve(&key),
+                    Err(Refusal::LoginRejectedLatched(_))
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn owner_clear_is_exact() {
+        let (_temp, registry, _clock) = fixture();
+        let key = |user: &str, system: &str| SessionKey {
+            user: user.into(),
+            system: system.into(),
+            plant: "order".into(),
+            profile: format!("{user}-{system}"),
+        };
+        for user in ["u", "v"] {
+            write_latch(&latch_path(&registry.0.dir, user, "s"), "{}").unwrap();
+        }
+        assert!(registry.reserve(&key("u", "t")).is_ok(), "other system");
+        fs::remove_file(registry.0.dir.join("login-rejected.75.73.json")).unwrap();
+        assert!(registry.reserve(&key("u", "s")).is_ok());
+        assert_eq!(
+            registry.reserve(&key("v", "s")).err(),
+            Some(Refusal::LoginRejectedLatched(
+                registry.0.dir.join("login-rejected.76.73.json")
+            ))
+        );
+    }
+
+    #[test]
+    fn latch_written_after_reserve_refuses_the_login_send() {
+        let (_temp, registry, _clock) = fixture();
+        let key = SessionKey {
+            user: "u".into(),
+            system: "s".into(),
+            plant: "ticker".into(),
+            profile: "p".into(),
+        };
+        let mut reservation = registry.reserve(&key).unwrap();
+        write_latch(&latch_path(&registry.0.dir, "u", "s"), "{}").unwrap();
+        assert!(matches!(
+            reservation.mark_login_sent(),
+            Err(Refusal::LoginRejectedLatched(_))
+        ));
+    }
+
+    #[test]
+    fn unreadable_latch_is_unavailable_not_open() {
+        let (_temp, registry, _clock) = fixture();
+        let path = latch_path(&registry.0.dir, "u", "s");
+        std::os::unix::fs::symlink(&path, &path).unwrap();
+        let key = SessionKey {
+            user: "u".into(),
+            system: "s".into(),
+            plant: "ticker".into(),
+            profile: "p".into(),
+        };
+        assert!(matches!(
+            registry.reserve(&key),
+            Err(Refusal::RegistryUnavailable(_))
+        ));
+    }
+
+    const HOUR_MS: i64 = 60 * 60 * 1000;
+
+    fn confirmed_login(registry: &Registry, key: &SessionKey) {
+        login(registry, key).mark_logged_out();
+    }
+
+    #[test]
+    fn rolling_hour_boundary() {
+        for (plant, quota) in [("ticker", 4), ("history", 8)] {
+            let (_temp, registry, clock) = fixture();
+            let key = key_for("p", plant);
+            for _ in 0..quota {
+                confirmed_login(&registry, &key);
+            }
+            assert_eq!(
+                refusal(registry.reserve(&key)),
+                Refusal::LoginQuotaExhausted
+            );
+            clock.store(NOW + HOUR_MS - 1, Ordering::SeqCst);
+            assert_eq!(
+                refusal(registry.reserve(&key)),
+                Refusal::LoginQuotaExhausted
+            );
+            clock.store(NOW + HOUR_MS, Ordering::SeqCst);
+            confirmed_login(&registry, &key);
+        }
+    }
+
+    #[test]
+    fn confirmed_logout_keeps_the_count() {
+        let (_temp, registry, _clock) = fixture();
+        let key = key_for("p", "ticker");
+        for _ in 0..4 {
+            confirmed_login(&registry, &key);
+        }
+        assert!(read_state(&registry.0.dir).unwrap().entries.is_empty());
+        assert_eq!(
+            refusal(registry.reserve(&key)),
+            Refusal::LoginQuotaExhausted
+        );
+    }
+
+    #[test]
+    fn quota_is_per_id_and_plant_across_profiles_and_reopen() {
+        let (_temp, registry, clock) = fixture();
+        for profile in ["a", "b", "c", "d"] {
+            confirmed_login(&registry, &key_for(profile, "ticker"));
+        }
+        let dir = registry.0.dir.clone();
+        drop(registry);
+        let registry = open_at(dir, &clock);
+        assert_eq!(
+            refusal(registry.reserve(&key_for("e", "ticker"))),
+            Refusal::LoginQuotaExhausted
+        );
+        confirmed_login(&registry, &key_for("e", "history"));
+        for (user, system) in [("v", "s"), ("u", "t")] {
+            let key = SessionKey {
+                user: user.into(),
+                system: system.into(),
+                ..key_for("e", "ticker")
+            };
+            confirmed_login(&registry, &key);
+        }
+    }
+
+    #[test]
+    fn last_slot_two_history_processes() {
+        let (_temp, registry, clock) = fixture();
+        let other = open_at(registry.0.dir.clone(), &clock);
+        for _ in 0..7 {
+            confirmed_login(&registry, &key_for("p", "history"));
+        }
+        let mut first = registry.reserve(&key_for("p", "history")).unwrap();
+        let mut second = other.reserve(&key_for("q", "history")).unwrap();
+        assert_eq!(first.mark_login_sent(), Ok(()));
+        assert_eq!(second.mark_login_sent(), Err(Refusal::LoginQuotaExhausted));
+    }
+
+    #[test]
+    fn a_login_that_ages_out_before_the_send_frees_its_slot() {
+        let (_temp, registry, clock) = fixture();
+        confirmed_login(&registry, &key_for("p", "history"));
+        clock.store(NOW + 1_000, Ordering::SeqCst);
+        for _ in 0..6 {
+            confirmed_login(&registry, &key_for("p", "history"));
+        }
+        let mut first = registry.reserve(&key_for("p", "history")).unwrap();
+        let mut second = registry.reserve(&key_for("q", "history")).unwrap();
+        first.mark_login_sent().unwrap();
+        clock.store(NOW + HOUR_MS, Ordering::SeqCst);
+        assert_eq!(second.mark_login_sent(), Ok(()));
+    }
+
+    #[test]
+    fn a_reservation_that_never_sends_does_not_count() {
+        let (_temp, registry, _clock) = fixture();
+        let key = key_for("p", "ticker");
+        for _ in 0..4 {
+            drop(registry.reserve(&key).unwrap());
+        }
+        for _ in 0..4 {
+            confirmed_login(&registry, &key);
+        }
+    }
+
+    #[test]
+    fn order_and_pnl_have_no_quota_yet() {
+        let (_temp, registry, _clock) = fixture();
+        for (plant, logins) in [("order", 13), ("pnl", 9)] {
+            for _ in 0..logins {
+                confirmed_login(&registry, &key_for("p", plant));
+            }
+        }
+        confirmed_login(&registry, &key_for("p", "ticker"));
+    }
+
+    #[test]
+    fn old_sessions_file_still_loads() {
+        let (_temp, registry, _clock) = fixture();
+        fs::write(registry.0.dir.join("sessions.json"), r#"{"entries":[]}"#).unwrap();
+        confirmed_login(&registry, &key_for("p", "ticker"));
     }
 }

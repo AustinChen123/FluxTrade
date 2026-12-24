@@ -1204,7 +1204,7 @@ class TestSideDetermination:
     def test_exit_long_becomes_sell(self, execution_engine, signal_factory):
         """EXIT_LONG signal should produce a sell order."""
         execution_engine.adapter.positions["BINANCE:BTCUSDT-PERP"] = Position(
-            strategy_id="test-strategy",
+            strategy_id="test_strategy",
             product_id="BINANCE:BTCUSDT-PERP",
             side=PositionSide.LONG,
             quantity=Decimal("0.1"),
@@ -1221,7 +1221,7 @@ class TestSideDetermination:
     def test_exit_short_becomes_buy(self, execution_engine, signal_factory):
         """EXIT_SHORT signal should produce a buy order."""
         execution_engine.adapter.positions["BINANCE:BTCUSDT-PERP"] = Position(
-            strategy_id="test-strategy",
+            strategy_id="test_strategy",
             product_id="BINANCE:BTCUSDT-PERP",
             side=PositionSide.SHORT,
             quantity=Decimal("0.1"),
@@ -1396,7 +1396,7 @@ class TestQuantityHandling:
         """EXIT signals without quantity should use the current position size."""
         product_id = "BINANCE:BTCUSDT-PERP"
         mock_exchange_adapter.positions[product_id] = Position(
-            strategy_id="test-strategy",
+            strategy_id="test_strategy",
             product_id=product_id,
             side=PositionSide.LONG,
             quantity=Decimal("0.25"),
@@ -1447,7 +1447,7 @@ class TestQuantityHandling:
     ):
         product_id = "BINANCE:BTCUSDT-PERP"
         mock_exchange_adapter.positions[product_id] = Position(
-            strategy_id="test-strategy",
+            strategy_id="test_strategy",
             product_id=product_id,
             side=PositionSide.LONG,
             quantity=Decimal("0.25"),
@@ -1491,7 +1491,7 @@ class TestQuantityHandling:
         product_id = "BINANCE:BTCUSDT-PERP"
         if position_side is not None:
             mock_exchange_adapter.positions[product_id] = Position(
-                strategy_id="test-strategy",
+                strategy_id="test_strategy",
                 product_id=product_id,
                 side=position_side,
                 quantity=Decimal("0.25"),
@@ -1542,7 +1542,7 @@ class TestQuantityHandling:
     ):
         product_id = "BINANCE:BTCUSDT-PERP"
         mock_exchange_adapter.positions[product_id] = Position(
-            strategy_id="test-strategy",
+            strategy_id="test_strategy",
             product_id=product_id,
             side=PositionSide.LONG,
             quantity=Decimal("0.25"),
@@ -1592,7 +1592,7 @@ class TestQuantityHandling:
     ):
         product_id = "BINANCE:BTCUSDT-PERP"
         mock_exchange_adapter.positions[product_id] = Position(
-            strategy_id="test-strategy",
+            strategy_id="test_strategy",
             product_id=product_id,
             side=PositionSide.LONG,
             quantity=Decimal("0.25"),
@@ -1602,9 +1602,15 @@ class TestQuantityHandling:
         started = threading.Event()
         release = threading.Event()
 
-        def executor(_signal, _decision):
+        def send(product_id, *, account_id):
             started.set()
             assert release.wait(timeout=1)
+            return True
+
+        mock_exchange_adapter.exit_authoritative_position = send
+
+        def executor(_signal, _decision):
+            execution_engine.exit_authoritative_position(product_id, account_id="fixture")
             return {"status": "verified_flat"}
 
         thread = threading.Thread(
@@ -1638,7 +1644,7 @@ class TestQuantityHandling:
     ):
         product_id = "BINANCE:BTCUSDT-PERP"
         mock_exchange_adapter.positions[product_id] = Position(
-            strategy_id="test-strategy",
+            strategy_id="test_strategy",
             product_id=product_id,
             side=PositionSide.LONG,
             quantity=Decimal("0.25"),
@@ -1649,6 +1655,7 @@ class TestQuantityHandling:
         release = threading.Event()
 
         def executor(_signal, _decision):
+            execution_engine._submission_gate_owner.mark_authoritative_exit_sending()
             started.set()
             assert release.wait(timeout=1)
             return {"status": "verified_flat"}
@@ -1687,7 +1694,7 @@ class TestQuantityHandling:
     ):
         product_id = "BINANCE:BTCUSDT-PERP"
         mock_exchange_adapter.positions[product_id] = Position(
-            strategy_id="test-strategy",
+            strategy_id="test_strategy",
             product_id=product_id,
             side=PositionSide.LONG,
             quantity=Decimal("0.25"),
@@ -1884,7 +1891,7 @@ class TestQuantityHandling:
             )
         else:
             mock_exchange_adapter.positions[product_id] = Position(
-                strategy_id="test-strategy",
+                strategy_id="test_strategy",
                 product_id=product_id,
                 side=PositionSide.SHORT,
                 quantity=Decimal("0.25"),
@@ -1917,7 +1924,7 @@ class TestQuantityHandling:
     ):
         product_id = "BINANCE:BTCUSDT-PERP"
         mock_exchange_adapter.positions[product_id] = Position(
-            strategy_id="test-strategy",
+            strategy_id="test_strategy",
             product_id=product_id,
             side=PositionSide.LONG,
             quantity=Decimal("0.25"),
@@ -1950,7 +1957,7 @@ class TestQuantityHandling:
     ):
         product_id = "BINANCE:BTCUSDT-PERP"
         mock_exchange_adapter.positions[product_id] = Position(
-            strategy_id="test-strategy",
+            strategy_id="test_strategy",
             product_id=product_id,
             side=PositionSide.LONG,
             quantity=Decimal("0.25"),
@@ -2026,7 +2033,7 @@ def test_verified_net_reduction_requires_gate_and_omits_reduce_only(
             preflight_remote_quantity=Decimal("3"),
         )
 
-    generation = engine._begin_authoritative_exit(timeout=0.1)
+    generation = engine._begin_authoritative_exit(signal=MagicMock(), resend=MagicMock())
     assert generation is not None
     try:
         order_id = engine.submit_verified_net_reduction(
@@ -10806,7 +10813,9 @@ def test_execution_engine_submission_gate_facade_delegates_to_single_owner(
     engine.latch_order_event_stream_failure()
 
     gate.try_begin_submission.assert_called_once_with()
-    gate.halt_and_drain.assert_called_once_with(timeout=7)
+    gate.halt_and_drain.assert_called_once_with(
+        timeout=7, include_entries=True, covers_closes=True
+    )
     gate.run_when_submissions_drained.assert_called_once_with(callback)
     gate.resume_submissions.assert_called_once_with()
     gate.halt_for_reconcile.assert_called_once_with(timeout=3)

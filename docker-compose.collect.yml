@@ -1,0 +1,57 @@
+name: fluxtrade-collect
+
+services:
+  rithmic-collect-init:
+    image: fluxtrade-rithmic-collect:local
+    pull_policy: never
+    restart: "no"
+    user: "0:0"
+    entrypoint: ["install", "-d", "-o", "1000", "-g", "1000", "-m", "0700", "/var/lib/fluxtrade/rithmic-sessions"]
+    volumes:
+      - rithmic_session_registry:/var/lib/fluxtrade
+
+  rithmic-collect:
+    image: fluxtrade-rithmic-collect:local
+    build:
+      context: ./rust-data-service
+      dockerfile: Dockerfile.collect
+      additional_contexts:
+        rithmic_protos: ${RITHMIC_PROTO_DIR:-./rithmic-protos}
+    restart: unless-stopped
+    stop_grace_period: 30s
+    user: "1000:1000"
+    depends_on:
+      rithmic-collect-init:
+        condition: service_completed_successfully
+    environment:
+      FLUXTRADE_CREDENTIALS_PATH: /run/secrets/fluxtrade/credentials.toml
+      RITHMIC_SESSION_REGISTRY_DIR: /var/lib/fluxtrade/rithmic-sessions
+      FLUXTRADE_RITHMIC_LOGIN_LEDGER_PATH: /var/lib/fluxtrade/rithmic-sessions/login-ledger.jsonl
+    command:
+      - rithmic-collect
+      - --profile=${RITHMIC_PROFILE:-}
+      - --lake-dir=/lake
+      - --nq=NQH7
+      - --mnq=MNQH7
+      - --es=ESH7
+      - --mes=MESH7
+      - --gc=GCG7
+      - --mgc=MGCG7
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+    volumes:
+      - ${FLUXTRADE_SECRETS_DIR:?FLUXTRADE_SECRETS_DIR is required}:/run/secrets/fluxtrade:ro
+      - rithmic_session_registry:/var/lib/fluxtrade
+      - type: bind
+        source: /Volumes/Dev/Datasets/rithmic/lake
+        target: /lake
+        bind:
+          create_host_path: false
+
+volumes:
+  rithmic_session_registry:
+    name: fluxtrade_rithmic_session_registry
+    external: true

@@ -699,7 +699,7 @@ def test_s6_dropped_exit_order_ends_failed(tmp_path):
     clock = paper.BacktestClock()
     engine = paper._execution_engine(factory, adapter, clock)
     engine._position_loader = lambda s, q: SimpleNamespace(
-        side=PositionSide.LONG, quantity=D(1)
+        strategy_id=s, product_id=q, side=PositionSide.LONG, quantity=D(1)
     )
     candle = paper._candle(PERP, T0)
     clock.set_time(T0 / 1000)

@@ -109,6 +109,7 @@ from src.core.strategy_test_run_service import StrategyTestRunService
 from src.core.runtime_environment import RuntimeEnvironment
 from src.core.runtime_capabilities import (
     DefaultRuntimeBootstrap,
+    KillSwitchClearPreparation,
     NoopRuntimeCapabilities,
     RuntimeBootstrapFactory,
     RuntimeCallbacks,
@@ -381,6 +382,10 @@ class StrategyEngine:
             raise ValueError("live adapter requires instrument_product_ids")
         self._startup_auto_recovery_allowed = False
         self._startup_lock_cause: str | None = None
+        self._startup_provenance: str | None = None
+        self._startup_gate_lock = threading.RLock()
+        self._startup_superseded = False
+        self._startup_assessing = False
         if adapter is None:
             if effective_adapter_config.get("mode", "simulated") != "simulated":
                 raise ValueError(
@@ -538,10 +543,12 @@ class StrategyEngine:
         self._boot_state_service = EngineBootStateService(
             ops_safety=self.ops_safety,
             redis_client=self.redis_client,
+            startup_redis_factory=create_redis_client,
             system_state_key=self._system_state_key,
             system_boot_state_key=self._system_boot_state_key,
             boot_id=self._boot_id,
             logger=logger,
+            on_db_failure=self._finish_failed_assessment,
         )
         self.order_event_thread = None
         self._order_event_stop = threading.Event()
@@ -604,9 +611,7 @@ class StrategyEngine:
             stop_order_event_stream=lambda **values: (
                 self._stop_exchange_order_event_stream(**values)
             ),
-            start_order_event_stream=lambda: (
-                self._start_exchange_order_event_stream()
-            ),
+            start_order_event_stream=lambda: self._restart_venue_order_event_stream(),
             current_order_event_thread=lambda: self.order_event_thread,
             publish_authoritative_summary=lambda summary: (
                 self._publish_authoritative_account_summary(summary)
@@ -812,7 +817,13 @@ class StrategyEngine:
                 self._mark_kill_switch_operation_completed(**kwargs)
             ),
             prepare_kill_switch_clear=(
-                lambda: self._venue_runtime.prepare_kill_switch_clear()
+                lambda: KillSwitchClearPreparation(
+                    allowed=False,
+                    drift_generation=None,
+                    blocking_reason="startup in progress, retry after startup",
+                )
+                if self._startup_assessing
+                else self._venue_runtime.prepare_kill_switch_clear()
             ),
             assert_leadership=lambda: self._assert_runtime_leadership(),
             clear_kill_switch=lambda **kwargs: self.ops_safety.clear_kill_switch(
@@ -885,14 +896,15 @@ class StrategyEngine:
             return result
 
         self.notification_dispatcher.start()
-        run_phase(self._halt_for_kill_switch)
+
+        def halt_for_startup():
+            with self._startup_gate_lock:
+                self._halt_for_kill_switch()
+                self._startup_superseded = False
+
+        run_phase(halt_for_startup)
         run_phase(self._start_command_listener)
-
-        def check_system_state() -> bool:
-            with self._ops_command_lock:
-                return self._check_system_state()
-
-        persisted_lockdown = run_phase(check_system_state)
+        persisted_lockdown = run_phase(self._check_system_state)
         run_phase(self._reconcile_startup_balance)
         run_phase(self._initialize_strategy_state_cache_on_startup)
         run_phase(self._start_strategy_state_subscriber_on_startup)
@@ -925,21 +937,17 @@ class StrategyEngine:
                 else:
                     self._halt_for_kill_switch()
                     lockdown = True
-            if lockdown:
-                if self._can_auto_resume_after_startup_recovery(reconciliation):
+            if (
+                lockdown
+                and self._can_auto_resume_after_startup_recovery(reconciliation)
+                and not self._persisted_lockdown()
+            ):
+                with self._ops_command_lock, self._startup_gate_lock:
+                    if self._startup_superseded:
+                        return True
                     self._resume_after_kill_switch()
-                    lockdown = False
-                    logger.info(
-                        "Startup reconciliation passed; submissions resumed "
-                        "automatically"
-                    )
-                elif self._startup_lock_cause == "explicit_lockdown":
-                    with self._ops_command_lock:
-                        if self._kill_switch_halted:
-                            self._run_ops_kill_switch(
-                                actor="startup_recovery",
-                                reason="persisted_lockdown",
-                            )
+                lockdown = False
+                logger.info("Startup reconciliation passed; submissions resumed automatically")
             return lockdown
 
         run_phase(apply_reconciliation_result)
@@ -974,6 +982,10 @@ class StrategyEngine:
         if self._venue_runtime.start_order_event_stream():
             return
         self._generic_order_event_stream.start()
+
+    def _restart_venue_order_event_stream(self) -> None:
+        self.ops_safety.release_close_cover()
+        self._start_exchange_order_event_stream()
 
     def _stop_exchange_order_event_stream(self, *, timeout: float) -> bool:
         """Stop the generic order-event worker within a bounded timeout."""
@@ -1590,17 +1602,47 @@ class StrategyEngine:
         )
         self._runtime_position_failure_logged = True
 
+    def _finish_failed_assessment(self) -> None:
+        with self._ops_command_lock, self._startup_gate_lock:
+            self._startup_auto_recovery_allowed = False
+            self._startup_lock_cause = "state_verification_failed"
+            if not self._startup_superseded:
+                self._halt_for_kill_switch()
+                self._startup_superseded = False
+            self._startup_assessing = False
+
     def _check_system_state(self) -> bool:
         """
         Checks 'system:state'. If 'LOCKDOWN', enters a paused loop.
         """
         logger.info("🔍 Checking System State...")
         self._boot_started = True
-        assessment = self._boot_state_service.assess_startup()
-        self._startup_auto_recovery_allowed = assessment.auto_recovery_allowed
-        self._startup_lock_cause = assessment.lock_cause
+        with self._ops_command_lock, self._startup_gate_lock:
+            self._startup_assessing = True
+            if not self._kill_switch_halted:
+                self._startup_superseded = False
+        try:
+            assessment = self._boot_state_service.assess_startup()
+            newer_lockdown = not assessment.locked and self._persisted_lockdown()
+            with self._ops_command_lock, self._startup_gate_lock:
+                self._startup_provenance = assessment.provenance
+                if not self._startup_assessing:
+                    return True
+                self._startup_auto_recovery_allowed = assessment.auto_recovery_allowed
+                self._startup_lock_cause = assessment.lock_cause
+                if self._startup_superseded:
+                    return True
+                if assessment.locked:
+                    self._halt_for_kill_switch()
+                    self._startup_superseded = False
+                elif newer_lockdown:
+                    self._halt_for_kill_switch()
+                else:
+                    self._resume_after_kill_switch()
+        finally:
+            with self._ops_command_lock:
+                self._startup_assessing = False
         if assessment.locked:
-            self._halt_for_kill_switch()
             logger.warning(
                 "SYSTEM LOCKED (db=%s redis=%s db_boot=%s redis_boot=%s); "
                 "startup recovery required",
@@ -1610,17 +1652,41 @@ class StrategyEngine:
                 assessment.redis_boot,
             )
             return True
+        if newer_lockdown:
+            return True
 
-        self._resume_after_kill_switch()
         logger.info(
             "System State: %s. Proceeding.",
             assessment.db_state or assessment.redis_state or SYSTEM_STATE_OK,
         )
         return False
 
+    def _persisted_lockdown(self) -> bool:
+        db_state = redis_state = error = None
+        try:
+            db_state = self.ops_safety.latest_kill_switch_state(startup=True)
+            redis_state = self._boot_state_service.read_system_state()
+        except Exception as caught:
+            error = caught
+        locked = error is not None or SYSTEM_STATE_LOCKDOWN in (db_state, redis_state)
+        if locked:
+            logger.critical(
+                "P0 startup LOCKDOWN db=%s redis=%s provenance=%s reason=%s error=%s",
+                db_state,
+                redis_state,
+                "state_verification_failed" if error else "unsourced_lockdown",
+                "reread_failed" if error else "written_during_startup",
+                error,
+            )
+        return locked
+
     def _halt_for_kill_switch(self) -> None:
-        self._kill_switch_halted = True
-        self.execution_engine.halt_and_drain(timeout=0)
+        with self._startup_gate_lock:
+            self._startup_superseded = True
+            self._kill_switch_halted = True
+            self.execution_engine.halt_and_drain(
+                timeout=0, include_entries=False, covers_closes=False
+            )
 
     def _clear_local_kill_switch_halt(self) -> None:
         if self._entry_admission_gate is not None:
@@ -1828,7 +1894,7 @@ class StrategyEngine:
 
     def _runtime_signal_allowed(self, signal: Signal) -> bool:
         """Apply runtime-wide submission gates before risk or execution."""
-        if signal.type == SignalType.NO_SIGNAL:
+        if signal.type in (SignalType.NO_SIGNAL, SignalType.EXIT_LONG, SignalType.EXIT_SHORT):
             return True
         if self._kill_switch_halted:
             logger.warning(
@@ -1937,6 +2003,8 @@ class StrategyEngine:
         candle: Candlestick | None = None,
     ) -> bool:
         """Avoid consuming a kill-switch rejection as benign health suppression."""
+        if signal.type in (SignalType.EXIT_LONG, SignalType.EXIT_SHORT):
+            return True
         if (
             self._kill_switch_halted
             and not self.execution_engine.order_event_stream_failed

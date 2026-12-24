@@ -3,6 +3,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{ensure, Context, Result};
 
+use super::session_registry::Refusal;
 use super::{codec, protocol};
 
 #[derive(Debug, thiserror::Error)]
@@ -60,9 +61,24 @@ struct RetryableSessionError {
 }
 
 pub(crate) fn is_fatal_session_error(error: &anyhow::Error) -> bool {
-    error
+    error.chain().any(|source| {
+        source.downcast_ref::<FatalSessionError>().is_some()
+            || matches!(
+                source.downcast_ref::<Refusal>(),
+                Some(Refusal::LoginRejectedLatched(_) | Refusal::LoginQuotaExhausted)
+            )
+    })
+}
+
+pub(crate) fn login_rejection(error: &anyhow::Error) -> Option<Option<u32>> {
+    let fatal = error
         .chain()
-        .any(|source| source.downcast_ref::<FatalSessionError>().is_some())
+        .find_map(|source| source.downcast_ref::<FatalSessionError>())?;
+    matches!(
+        fatal.reason,
+        SessionFailureReason::ResponseCodeRejected | SessionFailureReason::HandshakeRejected
+    )
+    .then_some(fatal.provider_response_code)
 }
 
 pub(crate) fn failure_diagnostics(error: &anyhow::Error) -> (&'static str, Option<u32>) {
@@ -144,11 +160,17 @@ pub(crate) struct LoginParameters {
     app_version: String,
     plant: Plant,
     session_registry: Option<(PathBuf, String)>,
+    aggregated_quotes: Option<bool>,
 }
 
 impl LoginParameters {
     pub(crate) fn with_session_registry(mut self, dir: PathBuf, profile: String) -> Self {
         self.session_registry = Some((dir, profile));
+        self
+    }
+
+    pub(crate) fn with_full_quotes(mut self) -> Self {
+        self.aggregated_quotes = Some(false);
         self
     }
 
@@ -201,6 +223,7 @@ impl LoginParameters {
             app_version,
             plant,
             session_registry: None,
+            aggregated_quotes: None,
         })
     }
 }
@@ -248,6 +271,15 @@ impl RithmicSession {
                 )
                 .into());
             }
+            tracing::info!(
+                has_aggregated_quotes = ?response
+                    .system_name
+                    .iter()
+                    .zip(&response.has_aggregated_quotes)
+                    .find(|(name, _)| **name == self.login.system_name)
+                    .map(|(_, aggregated)| *aggregated),
+                "Rithmic system information"
+            );
             Ok(())
         })();
         self.finish_response(result, SessionState::AwaitingReconnect)
@@ -274,7 +306,7 @@ impl RithmicSession {
             mac_addr: vec![],
             os_version: None,
             os_platform: None,
-            aggregated_quotes: None,
+            aggregated_quotes: self.login.aggregated_quotes,
         })?;
         self.state = SessionState::AwaitingLogin;
         Ok(frame)
@@ -377,15 +409,14 @@ impl RithmicSession {
 
     fn accept_handshake_reject(&mut self, frame: &[u8]) -> Result<()> {
         expect_template(frame, REJECT)?;
-        let response: protocol::Reject = codec::decode(frame)?;
+        let code = codec::decode::<protocol::Reject>(frame)
+            .ok()
+            .and_then(|response| canonical_non_success_code(response.rp_code.first()?));
         self.state = SessionState::Failed;
         Err(FatalSessionError::new(
             "stable_error_code=rithmic_handshake_rejected",
             SessionFailureReason::HandshakeRejected,
-            response
-                .rp_code
-                .first()
-                .and_then(|code| canonical_non_success_code(code)),
+            code,
         )
         .into())
     }
@@ -573,6 +604,14 @@ pub(crate) fn handshake_rejection_with_contexts() -> anyhow::Error {
 }
 
 #[cfg(test)]
+impl super::transport::PayloadFailureKind {
+    #[allow(dead_code)]
+    pub(crate) fn quota_login_refusal() -> anyhow::Error {
+        anyhow::Error::new(Refusal::LoginQuotaExhausted)
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -659,6 +698,21 @@ mod tests {
         login_session.begin_login().unwrap();
 
         [discovery, login_session]
+    }
+
+    #[test]
+    fn other_logins_unchanged() {
+        for plant in [Plant::Ticker, Plant::Order, Plant::History, Plant::Pnl] {
+            let mut session = RithmicSession::new(login(plant));
+            session.begin_system_info().unwrap();
+            session
+                .accept_system_info(&system_info(&["test-system"], "0"))
+                .unwrap();
+            session.mark_reconnected().unwrap();
+            let request: protocol::RequestLogin =
+                codec::decode(&session.begin_login().unwrap()).unwrap();
+            assert_eq!(request.aggregated_quotes, None, "{plant:?}");
+        }
     }
 
     #[test]

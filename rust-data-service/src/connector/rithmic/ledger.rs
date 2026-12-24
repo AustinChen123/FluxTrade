@@ -1,8 +1,9 @@
 use super::{
     codec,
     order_field_policy::{
-        optional_nonnegative_decimal, optional_nonnegative_decimal_with_diagnostic,
-        optional_quantity_with_diagnostic, required_quantity_with_diagnostic, NumericFieldContext,
+        floor_buy_limit_price, optional_nonnegative_decimal,
+        optional_nonnegative_decimal_with_diagnostic, optional_quantity_with_diagnostic,
+        required_quantity_with_diagnostic, NumericFieldContext,
     },
     protocol,
     session::{classify_response_codes, ensure_success, ResponseDisposition},
@@ -423,7 +424,11 @@ fn order_snapshot_from_notification(
             numeric_context.clone(),
         )?,
         price: optional_nonnegative_decimal_with_diagnostic(
-            response.price,
+            floor_buy_limit_price(
+                response.price,
+                response.transaction_type,
+                response.price_type,
+            ),
             "order price",
             "price",
             numeric_context.clone(),
@@ -655,7 +660,11 @@ fn rithmic_order_snapshot(
             numeric_context.clone(),
         )?,
         price: optional_nonnegative_decimal_with_diagnostic(
-            response.price,
+            floor_buy_limit_price(
+                response.price,
+                response.transaction_type,
+                response.price_type,
+            ),
             "order price",
             "price",
             numeric_context.clone(),

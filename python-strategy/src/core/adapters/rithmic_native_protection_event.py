@@ -6,6 +6,7 @@ from collections.abc import Callable
 from decimal import Decimal, InvalidOperation
 from typing import Protocol, cast
 
+from src.core.adapters.rithmic_native_bracket import floor_short_target_price
 from src.core.interfaces import IOrderRepository
 from src.core.interfaces.exchange import ExchangeOrderEvent
 
@@ -13,6 +14,7 @@ from src.core.interfaces.exchange import ExchangeOrderEvent
 class _NativeProtectionOrder(Protocol):
     id: str
     type: str
+    side: str
     exchange_order_id: str | None
     trigger_price: Decimal | None
     intent_payload: dict[str, object] | None
@@ -111,7 +113,12 @@ def _verify_confirmation(
         remote_price = Decimal(str(raw_price))
     except (InvalidOperation, TypeError, ValueError):
         remote_price = Decimal("NaN")
-    if not remote_price.is_finite() or remote_price <= 0:
+    short_target = order.type == "take_profit" and order.side == "buy"
+    if (
+        not remote_price.is_finite()
+        or remote_price < 0
+        or (remote_price == 0 and not short_target)
+    ):
         return {
             **result,
             "action": "unresolved_native_protection_price_missing",
@@ -132,7 +139,11 @@ def _verify_confirmation(
             expected_price = Decimal(str(expected_raw))
         except (InvalidOperation, TypeError, ValueError):
             expected_price = Decimal("NaN")
-        if not expected_price.is_finite() or expected_price != remote_price:
+        if (
+            not expected_price.is_finite()
+            or floor_short_target_price(order.type, order.side, expected_price)
+            != remote_price
+        ):
             payload["protection_confirmation"] = "conflict"
             order.intent_payload = payload
             repository.update_order(stored_order)
