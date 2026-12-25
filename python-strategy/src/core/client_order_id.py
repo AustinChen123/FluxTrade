@@ -13,6 +13,7 @@ from typing import Callable
 MAX_CANONICAL_LENGTH = 128
 _COMPONENT_RE = re.compile(r"^[A-Za-z0-9_.:]+$")
 _STRATEGY_COMPONENT_RE = re.compile(r"^[A-Za-z0-9_.:-]+$")
+_ATTEMPT_SUFFIX_RE = re.compile(r"\.a([2-9]|[1-9][0-9]+)$")
 _last_ts_ns = 0
 _lock = threading.Lock()
 
@@ -100,6 +101,31 @@ def linked_client_order_id(client_order_id: str, action: str) -> str:
     linked = f"{parts.strategy_id}-{parts.instance_id}-{action}-{parts.ts_ns}"
     parse_client_order_id(linked)
     return linked
+
+
+def attempt_client_order_id(client_order_id: str, attempt: int) -> str:
+    """Return the ID of send number `attempt`; attempt 1 is the signal's own ID."""
+    if attempt < 1:
+        raise ValueError("attempt must be positive")
+    base, _ = split_attempt_client_order_id(client_order_id)
+    if attempt == 1:
+        return base
+    head, _, ts_ns = base.rpartition("-")
+    attempt_id = f"{head}.a{attempt}-{ts_ns}"
+    parse_client_order_id(attempt_id)
+    return attempt_id
+
+
+def split_attempt_client_order_id(client_order_id: str) -> tuple[str, int]:
+    """Return the signal's ID and the attempt number carried by `client_order_id`."""
+    parse_client_order_id(client_order_id)
+    head, _, ts_ns = client_order_id.rpartition("-")
+    suffix = _ATTEMPT_SUFFIX_RE.search(head)
+    if suffix is None:
+        return client_order_id, 1
+    base = f"{head[: suffix.start()]}-{ts_ns}"
+    parse_client_order_id(base)
+    return base, int(suffix.group(1))
 
 
 def is_valid_client_order_id(client_order_id: str) -> bool:

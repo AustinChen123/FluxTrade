@@ -366,6 +366,10 @@ pub(crate) fn invalid_snapshot_price_diagnostic_for_binding_test() -> anyhow::Er
         .expect_err("invalid snapshot price is rejected")
 }
 
+pub(crate) fn is_rithmic_order_notification(payload: &[u8]) -> Result<bool> {
+    Ok(codec::template_id(payload)? == RITHMIC_ORDER_NOTIFICATION)
+}
+
 pub(crate) fn is_order_snapshot_response(template_id: i32) -> bool {
     template_id == SHOW_ORDERS_RESPONSE
 }

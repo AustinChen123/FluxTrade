@@ -219,3 +219,33 @@ async fn collect_trade_routes(connection: &mut RithmicConnection) -> Result<Vec<
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_latched_login_is_fatal_among_the_session_refusals() {
+        for (refusal, retryable) in [
+            (Refusal::LoginRejectedLatched("x".into()), false),
+            (Refusal::LoginQuotaExhausted, true),
+            (
+                Refusal::PlantCapReached {
+                    live: 0,
+                    residual: 3,
+                },
+                true,
+            ),
+            (Refusal::SameProfilePlantLive, true),
+            (Refusal::RegistryUnavailable("x".into()), true),
+        ] {
+            let error = anyhow::Error::new(refusal).context("connect");
+            let error = classify_order_session_failure(error);
+            assert_eq!(
+                is_retryable_order_session_error(&error),
+                retryable,
+                "{error:#}"
+            );
+        }
+    }
+}

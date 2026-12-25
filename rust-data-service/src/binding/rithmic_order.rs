@@ -328,7 +328,7 @@ impl PyOrderClient {
                 .map_err(|_| anyhow::anyhow!("Rithmic order runtime lock is unavailable"))?
                 .lookup(client_order_id, exchange, symbol)
         })
-        .map(|snapshot| snapshot.map(PyLedgerOrder::from))
+        .map(|attempts| highest_attempt(attempts).map(PyLedgerOrder::from))
         .map_err(|error| runtime_error(py, error))
     }
 
@@ -346,6 +346,10 @@ impl PyOrderClient {
             .lock()
             .map_err(|_| PyRuntimeError::new_err("Rithmic order runtime lock is unavailable"))
     }
+}
+
+fn highest_attempt<T>(ascending: Vec<T>) -> Option<T> {
+    ascending.into_iter().last()
 }
 
 fn decimal(value: &str, field: &str) -> PyResult<Decimal> {
@@ -444,6 +448,12 @@ fn runtime_error(py: Python<'_>, error: anyhow::Error) -> PyErr {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lookup_hands_python_the_highest_attempt() {
+        assert_eq!(highest_attempt(vec![1, 2, 3]), Some(3));
+        assert_eq!(highest_attempt(Vec::<i32>::new()), None);
+    }
 
     #[test]
     fn runtime_error_attaches_only_typed_safe_order_diagnostic() {
@@ -572,6 +582,7 @@ def run(expected_field):
         use crate::rithmic_ledger::ledger::AccountIdentity;
 
         let event = OrderEvent {
+            sequence: 0,
             account: AccountIdentity {
                 fcm_id: "FCM".to_string(),
                 ib_id: "IB".to_string(),

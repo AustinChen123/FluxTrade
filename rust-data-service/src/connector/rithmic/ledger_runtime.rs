@@ -261,6 +261,11 @@ pub(crate) struct RecoveryQuery<'a> {
     pub(crate) fill_finish_index: i32,
 }
 
+pub(crate) struct FillWindow {
+    pub(crate) start_index: i32,
+    pub(crate) finish_index: i32,
+}
+
 #[derive(Debug)]
 /// ORDER and PNL snapshots are complete individually but not atomic across plants.
 pub(crate) struct RemoteLedgerSnapshot {
@@ -335,7 +340,10 @@ pub(crate) async fn order_snapshot(
     account_id: Option<&str>,
     recovery: Option<RecoveryQuery<'_>>,
 ) -> Result<OrderStage> {
-    let account_id = validate_request(account_id, recovery.as_ref())?;
+    let history = recovery
+        .as_ref()
+        .filter(|recovery| !recovery.basket_ids.is_empty());
+    let account_id = validate_request(account_id, history)?;
     order_stage(line, account_id, recovery).await
 }
 
@@ -669,15 +677,23 @@ async fn collect_orders(
 ) -> Result<(Vec<OrderSnapshot>, bool)> {
     let mut orders = Vec::new();
     let mut basket_ids = HashSet::new();
+    let mut orders_351 = Vec::new();
+    let mut basket_ids_351 = HashSet::new();
     let mut interleaved_notification = false;
     loop {
         let payload = connection.stage_next(StageRead::Orders).await?;
-        if accept_order_event(
-            &mut orders,
-            &mut basket_ids,
-            &mut interleaved_notification,
-            ledger::decode_order_snapshot_event(&payload, request_key, account)?,
-        )? {
+        let event = ledger::decode_order_snapshot_event(&payload, request_key, account)?;
+        let (rows, ids) = if ledger::is_rithmic_order_notification(&payload)? {
+            (&mut orders_351, &mut basket_ids_351)
+        } else {
+            (&mut orders, &mut basket_ids)
+        };
+        if accept_order_event(rows, ids, &mut interleaved_notification, event)? {
+            orders.extend(
+                orders_351
+                    .into_iter()
+                    .filter(|order| !basket_ids.contains(&order.basket_id)),
+            );
             return Ok((orders, interleaved_notification));
         }
     }

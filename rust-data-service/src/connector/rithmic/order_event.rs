@@ -14,6 +14,7 @@ const EXCHANGE_ORDER_NOTIFICATION: i32 = 352;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct OrderEvent {
+    pub(crate) sequence: u64,
     pub(crate) account: AccountIdentity,
     pub(crate) client_order_id: Option<String>,
     pub(crate) window_name: Option<String>,
@@ -113,6 +114,7 @@ pub(crate) fn decode_order_event(
         },
     )?;
     Ok(OrderEvent {
+        sequence: 0,
         account,
         client_order_id: optional_text(response.user_tag),
         window_name: optional_text(response.window_name),

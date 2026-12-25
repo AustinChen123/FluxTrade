@@ -201,7 +201,7 @@ fn recorded_order_flow_acks_cancels_and_fills_in_wire_order() {
 
     assert!(pending.is_none());
     cancelled.try_recv().unwrap().unwrap();
-    let found = found.try_recv().unwrap().unwrap().unwrap();
+    let found = found.try_recv().unwrap().unwrap().remove(0);
     assert_eq!(found.basket_id, "basket-2");
     assert_eq!(found.average_fill_price, Some(dec!(28097.5)));
     assert_eq!(

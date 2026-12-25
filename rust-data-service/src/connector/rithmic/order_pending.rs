@@ -58,9 +58,9 @@ pub(super) enum Pending {
         client_order_id: String,
         exchange: String,
         symbol: String,
-        matches: Vec<OrderSnapshot>,
+        matches: Vec<(bool, OrderSnapshot)>,
         deadline: Instant,
-        reply: std_mpsc::SyncSender<Result<Option<OrderSnapshot>>>,
+        reply: std_mpsc::SyncSender<Result<Vec<OrderSnapshot>>>,
     },
 }
 
@@ -317,6 +317,17 @@ fn merge_basket_id(current: &mut Option<String>, candidate: Option<String>) -> R
     Ok(())
 }
 
+pub(super) fn attempt_number(base: &str, client_order_id: &str) -> Option<u32> {
+    if client_order_id == base {
+        return Some(1);
+    }
+    let (head, stamp) = base.rsplit_once('-')?;
+    let (other_head, other_stamp) = client_order_id.rsplit_once('-')?;
+    let digits = other_head.strip_prefix(head)?.strip_prefix(".a")?;
+    let number: u32 = digits.parse().ok()?;
+    (stamp == other_stamp && number >= 2 && number.to_string() == digits).then_some(number)
+}
+
 pub(super) fn update_pending_from_snapshot(
     pending: &mut Option<Pending>,
     payload: &[u8],
@@ -337,16 +348,35 @@ pub(super) fn update_pending_from_snapshot(
     let OrderSnapshotEvent::Snapshot(snapshot) = event else {
         bail!("Rithmic order snapshot completed on notification template");
     };
-    if snapshot.client_order_id.as_deref() == Some(client_order_id.as_str()) {
+    if snapshot
+        .client_order_id
+        .as_deref()
+        .is_some_and(|found| attempt_number(client_order_id, found).is_some())
+    {
         ensure!(
             snapshot.exchange.eq_ignore_ascii_case(exchange) && snapshot.symbol == *symbol,
             "Rithmic lookup client ID matched a different instrument"
         );
+        let is_351 = ledger::is_rithmic_order_notification(payload)?;
         ensure!(
-            matches.is_empty(),
+            matches.iter().all(|(_, held)| {
+                held.basket_id == snapshot.basket_id
+                    || held.client_order_id != snapshot.client_order_id
+            }),
             "duplicate Rithmic lookup client order ID"
         );
-        matches.push(*snapshot);
+        match matches
+            .iter_mut()
+            .find(|(_, held)| held.basket_id == snapshot.basket_id)
+        {
+            Some(held) => {
+                ensure!(held.0 != is_351, "duplicate Rithmic lookup client order ID");
+                if !is_351 {
+                    *held = (is_351, *snapshot);
+                }
+            }
+            None => matches.push((is_351, *snapshot)),
+        }
     }
     Ok(())
 }
@@ -358,6 +388,7 @@ pub(super) fn complete_lookup(
 ) -> Result<()> {
     let Some(Pending::Lookup {
         request_key,
+        client_order_id,
         mut matches,
         reply,
         ..
@@ -370,7 +401,13 @@ pub(super) fn complete_lookup(
             == OrderSnapshotEvent::RequestCompleted,
         "Rithmic lookup did not complete"
     );
-    let _ = reply.send(Ok(matches.pop()));
+    matches.sort_by_key(|(_, order)| {
+        order
+            .client_order_id
+            .as_deref()
+            .and_then(|found| attempt_number(&client_order_id, found))
+    });
+    let _ = reply.send(Ok(matches.into_iter().map(|(_, order)| order).collect()));
     Ok(())
 }
 

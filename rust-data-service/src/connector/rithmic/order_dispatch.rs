@@ -1,6 +1,6 @@
 use super::{
     ledger::{self, AccountIdentity, OrderSnapshot, UserType},
-    ledger_runtime::OrderStage,
+    ledger_runtime::{FillWindow, OrderStage},
     order::TradeRoute,
     order_command::{self, BracketOrder, ExitPosition, NewOrder, OrderAck, ProtectionModification},
     order_pending::{Pending, SubmitKind},
@@ -49,12 +49,13 @@ pub(super) enum Command {
         exchange: String,
         symbol: String,
         deadline: Instant,
-        reply: Reply<Option<OrderSnapshot>>,
+        reply: Reply<Vec<OrderSnapshot>>,
     },
     Snapshot {
         account_id: Option<String>,
+        fills: Option<FillWindow>,
         deadline: Instant,
-        reply: Reply<OrderStage>,
+        reply: Reply<(OrderStage, u64)>,
     },
     Shutdown,
 }
