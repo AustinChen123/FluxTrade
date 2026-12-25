@@ -418,6 +418,7 @@ def _dispatch_operator_flatten(case, *, operation_id: str | None):
     command = OpsCommandService(
         operation_lock=nullcontext,
         kill_switch_operation_completed=lambda **_kwargs: False,
+        kill_switch_completed_in_memory=lambda **_kwargs: False,
         halt_for_kill_switch=lambda: None,
         persist_lockdown_database=lambda **_kwargs: None,
         persist_lockdown_redis=lambda: None,
@@ -653,6 +654,7 @@ def test_operator_flat_correction_commits_before_redis_and_restores_after_restar
     command = OpsCommandService(
         operation_lock=nullcontext,
         kill_switch_operation_completed=lambda **_kwargs: False,
+        kill_switch_completed_in_memory=lambda **_kwargs: False,
         halt_for_kill_switch=lambda: None,
         persist_lockdown_database=lambda **_kwargs: None,
         persist_lockdown_redis=lambda: None,
