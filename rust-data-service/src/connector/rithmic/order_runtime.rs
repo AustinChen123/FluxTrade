@@ -11,7 +11,7 @@ use super::{
     profile_lock::ProfileLease,
     transport::{
         self, heartbeat_establishes_stability, is_retryable_connection_error, maintenance_active,
-        maintenance_retry_delay, ConnectionEvent, MaintenanceRecoveryBudget, RithmicConnection,
+        maintenance_retry_delay, ConnectionEvent, RithmicConnection,
     },
 };
 use anyhow::{bail, ensure, Context, Result};
@@ -50,6 +50,9 @@ const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 const DROP_JOIN_BOUND: Duration = Duration::from_secs(3);
 const RECONNECT_INITIAL: Duration = Duration::from_secs(1);
 const RECONNECT_MAX: Duration = Duration::from_secs(30);
+const MAINTENANCE_UNKNOWN: &str =
+    "Rithmic order runtime paused for maintenance; result is ambiguous";
+pub(crate) const UNDECODABLE_MESSAGE: &str = "Rithmic order message could not be decoded";
 
 pub(crate) struct OrderRuntimeHandle {
     commands: mpsc::Sender<Command>,
@@ -312,10 +315,8 @@ async fn run_with_connector<C, F, N>(
 {
     let mut ready = Some(ready);
     let mut backoff = RECONNECT_INITIAL;
-    let mut maintenance_recovery = MaintenanceRecoveryBudget::default();
     loop {
         if let Some(delay) = maintenance_retry_delay(maintenance_now()) {
-            maintenance_recovery.observe_maintenance();
             connected.store(false, Ordering::Release);
             if let Some(ready) = ready.take() {
                 let _ = ready.send(Ok(()));
@@ -352,6 +353,7 @@ async fn run_with_connector<C, F, N>(
                     ConnectedPolicy {
                         submissions_allowed,
                         maintenance_now: &maintenance_now,
+                        generation: &generation,
                     },
                 )
                 .await;
@@ -373,27 +375,10 @@ async fn run_with_connector<C, F, N>(
                     ConnectedExit::Shutdown => {
                         return;
                     }
-                    ConnectedExit::Maintenance => {
-                        maintenance_recovery.observe_maintenance();
-                    }
+                    ConnectedExit::Maintenance => {}
                     ConnectedExit::Retry { connection_stable } => {
                         if connection_stable {
                             backoff = RECONNECT_INITIAL;
-                        }
-                        if post_maintenance_retry_exhausted(
-                            &mut maintenance_recovery,
-                            connection_stable,
-                        ) {
-                            warn!(
-                                runtime_state = "not_ready",
-                                provider_io = "quiescent",
-                                "Rithmic order post-maintenance verification exhausted; provider I/O quiescent until service restart"
-                            );
-                            if let Some(ready) = ready.take() {
-                                let _ = ready.send(Ok(()));
-                            }
-                            wait_for_quiescent_shutdown(&mut commands).await;
-                            return;
                         }
                     }
                 }
@@ -412,18 +397,6 @@ async fn run_with_connector<C, F, N>(
                 warn!(%error, "Rithmic order runtime disconnected; reconnecting");
                 if let Some(ready) = ready.take() {
                     let _ = ready.send(Ok(()));
-                }
-                if post_maintenance_retry_exhausted(&mut maintenance_recovery, false) {
-                    warn!(
-                        runtime_state = "not_ready",
-                        provider_io = "quiescent",
-                        "Rithmic order post-maintenance verification exhausted; provider I/O quiescent until service restart"
-                    );
-                    if let Some(ready) = ready.take() {
-                        let _ = ready.send(Ok(()));
-                    }
-                    wait_for_quiescent_shutdown(&mut commands).await;
-                    return;
                 }
             }
         }
@@ -458,32 +431,10 @@ fn retry_exit(heartbeat_confirmations: u32) -> ConnectedExit {
     }
 }
 
-fn post_maintenance_retry_exhausted(
-    recovery: &mut MaintenanceRecoveryBudget,
-    connection_stable: bool,
-) -> bool {
-    if connection_stable {
-        recovery.connection_stable();
-        return false;
-    }
-    recovery.transport_failure_exhausted()
-}
-
 struct ConnectedPolicy<'a, N> {
     submissions_allowed: bool,
     maintenance_now: &'a N,
-}
-
-async fn wait_for_quiescent_shutdown(commands: &mut mpsc::Receiver<Command>) {
-    while let Some(command) = commands.recv().await {
-        if matches!(command, Command::Shutdown) {
-            return;
-        }
-        reject_command(
-            command,
-            "Rithmic order runtime awaits manual restart after maintenance recovery exhaustion",
-        );
-    }
+    generation: &'a AtomicU64,
 }
 
 async fn run_connected<N>(
@@ -493,7 +444,7 @@ async fn run_connected<N>(
     routes: &[TradeRoute],
     commands: &mut mpsc::Receiver<Command>,
     events: &std_mpsc::Sender<Result<OrderEvent>>,
-    policy: ConnectedPolicy<'_, N>,
+    mut policy: ConnectedPolicy<'_, N>,
 ) -> ConnectedExit
 where
     N: Fn() -> chrono::DateTime<Utc>,
@@ -505,7 +456,7 @@ where
     let maintenance = || maintenance_active((policy.maintenance_now)());
     loop {
         if maintenance_active((policy.maintenance_now)()) {
-            in_flight.fail("Rithmic order runtime paused for maintenance");
+            in_flight.fail(MAINTENANCE_UNKNOWN);
             return ConnectedExit::Maintenance;
         }
         tokio::select! {
@@ -517,7 +468,7 @@ where
                 Some(command) => {
                     if maintenance_active((policy.maintenance_now)()) {
                         reject_command(command, "Rithmic order runtime entered maintenance");
-                        in_flight.fail("Rithmic order runtime paused for maintenance");
+                        in_flight.fail(MAINTENANCE_UNKNOWN);
                         return ConnectedExit::Maintenance;
                     }
                     if !policy.submissions_allowed && command.is_submission() {
@@ -550,7 +501,7 @@ where
                         }
                         Ok(None) => {}
                         Err(error) => {
-                            return write_failure(error, heartbeat_confirmations, &mut in_flight, events);
+                            return write_failure(error, heartbeat_confirmations, &mut in_flight);
                         }
                     }
                 }
@@ -563,35 +514,48 @@ where
                             Err(error) => Err(error),
                         };
                         if let Err(error) = sent {
-                            return write_failure(error, heartbeat_confirmations, &mut in_flight, events);
+                            return write_failure(error, heartbeat_confirmations, &mut in_flight);
                         }
                     }
                     list_queue::Step::Done(result) => {
+                        let silent = matches!(&result, Err(error) if error.chain().any(|cause| cause.is::<tokio::time::error::Elapsed>()));
                         if let Some(stage) = in_flight.stage.take() {
                             let _ = stage.reply.send(result);
                         }
                         lists.stage_ended();
+                        if silent {
+                            in_flight.fail("Rithmic order command result is ambiguous");
+                            return retry_exit(heartbeat_confirmations);
+                        }
                         in_flight.start_stage();
                     }
                 }
             },
-            event = connection.next_event_guarded(maintenance) => match event {
-                Ok(ConnectionEvent::HeartbeatConfirmed) => {
-                    heartbeat_confirmations = heartbeat_confirmations.saturating_add(1);
-                }
-                Ok(ConnectionEvent::Payload(payload)) => {
-                    if let Err(error) =
-                        lists.handle(payload, account, &mut in_flight, events)
-                    {
-                        return payload_failure(error, &mut in_flight, events);
+            event = connection.next_event_guarded(maintenance) => {
+                let handled = match event {
+                    Ok(ConnectionEvent::HeartbeatConfirmed) => {
+                        heartbeat_confirmations = heartbeat_confirmations.saturating_add(1);
+                        Ok(())
                     }
-                }
-                Err(error) => {
-                    return read_failure(error, maintenance(), heartbeat_confirmations, &mut in_flight, events);
+                    Ok(ConnectionEvent::Payload(payload)) => {
+                        lists.handle(payload, account, &mut in_flight, events)
+                    }
+                    Err(error) if transport::is_undecodable_message(&error) => Err(error),
+                    Err(error) => {
+                        return read_failure(error, maintenance(), heartbeat_confirmations, &mut in_flight, events);
+                    }
+                };
+                if let Err(error) = handled {
+                    warn!(%error, "undecodable Rithmic order message; entries stopped until reconciliation");
+                    policy.submissions_allowed = false;
+                    if events.send(Err(error.context(UNDECODABLE_MESSAGE))).is_err() {
+                        in_flight.fail("Rithmic order command result is ambiguous");
+                        return ConnectedExit::Shutdown;
+                    }
                 }
             },
             () = tokio::time::sleep(Duration::from_millis(100)), if !in_flight.pending.is_empty() => {
-                if let Some(exit) = expired_exit(&mut in_flight, heartbeat_confirmations) {
+                if let Some(exit) = expired_exit(&mut in_flight, heartbeat_confirmations, policy.generation) {
                     return exit;
                 }
             },
@@ -634,53 +598,44 @@ impl InFlight {
     }
 }
 
-fn expired_exit(in_flight: &mut InFlight, heartbeat_confirmations: u32) -> Option<ConnectedExit> {
-    if !in_flight.pending.iter().any(pending_expired) {
+fn expired_exit(
+    in_flight: &mut InFlight,
+    heartbeat_confirmations: u32,
+    generation: &AtomicU64,
+) -> Option<ConnectedExit> {
+    let (expired, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut in_flight.pending)
+        .into_iter()
+        .partition(pending_expired);
+    in_flight.pending = waiting;
+    if expired.is_empty() {
         return None;
     }
-    for entry in std::mem::take(&mut in_flight.pending) {
-        if pending_expired(&entry) {
-            fail_pending(
-                &mut Some(entry),
-                "Rithmic order command timed out; result is ambiguous",
-            );
-        } else {
-            in_flight.pending.push(entry);
-        }
+    let silent_list = expired
+        .iter()
+        .any(|entry| matches!(entry, Pending::Lookup { .. }));
+    if !silent_list {
+        generation.fetch_add(1, Ordering::Release);
     }
-    in_flight.fail("Rithmic order command result is ambiguous");
-    Some(retry_exit(heartbeat_confirmations))
+    for entry in expired {
+        fail_pending(
+            &mut Some(entry),
+            "Rithmic order command timed out; result is ambiguous",
+        );
+    }
+    silent_list.then(|| {
+        in_flight.fail("Rithmic order command result is ambiguous");
+        retry_exit(heartbeat_confirmations)
+    })
 }
 
 fn write_failure(
     error: anyhow::Error,
     heartbeat_confirmations: u32,
     in_flight: &mut InFlight,
-    events: &std_mpsc::Sender<Result<OrderEvent>>,
 ) -> ConnectedExit {
+    warn!(%error, "Rithmic order command write failed; reconnecting");
     in_flight.fail("Rithmic order command result is ambiguous");
-    if is_retryable_connection_error(&error) {
-        warn!(%error, "Rithmic order command write failed; reconnecting");
-        return retry_exit(heartbeat_confirmations);
-    }
-    warn!(%error, "Rithmic order command failed fatally; stopping runtime");
-    let _ = events.send(Err(
-        error.context("Rithmic order command failed before provider write")
-    ));
-    ConnectedExit::Shutdown
-}
-
-fn payload_failure(
-    error: anyhow::Error,
-    in_flight: &mut InFlight,
-    events: &std_mpsc::Sender<Result<OrderEvent>>,
-) -> ConnectedExit {
-    warn!(%error, "invalid Rithmic order payload; stopping runtime");
-    in_flight.fail("Rithmic order command result is ambiguous");
-    let _ = events.send(Err(
-        error.context("Rithmic order stream failed protocol validation")
-    ));
-    ConnectedExit::Shutdown
+    retry_exit(heartbeat_confirmations)
 }
 
 fn read_failure(
@@ -691,7 +646,7 @@ fn read_failure(
     events: &std_mpsc::Sender<Result<OrderEvent>>,
 ) -> ConnectedExit {
     if maintenance {
-        in_flight.fail("Rithmic order runtime paused for maintenance");
+        in_flight.fail(MAINTENANCE_UNKNOWN);
         return ConnectedExit::Maintenance;
     }
     in_flight.fail("Rithmic order command result is ambiguous");
@@ -923,6 +878,9 @@ mod list_queue {
                     {
                         order_pending::with_pending(&mut in_flight.pending, Some(&key), |entry| {
                             order_pending::update_pending_from_snapshot(entry, &row, account)
+                                .inspect_err(|_| {
+                                    fail_pending(entry, "Rithmic order lookup result is ambiguous")
+                                })
                         })?;
                     }
                     handle_payload(payload, account, &mut in_flight.pending, events)
@@ -980,9 +938,10 @@ mod list_queue {
         tokio::select! {
             biased;
             Some(payload) = stage.requests.recv() => Step::Send(payload),
-            result = &mut stage.future => Step::Done(result),
-            () = tokio::time::sleep_until(stage.deadline.into()) => {
-                Step::Done(Err(anyhow::anyhow!("Rithmic ledger snapshot timed out")))
+            result = tokio::time::timeout_at(stage.deadline.into(), &mut stage.future) => {
+                Step::Done(result.unwrap_or_else(|elapsed| {
+                    Err(anyhow::Error::new(elapsed).context("Rithmic ledger snapshot timed out"))
+                }))
             }
         }
     }
@@ -1061,46 +1020,104 @@ mod tests {
     }
 
     #[test]
-    fn post_maintenance_order_retries_quiesce_after_three_unstable_connections() {
-        let mut recovery = MaintenanceRecoveryBudget::default();
-        recovery.observe_maintenance();
-
-        for (attempt, exhausted) in [(1, false), (2, false), (3, true)] {
-            let ConnectedExit::Retry { connection_stable } = retry_exit(1) else {
-                panic!("expected retry exit");
-            };
-            assert!(!connection_stable);
-            assert_eq!(
-                post_maintenance_retry_exhausted(&mut recovery, connection_stable,),
-                exhausted,
-                "attempt {attempt}",
-            );
-        }
-    }
-
-    #[test]
-    fn cold_start_order_retries_do_not_consume_post_maintenance_budget() {
-        let mut recovery = MaintenanceRecoveryBudget::default();
-
-        for _ in 0..10 {
-            assert!(!post_maintenance_retry_exhausted(&mut recovery, false));
-        }
-    }
-
-    #[test]
-    fn two_order_heartbeats_clear_post_maintenance_retry_budget() {
-        let mut recovery = MaintenanceRecoveryBudget::default();
-        recovery.observe_maintenance();
-        let ConnectedExit::Retry { connection_stable } = retry_exit(2) else {
-            panic!("expected retry exit");
+    fn polling_the_undecodable_report_leaves_the_generation() {
+        let (events, received) = std_mpsc::channel();
+        let handle = OrderRuntimeHandle {
+            commands: mpsc::channel(1).0,
+            events: received,
+            connected: Arc::new(AtomicBool::new(true)),
+            generation: Arc::new(AtomicU64::new(1)),
+            thread: None,
+            done: std_mpsc::channel().1,
         };
+        events
+            .send(Err(anyhow::anyhow!("cause").context(UNDECODABLE_MESSAGE)))
+            .unwrap();
+        assert!(handle.try_next_event().is_err());
+        assert_eq!(handle.connection_generation(), 1);
+    }
 
-        assert!(connection_stable);
-        assert!(!post_maintenance_retry_exhausted(
-            &mut recovery,
-            connection_stable,
+    #[test]
+    fn any_write_failure_reconnects_and_reports_unknown() {
+        let (reply, snapshot) = std_mpsc::sync_channel(1);
+        let mut in_flight = InFlight::default();
+        in_flight.waiting.push_back((None, Instant::now(), reply));
+        let exit = write_failure(anyhow::anyhow!("not retryable"), 0, &mut in_flight);
+        assert_eq!(exit, retry_exit(0));
+        assert_eq!(
+            snapshot.recv().unwrap().unwrap_err().to_string(),
+            "Rithmic order command result is ambiguous"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn order_retries_go_on_after_maintenance() {
+        let _guard = crate::process_guard::flock();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            loop {
+                drop(serve_order_startup(&listener).await);
+            }
+        });
+        let (registry, profile) = super::super::transport::tests::fresh_test_registry();
+        let login = LoginParameters::new(
+            "test-user".to_string(),
+            "test-password".to_string(),
+            "test-system".to_string(),
+            "FluxTrade".to_string(),
+            "0.1.0".to_string(),
+            Plant::Order,
+        )
+        .unwrap()
+        .with_session_registry(registry, profile);
+        let calls = Arc::new(AtomicU64::new(0));
+        let connect_calls = Arc::clone(&calls);
+        let clock_reads = AtomicU64::new(0);
+        let (command_tx, command_rx) = mpsc::channel(1);
+        let (event_tx, event_rx) = std_mpsc::channel();
+        let runtime = tokio::spawn(run_with_connector(
+            ProfileLease::acquire("order-post-maintenance-retry").unwrap(),
+            command_rx,
+            event_tx,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicU64::new(0)),
+            std_mpsc::sync_channel(1).0,
+            None,
+            move || {
+                connect_calls.fetch_add(1, Ordering::SeqCst);
+                let runtime = RuntimeConfig {
+                    url: url.clone(),
+                    login: login.clone(),
+                };
+                async move { connect_and_prepare_runtime(runtime, Some("ACCOUNT")).await }
+            },
+            move || {
+                let inside = clock_reads.fetch_add(1, Ordering::SeqCst) == 0;
+                chrono::DateTime::parse_from_rfc3339(if inside {
+                    "2026-09-20T21:59:59Z"
+                } else {
+                    "2026-09-21T16:00:00Z"
+                })
+                .unwrap()
+                .with_timezone(&Utc)
+            },
         ));
-        assert!(!post_maintenance_retry_exhausted(&mut recovery, false));
+
+        timeout(Duration::from_secs(60), async {
+            while calls.load(Ordering::SeqCst) < 5 && !runtime.is_finished() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(event_rx.try_recv().is_err());
+        assert!(calls.load(Ordering::SeqCst) >= 5);
+        command_tx.send(Command::Shutdown).await.unwrap();
+        timeout(Duration::from_secs(5), runtime)
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1302,7 +1319,7 @@ mod tests {
                 .unwrap_err();
             assert_eq!(
                 error.to_string(),
-                "Rithmic order runtime paused for maintenance"
+                "Rithmic order runtime paused for maintenance; result is ambiguous"
             );
             timeout(Duration::from_secs(1), async {
                 while connected.load(Ordering::Acquire) {
@@ -1822,121 +1839,6 @@ mod tests {
         assert_eq!(unexpected_template, None);
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn protocol_validation_stops_runtime_and_fails_pending_without_reconnect() {
-        let _guard = crate::process_guard::flock();
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("ws://{}", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move {
-            let mut socket = serve_order_startup(&listener).await;
-            let command = timeout(Duration::from_secs(2), socket.next())
-                .await
-                .unwrap()
-                .unwrap()
-                .unwrap();
-            assert_template(command, 312);
-            send(
-                &mut socket,
-                codec::encode(&protocol::ExchangeOrderNotification {
-                    template_id: 352,
-                    is_snapshot: Some(false),
-                    fcm_id: Some("FCM".to_string()),
-                    ib_id: Some("IB".to_string()),
-                    account_id: Some("ACCOUNT".to_string()),
-                    basket_id: Some("basket-1".to_string()),
-                    exchange: Some("CME".to_string()),
-                    symbol: Some("NQU6".to_string()),
-                    status: Some("OPEN".to_string()),
-                    transaction_type: Some(
-                        protocol::exchange_order_notification::TransactionType::Buy as i32,
-                    ),
-                    ..Default::default()
-                })
-                .unwrap(),
-            )
-            .await;
-        });
-
-        let (registry, profile) = super::super::transport::tests::fresh_test_registry();
-        let login = LoginParameters::new(
-            "test-user".to_string(),
-            "test-password".to_string(),
-            "test-system".to_string(),
-            "FluxTrade".to_string(),
-            "0.1.0".to_string(),
-            Plant::Order,
-        )
-        .unwrap()
-        .with_session_registry(registry, profile);
-        let (command_tx, command_rx) = mpsc::channel(1);
-        let (event_tx, event_rx) = std_mpsc::channel();
-        let connected = Arc::new(AtomicBool::new(false));
-        let generation = Arc::new(AtomicU64::new(0));
-        let (ready_tx, _ready_rx) = std_mpsc::sync_channel(1);
-        let lease = ProfileLease::acquire("order-protocol-validation-loopback").unwrap();
-        let runtime_generation = Arc::clone(&generation);
-        let runtime = tokio::spawn(run_with_connector(
-            lease,
-            command_rx,
-            event_tx,
-            Arc::clone(&connected),
-            runtime_generation,
-            ready_tx,
-            None,
-            move || {
-                let runtime = RuntimeConfig {
-                    url: url.clone(),
-                    login: login.clone(),
-                };
-                async move { connect_and_prepare_runtime(runtime, Some("ACCOUNT")).await }
-            },
-            outside_maintenance,
-        ));
-
-        timeout(Duration::from_secs(3), async {
-            while generation.load(Ordering::Acquire) == 0 {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
-        let (submit_tx, submit_rx) = std_mpsc::sync_channel(1);
-        command_tx
-            .send(Command::Submit {
-                order: test_order(),
-                close: false,
-                deadline: Instant::now() + COMMAND_TIMEOUT,
-                reply: submit_tx,
-            })
-            .await
-            .unwrap();
-
-        assert_eq!(
-            submit_rx
-                .recv_timeout(Duration::from_secs(2))
-                .unwrap()
-                .unwrap_err()
-                .to_string(),
-            "Rithmic order command result is ambiguous"
-        );
-        let error = event_rx
-            .recv_timeout(Duration::from_secs(2))
-            .unwrap()
-            .unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "Rithmic order stream failed protocol validation"
-        );
-        assert!(format!("{error:#}").contains("missing Rithmic order notify type"));
-        timeout(Duration::from_secs(2), runtime)
-            .await
-            .unwrap()
-            .unwrap();
-        server.await.unwrap();
-        assert_eq!(generation.load(Ordering::Acquire), 1);
-        assert!(!connected.load(Ordering::Acquire));
-    }
-
     #[test]
     fn pending_transition_implementation_has_one_module_owner() {
         let actor = include_str!("order_runtime.rs");
@@ -2443,7 +2345,10 @@ mod tests {
                     return;
                 }
                 PendingActorFailure::Timeout => {
-                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    let _ = timeout(Duration::from_secs(2), socket.next()).await;
+                    let _ = progress_sender.send(());
+                    let _ = socket.next().await;
+                    return;
                 }
                 PendingActorFailure::SendFailure => {}
                 PendingActorFailure::ConnectionLoss => {}
@@ -2635,6 +2540,18 @@ mod tests {
                     (owner.capture.clone(), Some(owner), (3, 3, 0))
                 }
             }
+        };
+        let (total, accepted, dropped) = expected_counts;
+        let expected_counts = match (trigger, state) {
+            (PendingActorFailure::Timeout, ActorCaptureState::Disabled) => expected_counts,
+            (PendingActorFailure::Timeout, ActorCaptureState::Enabled) => {
+                (total - 1, accepted - 1, dropped)
+            }
+            (PendingActorFailure::Timeout, ActorCaptureState::Unavailable) => {
+                (total - 1, accepted, dropped)
+            }
+            (PendingActorFailure::Timeout, _) => (total - 1, accepted, dropped - 1),
+            _ => expected_counts,
         };
         assert_actor_pending_failure(
             trigger,
@@ -3788,6 +3705,7 @@ mod tests {
         struct Runtime {
             commands: mpsc::Sender<Command>,
             events: std_mpsc::Receiver<Result<OrderEvent>>,
+            generation: Arc<AtomicU64>,
             connects: Arc<AtomicU64>,
             task: tokio::task::JoinHandle<()>,
             server: tokio::task::JoinHandle<Socket>,
@@ -3835,6 +3753,7 @@ mod tests {
                 let (generation, connects) =
                     (Arc::new(AtomicU64::new(0)), Arc::<AtomicU64>::default());
                 let counted = Arc::clone(&connects);
+                let runtime_generation = Arc::clone(&generation);
                 let task = tokio::spawn(run_with_connector(
                     ProfileLease::acquire(&format!(
                         "order-snapshot-{}",
@@ -3874,6 +3793,7 @@ mod tests {
                 Self {
                     commands,
                     events,
+                    generation: runtime_generation,
                     connects,
                     task,
                     server,
@@ -4255,70 +4175,6 @@ mod tests {
             assert!(second.unwrap().is_some() && first.unwrap().unwrap().is_some());
         }
 
-        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        async fn lookup_after_a_silent_snapshot_list_is_found() {
-            let _guard = crate::process_guard::flock();
-            let runtime = Runtime::start(|mut socket| async move {
-                serve_accounts(&mut socket, vec![], None).await;
-                request(&mut socket, 320).await;
-                show_orders(&mut socket, vec![snap("A", "ACCOUNT")]).await;
-                socket
-            })
-            .await;
-            let snapshot = runtime
-                .send(|_, reply| Command::Snapshot {
-                    account_id: None,
-                    deadline: Instant::now() + Duration::from_millis(400),
-                    reply,
-                })
-                .await;
-            assert!(wait(snapshot).is_err());
-            let found = wait(runtime.lookup_sent().await).unwrap();
-            assert!(found.is_some());
-        }
-
-        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        async fn lookup_ahead_of_a_snapshot_keeps_its_rows() {
-            let _guard = crate::process_guard::flock();
-            let runtime = Runtime::start(|mut socket| async move {
-                let lookup = request(&mut socket, 320).await;
-                serve_accounts(&mut socket, vec![], None).await;
-                let stage = request(&mut socket, 320).await;
-                send(&mut socket, snap("L", "ACCOUNT")).await;
-                send(&mut socket, orders_done(lookup)).await;
-                send(&mut socket, snap("S", "ACCOUNT")).await;
-                send(&mut socket, orders_done(stage)).await;
-                socket
-            })
-            .await;
-            let lookup = runtime.lookup_sent().await;
-            let snapshot = runtime.snapshot().await;
-            assert_eq!(baskets(&[wait(lookup).unwrap().unwrap()]), ["L"]);
-            assert_eq!(baskets(&wait(snapshot).unwrap().1), ["S"]);
-            runtime.finish().await;
-        }
-
-        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        async fn reply_without_a_key_fails_the_only_pending_command_at_once() {
-            let _guard = crate::process_guard::flock();
-            let runtime = Runtime::start(|mut socket| async move {
-                request(&mut socket, 312).await;
-                let response = protocol::ResponseNewOrder {
-                    template_id: 313,
-                    rp_code: vec!["0".into()],
-                    ..Default::default()
-                };
-                send(&mut socket, codec::encode(&response).unwrap()).await;
-                socket
-            })
-            .await;
-            let entry = runtime.send(submit_command(false)).await;
-            let error = format!("{:#}", wait(entry).unwrap_err());
-            assert!(error.contains("result is ambiguous"), "{error}");
-            assert!(!error.contains("timed out"), "{error}");
-            runtime.finish().await;
-        }
-
         fn snap_351(basket_id: &str, symbol: &str) -> Vec<u8> {
             codec::encode(&protocol::RithmicOrderNotification {
                 template_id: 351,
@@ -4419,22 +4275,28 @@ mod tests {
                 let second = second.recv_timeout(Duration::from_secs(5)).unwrap();
                 assert!(!matches!(second, Ok(None)));
                 tokio::time::sleep(Duration::from_millis(50)).await;
-                assert!(!runtime.task.is_finished());
+                assert!(runtime.events.try_recv().is_err());
                 runtime.task.abort();
             }
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        async fn partial_rows_of_a_silent_snapshot_do_not_stop_a_lookup() {
+        async fn silent_snapshot_deadline_reconnects_once_and_clears_its_rows() {
             let _guard = crate::process_guard::flock();
-            let runtime = Runtime::start(|mut socket| async move {
+            let runtime = Runtime::start_on(false, |mut socket, listener| async move {
+                request(&mut socket, 3504).await;
                 serve_accounts(&mut socket, vec![], None).await;
                 request(&mut socket, 320).await;
                 send(&mut socket, snap("A", "ACCOUNT")).await;
-                show_orders(&mut socket, vec![snap("A", "ACCOUNT")]).await;
+                let mut socket = serve_order_startup(&listener).await;
+                let key = request(&mut socket, 320).await;
+                send(&mut socket, orders_done(key)).await;
+                serve_accounts(&mut socket, vec![], None).await;
+                show_orders(&mut socket, vec![snap("C", "ACCOUNT")]).await;
                 socket
             })
             .await;
+            let exit = runtime.send(exit_command).await;
             let snapshot = runtime
                 .send(|_, reply| Command::Snapshot {
                     account_id: None,
@@ -4442,8 +4304,57 @@ mod tests {
                     reply,
                 })
                 .await;
-            assert!(wait(snapshot).is_err());
-            assert!(wait(runtime.lookup_sent().await).unwrap().is_some());
+            assert_eq!(
+                wait(snapshot).unwrap_err().to_string(),
+                "Rithmic ledger snapshot timed out"
+            );
+            assert_eq!(once(exit), "Rithmic order command result is ambiguous");
+            runtime.reconnected().await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert!(runtime.lookup().await.unwrap().is_none());
+            assert_eq!(baskets(&wait(runtime.snapshot().await).unwrap().1), ["C"]);
+            runtime.finish_with(2).await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn lookup_ahead_of_a_snapshot_keeps_its_rows() {
+            let _guard = crate::process_guard::flock();
+            let runtime = Runtime::start(|mut socket| async move {
+                let lookup = request(&mut socket, 320).await;
+                serve_accounts(&mut socket, vec![], None).await;
+                let stage = request(&mut socket, 320).await;
+                send(&mut socket, snap("L", "ACCOUNT")).await;
+                send(&mut socket, orders_done(lookup)).await;
+                send(&mut socket, snap("S", "ACCOUNT")).await;
+                send(&mut socket, orders_done(stage)).await;
+                socket
+            })
+            .await;
+            let lookup = runtime.lookup_sent().await;
+            let snapshot = runtime.snapshot().await;
+            assert_eq!(baskets(&[wait(lookup).unwrap().unwrap()]), ["L"]);
+            assert_eq!(baskets(&wait(snapshot).unwrap().1), ["S"]);
+            runtime.finish().await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn reply_without_a_key_fails_the_only_pending_command_at_once() {
+            let _guard = crate::process_guard::flock();
+            let runtime = Runtime::start(|mut socket| async move {
+                request(&mut socket, 312).await;
+                let response = protocol::ResponseNewOrder {
+                    template_id: 313,
+                    rp_code: vec!["0".into()],
+                    ..Default::default()
+                };
+                send(&mut socket, codec::encode(&response).unwrap()).await;
+                socket
+            })
+            .await;
+            let entry = runtime.send(submit_command(false)).await;
+            let error = format!("{:#}", wait(entry).unwrap_err());
+            assert!(error.contains("result is ambiguous"), "{error}");
+            assert!(!error.contains("timed out"), "{error}");
             runtime.finish().await;
         }
 
@@ -4614,32 +4525,273 @@ mod tests {
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        async fn close_beside_an_expired_command_is_written_then_the_line_reconnects() {
+        async fn silent_command_expires_alone_and_triggers_one_reconcile() {
             let _guard = crate::process_guard::flock();
-            let runtime = Runtime::start_on(false, |mut socket, listener| async move {
+            let (answer, answered) = tokio::sync::oneshot::channel();
+            let runtime = Runtime::start(|mut socket| async move {
                 request(&mut socket, 312).await;
-                request(&mut socket, 3504).await;
-                serve_order_startup(&listener).await
+                let exit = request(&mut socket, 3504).await;
+                answered.await.unwrap();
+                answer_exit(&mut socket, exit).await;
+                socket
             })
             .await;
             let (reply, entry) = std_mpsc::sync_channel(1);
             runtime
                 .commands
                 .send(submit_command(false)(
-                    Instant::now() + Duration::from_millis(20),
+                    Instant::now() + Duration::from_millis(100),
                     reply,
                 ))
                 .await
                 .unwrap();
-            tokio::time::sleep(Duration::from_millis(40)).await;
             let exit = runtime.send(exit_command).await;
             assert_eq!(
                 once(entry),
                 "Rithmic order command timed out; result is ambiguous"
             );
+            assert_eq!(runtime.generation.load(Ordering::Acquire), 2);
+            answer.send(()).unwrap();
+            wait(exit).unwrap();
+            assert_eq!(runtime.generation.load(Ordering::Acquire), 2);
+            assert!(runtime.events.try_recv().is_err());
+            runtime.finish().await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn silent_lookup_reconnects_once_and_a_snapshot_works() {
+            let _guard = crate::process_guard::flock();
+            let runtime = Runtime::start_on(false, |mut socket, listener| async move {
+                request(&mut socket, 3504).await;
+                request(&mut socket, 320).await;
+                send(&mut socket, snap("A", "ACCOUNT")).await;
+                let mut socket = serve_order_startup(&listener).await;
+                serve_accounts(&mut socket, vec![], None).await;
+                show_orders(&mut socket, vec![snap("C", "ACCOUNT")]).await;
+                socket
+            })
+            .await;
+            let exit = runtime.send(exit_command).await;
+            let lookup = runtime
+                .send(|_, reply| Command::Lookup {
+                    client_order_id: "client-1".into(),
+                    exchange: "CME".into(),
+                    symbol: "NQU6".into(),
+                    deadline: Instant::now() + Duration::from_millis(300),
+                    reply,
+                })
+                .await;
+            assert_eq!(
+                once(lookup),
+                "Rithmic order command timed out; result is ambiguous"
+            );
             assert_eq!(once(exit), "Rithmic order command result is ambiguous");
             runtime.reconnected().await;
-            tokio::time::sleep(Duration::from_millis(500)).await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert_eq!(baskets(&wait(runtime.snapshot().await).unwrap().1), ["C"]);
+            assert_eq!(runtime.generation.load(Ordering::Acquire), 2);
+            runtime.finish_with(2).await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn silent_snapshot_stage_reconnects_once_and_a_snapshot_works() {
+            let _guard = crate::process_guard::flock();
+            let runtime = Runtime::start_on(false, |mut socket, listener| async move {
+                request(&mut socket, 300).await;
+                let mut next = serve_order_startup(&listener).await;
+                serve_accounts(&mut next, vec![], None).await;
+                show_orders(&mut next, vec![snap("C", "ACCOUNT")]).await;
+                drop(socket);
+                next
+            })
+            .await;
+            let silent = runtime
+                .send(|_, reply| Command::Snapshot {
+                    account_id: None,
+                    deadline: Instant::now() + Duration::from_secs(60),
+                    reply,
+                })
+                .await;
+            let error = silent
+                .recv_timeout(Duration::from_secs(45))
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(
+                error.downcast_ref::<LedgerSnapshotFailure>(),
+                Some(&LedgerSnapshotFailure::ORDER_LOGIN_INFO)
+            );
+            runtime.reconnected().await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert_eq!(baskets(&wait(runtime.snapshot().await).unwrap().1), ["C"]);
+            runtime.finish_with(2).await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn undecodable_message_keeps_the_line_and_stops_entries() {
+            let _guard = crate::process_guard::flock();
+            let missing_notify_type = codec::encode(&protocol::ExchangeOrderNotification {
+                template_id: 352,
+                is_snapshot: Some(false),
+                ..Default::default()
+            })
+            .unwrap();
+            for bad in [
+                Message::Binary(missing_notify_type.into()),
+                Message::Binary(vec![0xff, 0xff].into()),
+                Message::Text("hello".into()),
+            ] {
+                let runtime = Runtime::start(|mut socket| async move {
+                    request(&mut socket, 312).await;
+                    socket.send(bad).await.unwrap();
+                    let exit = request(&mut socket, 3504).await;
+                    answer_exit(&mut socket, exit).await;
+                    let close = request(&mut socket, 312).await;
+                    answer_submit(&mut socket, close, "basket-2").await;
+                    socket
+                })
+                .await;
+                let entry = runtime.send(submit_command(false)).await;
+                let error = runtime.events.recv_timeout(Duration::from_secs(5)).unwrap();
+                assert_eq!(error.unwrap_err().to_string(), UNDECODABLE_MESSAGE);
+                assert_eq!(
+                    wait(runtime.send(submit_command(false)).await)
+                        .unwrap_err()
+                        .to_string(),
+                    "Rithmic order submission is blocked until reconciliation"
+                );
+                wait(runtime.send(exit_command).await).unwrap();
+                wait(runtime.send(submit_command(true)).await).unwrap();
+                assert!(entry.try_recv().is_err());
+                runtime.finish().await;
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn undecodable_list_row_fails_the_lookup_and_keeps_the_line() {
+            let _guard = crate::process_guard::flock();
+            let runtime = Runtime::start(|mut socket| async move {
+                let key = request(&mut socket, 320).await;
+                send(&mut socket, snap("bad", "OTHER")).await;
+                send(&mut socket, orders_done(key)).await;
+                let exit = request(&mut socket, 3504).await;
+                answer_exit(&mut socket, exit).await;
+                socket
+            })
+            .await;
+            assert_eq!(
+                once(runtime.lookup_sent().await),
+                "Rithmic order lookup result is ambiguous"
+            );
+            let error = runtime.events.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(error.unwrap_err().to_string(), UNDECODABLE_MESSAGE);
+            wait(runtime.send(exit_command).await).unwrap();
+            runtime.finish().await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn maintenance_reports_a_written_close_as_unknown() {
+            let _guard = crate::process_guard::flock();
+            for by_command in [true, false] {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let url = format!("ws://{}", listener.local_addr().unwrap());
+                let (written, close_written) = tokio::sync::oneshot::channel();
+                let (flagged, maintenance_begun) = tokio::sync::oneshot::channel();
+                let server = tokio::spawn(async move {
+                    let mut socket = serve_order_startup(&listener).await;
+                    request(&mut socket, 3504).await;
+                    written.send(()).unwrap();
+                    maintenance_begun.await.unwrap();
+                    if !by_command {
+                        send(&mut socket, live("X")).await;
+                    }
+                    socket
+                });
+                let (registry, profile) =
+                    super::super::super::transport::tests::fresh_test_registry();
+                let login = LoginParameters::new(
+                    "test-user".to_string(),
+                    "test-password".to_string(),
+                    "test-system".to_string(),
+                    "FluxTrade".to_string(),
+                    "0.1.0".to_string(),
+                    Plant::Order,
+                )
+                .unwrap()
+                .with_session_registry(registry, profile);
+                let (mut connection, account, user_type, routes) =
+                    connect_and_prepare_runtime(RuntimeConfig { url, login }, Some("ACCOUNT"))
+                        .await
+                        .unwrap();
+                let (commands, mut command_rx) = mpsc::channel(2);
+                let (events, _received) = std_mpsc::channel();
+                let (reply, exit) = std_mpsc::sync_channel(1);
+                commands
+                    .send(exit_command(Instant::now() + COMMAND_TIMEOUT, reply))
+                    .await
+                    .unwrap();
+                let inside = AtomicBool::new(false);
+                let maintenance_now = || {
+                    if inside.load(Ordering::Acquire) {
+                        chrono::DateTime::parse_from_rfc3339("2026-09-20T16:00:00Z")
+                            .unwrap()
+                            .with_timezone(&Utc)
+                    } else {
+                        outside_maintenance()
+                    }
+                };
+                let generation = AtomicU64::new(1);
+                let actor = run_connected(
+                    &mut connection,
+                    &account,
+                    user_type,
+                    &routes,
+                    &mut command_rx,
+                    &events,
+                    ConnectedPolicy {
+                        submissions_allowed: true,
+                        maintenance_now: &maintenance_now,
+                        generation: &generation,
+                    },
+                );
+                let trigger = async {
+                    close_written.await.unwrap();
+                    inside.store(true, Ordering::Release);
+                    if by_command {
+                        let (reply, _entry) = std_mpsc::sync_channel(1);
+                        commands
+                            .send(submit_command(false)(
+                                Instant::now() + COMMAND_TIMEOUT,
+                                reply,
+                            ))
+                            .await
+                            .unwrap();
+                    }
+                    flagged.send(()).unwrap();
+                };
+                let (ended, ()) = tokio::join!(actor, trigger);
+                assert_eq!(ended, ConnectedExit::Maintenance);
+                assert_eq!(
+                    once(exit),
+                    "Rithmic order runtime paused for maintenance; result is ambiguous"
+                );
+                server.await.unwrap();
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn failed_send_of_a_close_is_unknown_and_the_runtime_stays() {
+            let _guard = crate::process_guard::flock();
+            let runtime = Runtime::start_on(true, |first, listener| async move {
+                let next = serve_order_startup(&listener).await;
+                drop(first);
+                next
+            })
+            .await;
+            let close = runtime.send(submit_command(true)).await;
+            assert!(once(close).contains("result is ambiguous"));
+            runtime.reconnected().await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert!(runtime.events.try_recv().is_err());
             runtime.finish_with(2).await;
         }
 
@@ -4725,6 +4877,7 @@ mod tests {
                 ConnectedPolicy {
                     submissions_allowed: true,
                     maintenance_now: &outside_maintenance,
+                    generation: &AtomicU64::new(0),
                 },
             )
             .await;
@@ -4741,15 +4894,13 @@ mod tests {
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn runtime_snapshot_expired_or_failed() {
             let _guard = crate::process_guard::flock();
-            let runtime = Runtime::start(|mut socket| async move {
+            let runtime = Runtime::start_on(false, |mut socket, listener| async move {
                 // Nothing is written for the expired snapshot: the first request is this login.
                 let login = request(&mut socket, 300).await;
                 send(&mut socket, login_info(login, "1")).await;
                 show_orders(&mut socket, vec![snap("A", "ACCOUNT")]).await;
-                // Deadline passes mid-stage; the late login answer is a dropped leftover.
-                let login = request(&mut socket, 300).await;
-                tokio::time::sleep(Duration::from_millis(400)).await;
-                send(&mut socket, login_info(login, "0")).await;
+                request(&mut socket, 300).await;
+                let mut socket = serve_order_startup(&listener).await;
                 show_orders(&mut socket, vec![snap("A", "ACCOUNT")]).await;
                 socket
             })
@@ -4780,8 +4931,10 @@ mod tests {
                 .await;
             let error = wait(late).unwrap_err();
             assert_eq!(error.to_string(), "Rithmic ledger snapshot timed out");
+            runtime.reconnected().await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
             assert_eq!(baskets(&[runtime.lookup().await.unwrap().unwrap()]), ["A"]);
-            runtime.finish().await;
+            runtime.finish_with(2).await;
         }
 
         /// The snapshot ends on the OTHER-account row; B and its completion are left over.
@@ -4823,22 +4976,21 @@ mod tests {
         async fn second_snapshot_ignores_old_leftovers() {
             let _guard = crate::process_guard::flock();
             let runtime = Runtime::start(|mut socket| async move {
-                let key = early_end(&mut socket).await;
+                serve_accounts(&mut socket, vec![], None).await;
+                let key = request(&mut socket, 320).await;
+                let unfinished = protocol::Reject {
+                    template_id: 75,
+                    user_msg: vec![key.clone()],
+                    rp_code: vec![],
+                };
+                send(&mut socket, codec::encode(&unfinished).unwrap()).await;
                 let leftovers = vec![snap("B", "ACCOUNT"), orders_done(key)];
                 serve_accounts(&mut socket, leftovers, None).await;
                 show_orders(&mut socket, vec![snap("C", "ACCOUNT")]).await;
                 socket
             })
             .await;
-            let first = runtime
-                .send(|_, reply| Command::Snapshot {
-                    account_id: None,
-                    deadline: Instant::now() + Duration::from_millis(400),
-                    reply,
-                })
-                .await;
-            let error = wait(first).unwrap_err();
-            assert_eq!(error.to_string(), "Rithmic ledger snapshot timed out");
+            assert!(wait(runtime.snapshot().await).is_err());
             assert_eq!(baskets(&wait(runtime.snapshot().await).unwrap().1), ["C"]);
             runtime.finish().await;
         }
@@ -4866,35 +5018,74 @@ mod tests {
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn snapshot_line_failure_stops_runtime_as_run_connected() {
             let _guard = crate::process_guard::flock();
-            let invalid = protocol::ExchangeOrderNotification {
-                template_id: 352,
-                is_snapshot: Some(false),
-                ..Default::default()
-            };
-            let forced = codec::encode(&protocol::ForcedLogout { template_id: 77 }).unwrap();
-            for (payload, expected) in [
-                (forced, "Rithmic order session terminated without reconnect"),
-                (
-                    codec::encode(&invalid).unwrap(),
-                    "Rithmic order stream failed protocol validation",
-                ),
-            ] {
-                let runtime = Runtime::start(|mut socket| async move {
-                    request(&mut socket, 300).await;
-                    send(&mut socket, payload).await;
-                    socket
-                })
-                .await;
-                assert!(wait(runtime.snapshot().await).is_err());
-                let error = runtime.events.recv_timeout(Duration::from_secs(5)).unwrap();
-                assert_eq!(error.unwrap_err().to_string(), expected);
-                timeout(Duration::from_secs(5), runtime.task)
-                    .await
-                    .unwrap()
-                    .unwrap();
-                assert_eq!(runtime.connects.load(Ordering::Acquire), 1);
-                assert!(runtime.events.try_recv().is_err());
-            }
+            let runtime = Runtime::start(|mut socket| async move {
+                request(&mut socket, 300).await;
+                let forced = protocol::ForcedLogout { template_id: 77 };
+                send(&mut socket, codec::encode(&forced).unwrap()).await;
+                socket
+            })
+            .await;
+            assert!(wait(runtime.snapshot().await).is_err());
+            let error = runtime.events.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(
+                error.unwrap_err().to_string(),
+                "Rithmic order session terminated without reconnect"
+            );
+            timeout(Duration::from_secs(5), runtime.task)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(runtime.connects.load(Ordering::Acquire), 1);
+            assert!(runtime.events.try_recv().is_err());
+        }
+
+        async fn two_lists(first: Vec<Vec<u8>>, second: Vec<Vec<u8>>) -> Option<OrderSnapshot> {
+            let runtime = Runtime::start(|mut socket| async move {
+                request(&mut socket, 320).await;
+                let next = request(&mut socket, 320).await;
+                for row in first.into_iter().chain(second) {
+                    send(&mut socket, row).await;
+                }
+                send(&mut socket, orders_done(next)).await;
+                socket
+            })
+            .await;
+            let _silent = runtime.lookup_sent().await;
+            let found = wait(runtime.lookup_sent().await).unwrap();
+            runtime.finish().await;
+            found
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn newest_row_wins_and_a_351_never_replaces_a_352() {
+            let _guard = crate::process_guard::flock();
+            let mut newer: protocol::ExchangeOrderNotification =
+                codec::decode(&snap("A", "ACCOUNT")).unwrap();
+            newer.quantity = Some(7);
+            let newer = codec::encode(&newer).unwrap();
+            let found = two_lists(vec![snap("A", "ACCOUNT")], vec![newer]).await;
+            assert_eq!(found.unwrap().quantity, 7.into());
+            let row = vec![snap("A", "ACCOUNT"), snap_351("A", "NQU6")];
+            assert!(two_lists(vec![], row).await.is_some());
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn snapshot_keeps_every_basket() {
+            let _guard = crate::process_guard::flock();
+            let runtime = Runtime::start(|mut socket| async move {
+                serve_accounts(&mut socket, vec![], None).await;
+                let rows = vec![
+                    snap("A", "ACCOUNT"),
+                    snap("B", "ACCOUNT"),
+                    snap_351("C", "NQU6"),
+                ];
+                show_orders(&mut socket, rows).await;
+                socket
+            })
+            .await;
+            let orders = wait(runtime.snapshot().await).unwrap().1;
+            assert_eq!(baskets(&orders), ["A", "B", "C"]);
+            runtime.finish().await;
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -156,3 +156,18 @@ def run(native_error, expect_detail):
         }
     });
 }
+
+#[test]
+fn only_an_undecodable_report_says_the_line_is_kept() {
+    let _project_import_guard = crate::binding::embedded_python_project_import_lock();
+    Python::with_gil(|py| {
+        let cause = crate::rithmic_ledger::order_event::invalid_price_diagnostic_for_binding_test();
+        for (error, kept) in [
+            (cause.context(UNDECODABLE_MESSAGE), true),
+            (anyhow::anyhow!("stopped"), false),
+        ] {
+            let raised = poll_error(py, error);
+            assert_eq!(raised.value(py).hasattr("line_kept").unwrap(), kept);
+        }
+    });
+}

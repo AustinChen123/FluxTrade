@@ -35,6 +35,7 @@ from src.core.adapters.rithmic_native_bracket import (
     supports_native_bracket_group,
 )
 from src.core.adapters.rithmic_order_observation import (
+    RithmicUndecodableOrderMessage as RithmicUndecodableOrderMessage,
     RithmicUnmappedOrderEvent as RithmicUnmappedOrderEvent,
     project_rithmic_order_event,
     project_rithmic_order_snapshot,
@@ -437,7 +438,11 @@ class RithmicExchangeAdapter(IExchangeAdapter):
             self.logger.warning(
                 "Rithmic order event decode failed%s", f": {diagnostic}" if diagnostic else ""
             )
-            raise _map_runtime_error("rithmic_order_event_failed", error) from error
+            mapped = _map_runtime_error("rithmic_order_event_failed", error)
+            if getattr(error, "line_kept", False):
+                mapped = RithmicUndecodableOrderMessage(str(mapped))
+                mapped.safe_diagnostic = getattr(error, "safe_diagnostic", None)
+            raise mapped from error
         if event is None:
             return None
         product_id, native_identity = resolve_rithmic_order_event_identity(

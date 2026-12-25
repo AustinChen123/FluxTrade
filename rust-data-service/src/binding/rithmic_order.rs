@@ -6,7 +6,7 @@ use crate::rithmic_ledger::{
         ProtectionModification,
     },
     order_event::OrderEvent,
-    order_runtime::OrderRuntimeHandle,
+    order_runtime::{OrderRuntimeHandle, UNDECODABLE_MESSAGE},
 };
 use pyo3::{exceptions::PyRuntimeError, exceptions::PyValueError, prelude::*};
 use rust_decimal::Decimal;
@@ -336,7 +336,7 @@ impl PyOrderClient {
         self.lock_runtime()?
             .try_next_event()
             .map(|event| event.map(PyOrderEvent::from))
-            .map_err(|error| runtime_error(py, error))
+            .map_err(|error| poll_error(py, error))
     }
 }
 
@@ -383,6 +383,15 @@ fn transaction_type_name(value: TransactionType) -> &'static str {
 
 fn decimal_text(value: Option<Decimal>) -> Option<String> {
     value.map(|value| value.to_string())
+}
+
+fn poll_error(py: Python<'_>, error: anyhow::Error) -> PyErr {
+    let line_kept = error.to_string() == UNDECODABLE_MESSAGE;
+    let raised = runtime_error(py, error);
+    if line_kept {
+        let _ = raised.value(py).setattr("line_kept", true);
+    }
+    raised
 }
 
 fn runtime_error(py: Python<'_>, error: anyhow::Error) -> PyErr {

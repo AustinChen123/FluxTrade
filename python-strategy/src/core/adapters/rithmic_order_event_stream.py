@@ -12,7 +12,10 @@ from src.core.notifications import NotificationSink
 from src.core.ops_diagnostic_dispatcher import OpsDiagnosticDispatcher
 from src.core.safe_diagnostics import diagnostic_from_exception
 
-from .rithmic_adapter import RithmicUnmappedOrderEvent
+from .rithmic_adapter import (
+    RithmicUndecodableOrderMessage,
+    RithmicUnmappedOrderEvent,
+)
 
 _SAFE_ACTIONS = frozenset({"applied", "applied_position_cache_failed"})
 
@@ -110,6 +113,14 @@ class RithmicOrderEventStreamService:
                         symbol=error.symbol,
                     )
                 )
+            except RithmicUndecodableOrderMessage as error:
+                self._logger.error(
+                    "Undecodable order message; entries stopped until reconciliation"
+                )
+                if self._diagnostic_dispatcher is not None:
+                    self._diagnostic_dispatcher.submit(
+                        diagnostic_from_exception(error)
+                    )
             except Exception as error:
                 self._logger.error(
                     "Exchange order event stream failed; submissions remain halted"

@@ -7,6 +7,7 @@ use super::{
     },
     order::{self, TradeRoute, TradeRouteEvent},
     session::Plant,
+    session_registry::Refusal,
     transport::{self, MaintenanceGuard, RithmicConnection},
 };
 use anyhow::Result;
@@ -44,7 +45,17 @@ fn mark_order_session_failure(
 fn classify_order_session_failure(error: anyhow::Error) -> anyhow::Error {
     let disposition = if transport::is_retryable_connection_error(&error)
         || is_retryable_snapshot_error(&error)
-    {
+        || matches!(
+            error
+                .chain()
+                .find_map(|source| source.downcast_ref::<Refusal>()),
+            Some(
+                Refusal::LoginQuotaExhausted
+                    | Refusal::PlantCapReached { .. }
+                    | Refusal::SameProfilePlantLive
+                    | Refusal::RegistryUnavailable(_)
+            )
+        ) {
         OrderSessionDisposition::Retryable
     } else {
         OrderSessionDisposition::Fatal

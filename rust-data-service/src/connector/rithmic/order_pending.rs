@@ -327,20 +327,19 @@ pub(super) fn update_pending_from_snapshot(
         client_order_id,
         exchange,
         symbol,
-        mut matches,
-        deadline,
-        reply,
-    }) = pending.take()
+        matches,
+        ..
+    }) = pending
     else {
         bail!("unexpected Rithmic order snapshot notification");
     };
-    let event = ledger::decode_order_snapshot_event(payload, &request_key, account)?;
+    let event = ledger::decode_order_snapshot_event(payload, request_key, account)?;
     let OrderSnapshotEvent::Snapshot(snapshot) = event else {
         bail!("Rithmic order snapshot completed on notification template");
     };
     if snapshot.client_order_id.as_deref() == Some(client_order_id.as_str()) {
         ensure!(
-            snapshot.exchange.eq_ignore_ascii_case(&exchange) && snapshot.symbol == symbol,
+            snapshot.exchange.eq_ignore_ascii_case(exchange) && snapshot.symbol == *symbol,
             "Rithmic lookup client ID matched a different instrument"
         );
         ensure!(
@@ -349,15 +348,6 @@ pub(super) fn update_pending_from_snapshot(
         );
         matches.push(*snapshot);
     }
-    *pending = Some(Pending::Lookup {
-        request_key,
-        client_order_id,
-        exchange,
-        symbol,
-        matches,
-        deadline,
-        reply,
-    });
     Ok(())
 }
 

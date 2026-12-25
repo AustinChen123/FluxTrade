@@ -5,7 +5,7 @@ use super::{
         LoginParameters, RithmicSession,
     },
 };
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use chrono::{DateTime, Datelike, Duration as ChronoDuration, TimeZone, Timelike, Utc, Weekday};
 use futures_util::{SinkExt, StreamExt};
 use std::error::Error;
@@ -144,6 +144,14 @@ pub(crate) fn connect_failure_kind(error: &anyhow::Error) -> &'static str {
     } else {
         "unclassified"
     }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct UndecodableMessage(anyhow::Error);
+
+pub(crate) fn is_undecodable_message(error: &anyhow::Error) -> bool {
+    error.is::<UndecodableMessage>()
 }
 
 fn mark_retryable_transport(error: anyhow::Error) -> anyhow::Error {
@@ -1533,7 +1541,10 @@ impl ConnectionCore {
                             payload.len(),
                             self.capture_connection_id,
                             &payload,
-                            || self.session.accept_control(&payload),
+                            || {
+                                codec::template_id(&payload).map_err(UndecodableMessage)?;
+                                self.session.accept_control(&payload)
+                            },
                         )?;
                         if accepted_control {
                             ensure!(
@@ -1693,7 +1704,10 @@ fn classify_message(message: Message) -> Result<IncomingMessage> {
         Message::Ping(payload) => Ok(IncomingMessage::ReplyPong(payload.to_vec())),
         Message::Pong(_) => Ok(IncomingMessage::Ignore),
         Message::Close(_) => Ok(IncomingMessage::Closed),
-        _ => bail!("Rithmic sent a non-binary protocol message"),
+        _ => Err(UndecodableMessage(anyhow::anyhow!(
+            "Rithmic sent a non-binary protocol message"
+        ))
+        .into()),
     }
 }
 

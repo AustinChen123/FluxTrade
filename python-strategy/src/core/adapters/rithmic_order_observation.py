@@ -16,6 +16,10 @@ from src.core.interfaces import IOrderRepository
 from src.core.models import OrderStatus
 
 
+class RithmicUndecodableOrderMessage(ExchangeError):
+    safe_diagnostic: object = None
+
+
 class RithmicUnmappedOrderEvent(ExchangeError):
     """Account-level order event whose instrument is not locally configured."""
 
