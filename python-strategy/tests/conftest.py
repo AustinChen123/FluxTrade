@@ -1080,4 +1080,7 @@ def prepare_boot_engine(engine):
         return_value={"auto_resume_safe": True}
     )
     engine._run_ops_kill_switch = MagicMock(return_value={})
+    engine.redis_client.mset.side_effect = lambda values: engine.redis_client.set(
+        *next(iter(values.items()))
+    )
     return engine

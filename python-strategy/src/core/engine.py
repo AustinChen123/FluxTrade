@@ -606,9 +606,8 @@ class StrategyEngine:
                     reason=reason,
                 )
             ),
-            persist_redis_lockdown=lambda: self.redis_client.set(
-                self._system_state_key,
-                SYSTEM_STATE_LOCKDOWN,
+            persist_redis_lockdown=lambda: self._write_system_state(
+                SYSTEM_STATE_LOCKDOWN
             ),
             stop_order_event_stream=lambda **values: (
                 self._stop_exchange_order_event_stream(**values)
@@ -790,6 +789,9 @@ class StrategyEngine:
             kill_switch_operation_completed=lambda **kwargs: (
                 self._kill_switch_operation_completed(**kwargs)
             ),
+            kill_switch_completed_in_memory=lambda **kwargs: (
+                self._is_completed_kill(kwargs)
+            ),
             halt_for_kill_switch=lambda: self._halt_for_kill_switch(),
             persist_lockdown_database=lambda **kwargs: (
                 self.ops_safety.persist_kill_switch_state(
@@ -797,9 +799,8 @@ class StrategyEngine:
                     **kwargs,
                 )
             ),
-            persist_lockdown_redis=lambda: self.redis_client.set(
-                self._system_state_key,
-                SYSTEM_STATE_LOCKDOWN,
+            persist_lockdown_redis=lambda: self._write_system_state(
+                SYSTEM_STATE_LOCKDOWN
             ),
             run_kill_switch=lambda **kwargs: self._run_ops_kill_switch(**kwargs),
             mark_kill_switch_halted=lambda: setattr(
@@ -838,9 +839,8 @@ class StrategyEngine:
                     **kwargs,
                 )
             ),
-            persist_clear_redis=lambda: self.redis_client.set(
-                self._system_state_key,
-                SYSTEM_STATE_OK,
+            persist_clear_redis=lambda: self._write_system_state(
+                SYSTEM_STATE_OK
             ),
             clear_local_halt=lambda: self._clear_local_kill_switch_halt(),
             finalize_external_drift_clear=lambda **kwargs: (
@@ -1714,6 +1714,14 @@ class StrategyEngine:
                 error,
             )
         return locked
+
+    def _write_system_state(self, state: str) -> None:
+        self.redis_client.mset(
+            {
+                self._system_state_key: state,
+                f"{self._system_state_key}:record": self.ops_safety.kill_record_json(),
+            }
+        )
 
     def _halt_for_kill_switch(self) -> None:
         with self._startup_gate_lock:

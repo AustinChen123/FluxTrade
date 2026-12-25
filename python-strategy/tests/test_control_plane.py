@@ -2485,6 +2485,7 @@ def test_kill_switch_api_operation_id_reaches_ops_service(auth_headers):
         operation_lock=nullcontext,
         kill_switch_operation_completed=MagicMock(return_value=False),
         halt_for_kill_switch=MagicMock(),
+        kill_switch_completed_in_memory=MagicMock(),
         persist_lockdown_database=MagicMock(),
         persist_lockdown_redis=MagicMock(),
         run_kill_switch=run_kill_switch,

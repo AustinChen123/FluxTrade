@@ -24,7 +24,7 @@ import sys
 import threading
 from types import SimpleNamespace
 from typing import Any, cast
-from unittest.mock import MagicMock, call, patch, sentinel
+from unittest.mock import ANY, MagicMock, call, patch, sentinel
 
 import pytest
 from redis.exceptions import ConnectionError as RedisConnectionError
@@ -101,7 +101,6 @@ from src.core.portfolio_runtime import (
     PortfolioSleeve,
 )
 from src.core.engine import (
-    SYSTEM_STATE_OK,
     StrategyEngine,
     _is_runtime_reconciliation_enabled,
     _kill_switch_result_is_complete,
@@ -1951,6 +1950,7 @@ class TestEngineInit:
         engine._run_ops_kill_switch.assert_not_called()
         engine.ops_safety.persist_kill_switch_state.assert_not_called()
         engine.redis_client.set.assert_not_called()
+        engine.redis_client.mset.assert_not_called()
 
     @pytest.mark.parametrize(
         ("summary", "expected"),
@@ -2187,6 +2187,7 @@ class TestEngineInit:
         owner_logger.exception.assert_not_called()
         engine.ops_safety.persist_kill_switch_state.assert_not_called()
         engine.redis_client.set.assert_not_called()
+        engine.redis_client.mset.assert_not_called()
         engine._start_exchange_order_event_stream.assert_not_called()
         engine._start_heartbeat.assert_not_called()
         engine._start_runtime_reconciliation.assert_not_called()
@@ -3937,7 +3938,7 @@ class TestHandleCommand:
         engine.ops_safety.persist_kill_switch_state = MagicMock(
             side_effect=lambda *_args, **_kwargs: trace.append("db-lockdown")
         )
-        engine.redis_client.set = MagicMock(
+        engine.redis_client.mset = MagicMock(
             side_effect=lambda *_args, **_kwargs: trace.append("redis-lockdown")
         )
         engine._run_ops_kill_switch = MagicMock(
@@ -3994,9 +3995,9 @@ class TestHandleCommand:
             engine.ops_safety.persist_kill_switch_state.side_effect = RuntimeError(
                 "database unavailable"
             )
-        engine.redis_client.set = MagicMock()
+        engine.redis_client.mset = MagicMock()
         if failed_path == "redis":
-            engine.redis_client.set.side_effect = RuntimeError("redis unavailable")
+            engine.redis_client.mset.side_effect = RuntimeError("redis unavailable")
         engine._run_ops_kill_switch = MagicMock(return_value=_kill_switch_result())
         engine._venue_runtime.requires_authoritative_flatten_verification = MagicMock()
         engine._mark_kill_switch_operation_completed = MagicMock()
@@ -4111,12 +4112,16 @@ class TestHandleCommand:
         redis_state = {}
 
         def redis_set(key, value, **kwargs):
-            if failed_path in {"redis", "both"} and key == engine._system_state_key:
-                raise RuntimeError("redis unavailable")
             redis_state[key] = value
+
+        def redis_mset(values):
+            if failed_path in {"redis", "both"}:
+                raise RuntimeError("redis unavailable")
+            redis_state.update(values)
 
         engine.redis_client.get.side_effect = redis_state.get
         engine.redis_client.set.side_effect = redis_set
+        engine.redis_client.mset.side_effect = redis_mset
         engine._halt_for_kill_switch = MagicMock()
         engine.ops_safety.persist_kill_switch_state = MagicMock()
         if failed_path in {"database", "both"}:
@@ -4135,9 +4140,7 @@ class TestHandleCommand:
 
         engine._handle_command(command)
         if failed_path in {"redis", "both"}:
-            engine.redis_client.set.side_effect = (
-                lambda key, value, **kwargs: redis_state.__setitem__(key, value)
-            )
+            engine.redis_client.mset.side_effect = redis_state.update
         engine._handle_command(command)
         engine._handle_command(command)
 
@@ -8721,9 +8724,11 @@ class TestExchangeOrderEventThread:
         assert engine._venue_runtime.external_order_drift.pending is True
         assert engine._kill_switch_halted is True
         engine.ops_safety.persist_kill_switch_state.assert_called_once()
-        engine.redis_client.set.assert_called_with(
-            engine._system_state_key,
-            "LOCKDOWN",
+        assert engine.redis_client.mset.call_args == call(
+            {
+                engine._system_state_key: "LOCKDOWN",
+                f"{engine._system_state_key}:record": ANY,
+            }
         )
         if poll_error is None:
             engine.execution_engine.process_exchange_order_event.assert_called_once_with(
@@ -8842,9 +8847,7 @@ class TestExchangeOrderEventThread:
 
         engine.ops_safety.clear_kill_switch.assert_not_called()
         engine.ops_safety.persist_kill_switch_state.assert_not_called()
-        assert call(engine._system_state_key, SYSTEM_STATE_OK) not in (
-            engine.redis_client.set.call_args_list
-        )
+        engine.redis_client.mset.assert_not_called()
         engine.execution_engine.resume_after_reconcile.assert_not_called()
         assert engine._kill_switch_halted is True
 
@@ -8923,7 +8926,7 @@ class TestExchangeOrderEventThread:
         )
         engine.execution_engine.resume_after_reconcile = MagicMock()
         engine.ops_safety.persist_kill_switch_state = MagicMock()
-        engine.redis_client.set.reset_mock()
+        engine.redis_client.mset.reset_mock()
 
         def clear_kill_switch(*, persist_clear):
             persist_clear()
@@ -8942,9 +8945,11 @@ class TestExchangeOrderEventThread:
         assert owner.current_generation() == prepared_generation + 1
         assert owner.pending is True
         assert engine._kill_switch_halted is True
-        assert engine.redis_client.set.call_args_list[-1] == call(
-            engine._system_state_key,
-            "LOCKDOWN",
+        assert engine.redis_client.mset.call_args == call(
+            {
+                engine._system_state_key: "LOCKDOWN",
+                f"{engine._system_state_key}:record": ANY,
+            }
         )
         assert engine.ops_safety.persist_kill_switch_state.call_args_list[-1] == call(
             "LOCKDOWN",
@@ -9030,7 +9035,7 @@ class TestExchangeOrderEventThread:
             )
         )
         engine.ops_safety.persist_kill_switch_state = MagicMock()
-        engine.redis_client.set.reset_mock()
+        engine.redis_client.mset.reset_mock()
 
         def fail_after_partial_clear(*, persist_clear):
             persist_clear()
@@ -9051,9 +9056,11 @@ class TestExchangeOrderEventThread:
 
         assert owner.pending is True
         assert engine._kill_switch_halted is True
-        assert engine.redis_client.set.call_args_list[-1] == call(
-            engine._system_state_key,
-            "LOCKDOWN",
+        assert engine.redis_client.mset.call_args == call(
+            {
+                engine._system_state_key: "LOCKDOWN",
+                f"{engine._system_state_key}:record": ANY,
+            }
         )
         assert engine.ops_safety.persist_kill_switch_state.call_args_list[-1] == call(
             "LOCKDOWN",

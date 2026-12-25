@@ -6,7 +6,7 @@ import socket
 from concurrent.futures import ThreadPoolExecutor, wait
 from threading import Event, Thread, current_thread
 from time import monotonic
-from unittest.mock import MagicMock, call, patch
+from unittest.mock import ANY, MagicMock, call, patch
 
 import pytest
 from conftest import prepare_boot_engine
@@ -412,7 +412,9 @@ def test_command_payload(engine_factory, caplog):
     assert data["event_subtype"] == "kill_switch_state"
     assert engine._run_ops_kill_switch.call_args.kwargs["operator_origin"] is True
     db.update(data["payload"])
-    assert db == dict(DRIFT, operation_id="manual-1")
+    assert db == dict(
+        DRIFT, operation_id="manual-1", version=ANY, open_ids=["manual-1"]
+    )
     engine._run_ops_kill_switch.reset_mock()
     engine.startup()
     engine._run_ops_kill_switch.assert_not_called()
@@ -711,7 +713,9 @@ def test_no_id_collision(engine_factory, caplog):
             return event.call_args.kwargs["payload"]
 
     payload = serialize(True)
-    assert payload == serialize(False) == DRIFT
+    drift = serialize(False)
+    for written in (payload, drift):
+        assert written == dict(DRIFT, version=ANY, open_ids=[ANY])
     engine, db, _ = _runtime(engine_factory, LOCK)
     db.update(payload)
     engine.startup()
@@ -780,7 +784,10 @@ def test_unhashable_db_state_releases_clear_and_exit(engine_factory, signal_fact
         startup.result(5)
     check_exit()
     ops._latest_state_payload.assert_called_once_with("kill_switch_state", startup=True)
-    engine.redis_client.get.assert_called_once_with(engine._system_state_key)
+    assert engine.redis_client.get.call_args_list == [
+        call(engine._system_state_key),
+        call(f"{engine._system_state_key}:record"),
+    ]
     ops.persist_engine_boot_state.assert_called_once()
     ops.persist_kill_switch_state.assert_called_once()
 
@@ -852,7 +859,10 @@ def test_clear_during_diagnostic_get(engine_factory, caplog, reply, verdict, rea
         in caplog.text
     )
     ops._latest_state_payload.assert_called_once_with("kill_switch_state", startup=True)
-    engine.redis_client.get.assert_called_once_with(engine._system_state_key)
+    keys = [engine._system_state_key]
+    if reply is not None:
+        keys.append(f"{engine._system_state_key}:record")
+    assert engine.redis_client.get.call_args_list == [call(key) for key in keys]
     ops.persist_engine_boot_state.assert_called_once()
     ops.persist_kill_switch_state.assert_called_once()
     engine._run_ops_kill_switch.assert_not_called()

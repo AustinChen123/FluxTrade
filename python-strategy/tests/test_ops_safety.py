@@ -1382,10 +1382,8 @@ class TestEngineKillSwitchCommand:
         )
 
         mock_ops_safety.kill_switch.assert_called_once_with(actor="ops", reason="drill")
-        engine.redis_client.set.assert_any_call(
-            engine._system_state_key,
-            "LOCKDOWN",
-        )
+        written = engine.redis_client.mset.call_args.args[0]
+        assert written[engine._system_state_key] == "LOCKDOWN"
 
     def test_kill_switch_default_actor_when_not_provided(self, engine_factory):
         """When actor absent, default to 'operator'."""
@@ -1436,7 +1434,8 @@ class TestEngineKillSwitchCommand:
             actor="operator",
             reason=None,
         )
-        engine.redis_client.set.assert_any_call(engine._system_state_key, "OK")
+        written = engine.redis_client.mset.call_args.args[0]
+        assert written[engine._system_state_key] == "OK"
         assert engine._kill_switch_halted is False
         assert engine.execution_engine._submissions_halted is False
 
@@ -1446,7 +1445,7 @@ class TestEngineKillSwitchCommand:
         engine = engine_factory()
         engine._kill_switch_halted = True
         assert engine.execution_engine.halt_and_drain(timeout=0) is True
-        engine.redis_client.set.side_effect = RuntimeError("redis unavailable")
+        engine.redis_client.mset.side_effect = RuntimeError("redis unavailable")
 
         engine._handle_command({"command": "CLEAR_KILL_SWITCH", "params": {}})
 

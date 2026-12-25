@@ -254,7 +254,7 @@ def test_boot_marker_persistence_keeps_existing_best_effort_contract(
 @pytest.mark.parametrize(
     "phase,expected",
     [
-        ("db_state", ["db_state", "write", "redis_state"]),
+        ("db_state", ["db_state", "write", "redis_state", "redis_record"]),
         ("redis_state", ["db_state", "redis_state", "write"]),
         ("db_marker", ["db_state", "redis_state", "db_marker", "write"]),
         ("redis_marker", ["db_state", "redis_state", "db_marker", "redis_marker", "write"]),
@@ -282,8 +282,12 @@ def test_timeout_alert_before_write(phase, expected):
 
     ops._latest_state_payload.side_effect = lambda *a, **kw: read("db_state", {"state": "OK"})
     ops.latest_engine_boot_state.side_effect = lambda **kw: read("db_marker", marker)
-    reader.get.side_effect = lambda key: (
-        read("redis_state", "OK") if key == SYSTEM_KEY else read("redis_marker", json.dumps(marker))
+    replies = {
+        SYSTEM_KEY: ("redis_state", "OK"),
+        f"{SYSTEM_KEY}:record": ("redis_record", None),
+    }
+    reader.get.side_effect = lambda key: read(
+        *replies.get(key, ("redis_marker", json.dumps(marker)))
     )
     ops.persist_engine_boot_state.side_effect = write
     with ThreadPoolExecutor(1) as pool:
@@ -407,7 +411,7 @@ def test_startup_resp(monkeypatch, stall):
         "state": [state, write],
         "marker": [state, boot, write],
         "evidence": [write, state],
-        "none": [state, boot, write],
+        "none": [state, boot, ("GET", f"{SYSTEM_KEY}:record"), write],
     }[stall]
     assert result.locked is result.read_failed is (stall != "none")
     if stall != "none":

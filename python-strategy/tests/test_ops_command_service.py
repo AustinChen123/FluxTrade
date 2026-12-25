@@ -26,6 +26,7 @@ def _service(events: list[str], *, preparation=None):
     service = OpsCommandService(
         operation_lock=lambda: nullcontext(),
         kill_switch_operation_completed=completed,
+        kill_switch_completed_in_memory=lambda **_kwargs: True,
         halt_for_kill_switch=action("local-halt"),
         persist_lockdown_database=action("db-lockdown"),
         persist_lockdown_redis=action("redis-lockdown"),

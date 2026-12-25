@@ -18,9 +18,12 @@ from __future__ import annotations
 from collections.abc import Iterable
 from contextlib import nullcontext
 from copy import deepcopy
+import json
 import logging
 import threading
+import time
 from typing import Any, Callable, ContextManager
+from uuid import uuid4
 
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session
@@ -64,6 +67,10 @@ class OpsSafetyService:
         self._recovery_actor = "system"
         self._recovery_reason: str | None = None
         self._recovery_operation_id: str | None = None
+        self._kill_record_lock = threading.Lock()
+        self._kill_version = 0
+        self._kill_open_ids: tuple[str, ...] = ()
+        self._kill_writer: tuple[str | None, str | None] = (None, None)
 
     def kill_switch(
         self,
@@ -210,6 +217,16 @@ class OpsSafetyService:
         reason: str | None,
         operation_id: str | None = None,
     ) -> None:
+        with self._kill_record_lock:
+            self._kill_version = max(self._kill_version + 1, time.time_ns() // 1_000_000)
+            version = self._kill_version
+            seen = self._kill_open_ids
+            if state == "LOCKDOWN":
+                new_id = operation_id or f"lock:{uuid4().hex}"
+                if new_id not in seen:
+                    self._kill_open_ids = (*seen, new_id)
+            open_ids = list(self._kill_open_ids) if state == "LOCKDOWN" else []
+            self._kill_writer = (actor, operation_id)
         self._write_event(
             actor=actor,
             reason=(
@@ -217,10 +234,63 @@ class OpsSafetyService:
                 if reason is not None and reason.startswith("rithmic_")
                 else reason
             ),
-            result={"state": state},
+            result={"state": state, "version": version, "open_ids": open_ids},
             event_subtype="kill_switch_state",
             operation_id=operation_id,
         )
+        if state == "OK":
+            with self._kill_record_lock:
+                self._kill_open_ids = tuple(
+                    i for i in self._kill_open_ids if i not in seen
+                )
+
+    def kill_record_json(self) -> str:
+        with self._kill_record_lock:
+            actor, operation_id = self._kill_writer
+            return json.dumps(
+                {
+                    "version": self._kill_version,
+                    "open_ids": list(self._kill_open_ids),
+                    "actor": actor,
+                    "operation_id": operation_id,
+                }
+            )
+
+    def load_kill_record(
+        self, event: dict | None, redis_state: str | None, redis_record: object
+    ) -> None:
+        if isinstance(redis_record, (str, bytes)):
+            try:
+                redis_record = json.loads(redis_record)
+            except ValueError:
+                redis_record = None
+        records = [
+            record
+            for record in (event, redis_record)
+            if isinstance(record, dict)
+            and type(record.get("version")) is int
+            and isinstance(record.get("open_ids"), list)
+            and all(isinstance(i, str) for i in record["open_ids"])
+        ]
+        newest = max(records, key=lambda record: record["version"], default=None)
+        open_ids = list(newest["open_ids"]) if newest else []
+        if (
+            event
+            and event.get("state") == "LOCKDOWN"
+            and "version" not in event
+            and "event_id" in event
+        ):
+            open_ids.append(str(event["event_id"]))
+            self._logger.critical(
+                "P0 startup LOCKDOWN provenance=versionless_lockdown event_id=%s",
+                event["event_id"],
+            )
+        if "LOCKDOWN" not in (event.get("state") if event else None, redis_state):
+            open_ids = []
+        with self._kill_record_lock:
+            if newest:
+                self._kill_version = max(self._kill_version, newest["version"])
+            self._kill_open_ids = tuple(dict.fromkeys((*open_ids, *self._kill_open_ids)))
 
     def latest_kill_switch_state(self, *, startup: bool = False) -> str | None:
         payload = self._latest_state_payload("kill_switch_state", startup=startup)
@@ -268,7 +338,7 @@ class OpsSafetyService:
                 event = session.execute(query).scalar_one_or_none()
         if not isinstance(event, SystemEvent) or not isinstance(event.payload, dict):
             return None
-        return event.payload
+        return {**event.payload, "event_id": event.id}
 
     @property
     def recovery_pending(self) -> bool:

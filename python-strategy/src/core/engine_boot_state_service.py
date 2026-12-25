@@ -76,7 +76,7 @@ class EngineBootStateService:
             boot_marker_persisted = self.persist("UNCLEAN")
             if self._on_db_failure is not None:
                 self._on_db_failure()
-        db_boot = redis_boot = None
+        db_boot = redis_boot = record = None
         phase = "redis_state"
         failure = None
         try:
@@ -92,11 +92,16 @@ class EngineBootStateService:
                     redis_boot = self.decode_boot_state(
                         client.get(self._system_boot_state_key)
                     )
+                try:
+                    record = client.get(f"{self._system_state_key}:record")
+                except Exception:
+                    self._logger.exception("Failed to read kill state record from Redis")
         except Exception as error:
             failure = error
             read_failed = True
             if phase == "redis_state":
                 state_error = "db_and_redis_read_failed" if state_error else "redis_read_failed"
+        self._ops_safety.load_kill_record(event, redis_state, record)
         provenance = None
         reason = state_error
         if "LOCKDOWN" in {db_state, redis_state}:

@@ -14,6 +14,7 @@ class OpsCommandService:
         *,
         operation_lock: Callable[[], AbstractContextManager[object]],
         kill_switch_operation_completed: Callable[..., bool],
+        kill_switch_completed_in_memory: Callable[..., bool],
         halt_for_kill_switch: Callable[[], None],
         persist_lockdown_database: Callable[..., None],
         persist_lockdown_redis: Callable[[], object],
@@ -33,6 +34,7 @@ class OpsCommandService:
     ) -> None:
         self._operation_lock = operation_lock
         self._kill_switch_operation_completed = kill_switch_operation_completed
+        self._kill_switch_completed_in_memory = kill_switch_completed_in_memory
         self._halt_for_kill_switch = halt_for_kill_switch
         self._persist_lockdown_database = persist_lockdown_database
         self._persist_lockdown_redis = persist_lockdown_redis
@@ -63,6 +65,17 @@ class OpsCommandService:
                 actor=str(actor),
                 idempotency_key=idempotency_key,
             ):
+                if not self._kill_switch_completed_in_memory(
+                    actor=str(actor),
+                    idempotency_key=idempotency_key,
+                ):
+                    self._halt_for_kill_switch()
+                    self._persist_lockdown_in_database(
+                        actor=actor,
+                        reason=reason,
+                        operation_id=idempotency_key,
+                    )
+                    self._persist_lockdown_in_redis()
                 self._event_logger().info(
                     "Skipping completed kill switch operation for actor %s",
                     actor,
