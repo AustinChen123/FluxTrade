@@ -2,12 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 
 // npm audit has no ignore list; this keeps the high-severity gate but waives named advisories until a date.
-const WAIVERS = {
-  "GHSA-fc5q-39xc-vjpf": {
-    until: "2026-12-31",
-    reason: "picomatch ReDoS, no patched release; dev/build toolchain only (vite, vitest)"
-  }
-};
+const WAIVERS = {};
 
 const BLOCKING = new Set(["high", "critical"]);
 
