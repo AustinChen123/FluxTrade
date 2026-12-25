@@ -143,42 +143,41 @@ class OpsCommandService:
             return False
 
     def handle_clear_kill_switch(self, params: dict[str, Any]) -> None:
-        with self._operation_lock():
-            actor = params.get("actor", "operator")
-            reason = params.get("reason")
-            preparation = self._prepare_kill_switch_clear()
-            if not preparation.allowed:
-                self._event_logger().warning(
-                    "Kill switch clear rejected: %s",
-                    preparation.blocking_reason,
-                )
-                return
+        actor = params.get("actor", "operator")
+        reason = params.get("reason")
+        preparation = self._prepare_kill_switch_clear()
+        if not preparation.allowed:
+            self._event_logger().warning(
+                "Kill switch clear rejected: %s",
+                preparation.blocking_reason,
+            )
+            return
 
-            generation = preparation.drift_generation
+        generation = preparation.drift_generation
+        self._assert_leadership()
+
+        def persist_clear() -> None:
+            self._assert_leadership()
+            self._persist_clear_database(actor=actor, reason=reason)
+            self._assert_leadership()
+            self._persist_clear_redis()
             self._assert_leadership()
 
-            def persist_clear() -> None:
+        clear_succeeded = False
+        try:
+            result = self._clear_kill_switch(persist_clear=persist_clear)
+            clear_succeeded = bool(result["cleared"])
+            if generation is None and clear_succeeded:
                 self._assert_leadership()
-                self._persist_clear_database(actor=actor, reason=reason)
-                self._assert_leadership()
-                self._persist_clear_redis()
-                self._assert_leadership()
-
-            clear_succeeded = False
-            try:
-                result = self._clear_kill_switch(persist_clear=persist_clear)
-                clear_succeeded = bool(result["cleared"])
-                if generation is None and clear_succeeded:
-                    self._assert_leadership()
-                    self._clear_local_halt()
-                elif not clear_succeeded:
-                    self._event_logger().warning(
-                        "Kill switch clear rejected: %s",
-                        result["reason"],
-                    )
-            finally:
-                if generation is not None:
-                    self._finalize_external_drift_clear(
-                        prepared_generation=generation,
-                        clear_succeeded=clear_succeeded,
-                    )
+                self._clear_local_halt()
+            elif not clear_succeeded:
+                self._event_logger().warning(
+                    "Kill switch clear rejected: %s",
+                    result["reason"],
+                )
+        finally:
+            if generation is not None:
+                self._finalize_external_drift_clear(
+                    prepared_generation=generation,
+                    clear_succeeded=clear_succeeded,
+                )

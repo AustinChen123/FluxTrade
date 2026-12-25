@@ -11859,6 +11859,9 @@ def test_clear_after_kill_receipt_reopens_entries(engine, signal_factory):
     )
     adapter.place_order.assert_called_once()
     adapter.place_order.reset_mock()
+    engine._run_ops_kill_switch = MagicMock(return_value={})
+    handler, *args = engine.executor.submit.call_args.args
+    handler(*args, **engine.executor.submit.call_args.kwargs)
 
     engine._handle_command({"command": "CLEAR_KILL_SWITCH", "params": {}})
 

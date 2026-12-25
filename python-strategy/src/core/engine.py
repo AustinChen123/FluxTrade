@@ -17,6 +17,7 @@ from typing import (
     Union,
     cast,
 )
+from uuid import uuid4
 from sqlalchemy.orm import Session
 from src.core.models import (
     Candlestick,
@@ -271,6 +272,12 @@ class StrategyEngine:
         ] = weakref.WeakValueDictionary()
         self._strategy_lifecycle_locks_lock = threading.Lock()
         self._ops_command_lock = threading.Lock()
+        self._clear_lock = threading.Lock()
+        self._clear_executor = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="kill-switch-clear"
+        )
+        self._startup_reads_done = threading.Event()
+        self._startup_reads_done.set()
         self._market_processing_lock = threading.Lock()
         self._boot_id = uuid.uuid4().hex
         self._boot_started = False
@@ -750,10 +757,7 @@ class StrategyEngine:
         )
         self._shutdown_service = EngineShutdownService(
             mark_stopping=self._mark_stopping_for_shutdown,
-            shutdown_executor=lambda: self.executor.shutdown(
-                wait=True,
-                cancel_futures=False,
-            ),
+            shutdown_executor=self._shutdown_executors,
             thread_loaders=(
                 lambda: self.heartbeat_thread,
                 lambda: self.command_thread,
@@ -906,6 +910,7 @@ class StrategyEngine:
                 self._startup_superseded = False
 
         run_phase(halt_for_startup)
+        self._startup_reads_done.clear()
         run_phase(self._start_command_listener)
         persisted_lockdown = run_phase(self._check_system_state)
         run_phase(self._reconcile_startup_balance)
@@ -945,7 +950,7 @@ class StrategyEngine:
                 and self._can_auto_resume_after_startup_recovery(reconciliation)
                 and not self._persisted_lockdown()
             ):
-                with self._ops_command_lock, self._startup_gate_lock:
+                with self._clear_lock, self._ops_command_lock, self._startup_gate_lock:
                     if self._startup_superseded:
                         return True
                     self._resume_after_kill_switch()
@@ -954,6 +959,7 @@ class StrategyEngine:
             return lockdown
 
         run_phase(apply_reconciliation_result)
+        self._startup_reads_done.set()
         run_phase(self._start_heartbeat)
         if self._runtime_reconciliation_enabled:
             run_phase(self._start_runtime_reconciliation)
@@ -1102,9 +1108,35 @@ class StrategyEngine:
 
     def _receive_command(self, data: dict[str, object]) -> None:
         command = str(data.get("command") or data.get("cmd") or "").upper()
-        if command == "KILL_SWITCH" and not self._is_completed_kill(data.get("params")):
-            self._halt_for_kill_switch()
-        self.executor.submit(self._handle_command, data)
+        if command == "CLEAR_KILL_SWITCH":
+            self._clear_executor.submit(
+                self._wait_and_clear, data, self.ops_safety.receipt_mark()
+            )
+            return
+        kill_id = None
+        if command == "KILL_SWITCH":
+            kill_id = self._accept_kill(data)
+            if kill_id is not None:
+                self._halt_for_kill_switch()
+        if kill_id is None:
+            self.executor.submit(self._handle_command, data)
+        else:
+            self.executor.submit(self._handle_command, data, kill_id=kill_id)
+
+    def _accept_kill(self, data: dict) -> str | None:
+        params = data.get("params")
+        if self._is_completed_kill(params):
+            return None
+        key = params.get("idempotency_key") if isinstance(params, dict) else None
+        kill_id = key if isinstance(key, str) else f"lock:{uuid4().hex}"
+        self.ops_safety.kill_received(kill_id)
+        return kill_id
+
+    def _wait_and_clear(self, data: dict, mark: int) -> None:
+        if self.ops_safety.wait_for_kills(
+            mark, lambda: self.running, self._startup_reads_done.is_set
+        ):
+            self._handle_command(data, clear_mark=mark)
 
     def _is_completed_kill(self, params: object) -> bool:
         if not isinstance(params, dict):
@@ -1119,9 +1151,31 @@ class StrategyEngine:
             in self._completed_kill_switches
         )
 
-    def _handle_command(self, data: object):
+    def _handle_command(
+        self,
+        data: object,
+        *,
+        kill_id: str | None = None,
+        clear_mark: int | None = None,
+    ):
         """Route one command through the venue-neutral dispatch owner."""
-        self._strategy_command_dispatch.dispatch(data)
+        command = ""
+        if isinstance(data, dict):
+            command = str(data.get("command") or data.get("cmd") or "").upper()
+        if command == "CLEAR_KILL_SWITCH":
+            mark = self.ops_safety.receipt_mark() if clear_mark is None else clear_mark
+            if not self.ops_safety.wait_for_kills(mark, lambda: self.running):
+                return
+            with self._clear_lock, self.ops_safety.clearing(mark):
+                self._strategy_command_dispatch.dispatch(data)
+            return
+        if command == "KILL_SWITCH" and isinstance(data, dict):
+            kill_id = kill_id or self._accept_kill(data)
+        if kill_id is None:
+            self._strategy_command_dispatch.dispatch(data)
+            return
+        with self.ops_safety.kill_flight(kill_id):
+            self._strategy_command_dispatch.dispatch(data)
 
     def _claim_strategy_command_operation(
         self,
@@ -1652,7 +1706,7 @@ class StrategyEngine:
         """
         logger.info("🔍 Checking System State...")
         self._boot_started = True
-        with self._ops_command_lock, self._startup_gate_lock:
+        with self._clear_lock, self._ops_command_lock, self._startup_gate_lock:
             self._startup_assessing = True
             if not self._kill_switch_halted:
                 self._startup_superseded = False
@@ -1716,10 +1770,15 @@ class StrategyEngine:
         return locked
 
     def _write_system_state(self, state: str) -> None:
+        word = (
+            self.ops_safety.state_word(state) if state == SYSTEM_STATE_OK else state
+        )
         self.redis_client.mset(
             {
-                self._system_state_key: state,
-                f"{self._system_state_key}:record": self.ops_safety.kill_record_json(),
+                self._system_state_key: word,
+                f"{self._system_state_key}:record": self.ops_safety.kill_record_json(
+                    state
+                ),
             }
         )
 
@@ -1734,7 +1793,9 @@ class StrategyEngine:
     def _clear_local_kill_switch_halt(self) -> None:
         if self._entry_admission_gate is not None:
             self._entry_admission_gate.rearm_after_verified_recovery()
-        self._kill_switch_halted = False
+        self.ops_safety.release_if_clear(
+            lambda: setattr(self, "_kill_switch_halted", False)
+        )
 
     def _resume_after_kill_switch(self) -> None:
         self.execution_engine.resume_submissions()
@@ -1771,7 +1832,7 @@ class StrategyEngine:
         operation: Callable[[], object],
     ) -> object:
         """Run one selected recovery operation under generic exclusion locks."""
-        with self._market_processing_lock, self._ops_command_lock:
+        with self._market_processing_lock, self._clear_lock, self._ops_command_lock:
             return operation()
 
     def _record_strategy_heartbeats(self, strategy_ids: list[str]) -> None:
@@ -2069,6 +2130,10 @@ class StrategyEngine:
     ):
         """Graceful shutdown: stop threads, drain executor, close Redis."""
         self._shutdown_service.shutdown(timeout=timeout, clean_exit=clean_exit)
+
+    def _shutdown_executors(self) -> None:
+        self._clear_executor.shutdown(wait=True, cancel_futures=False)
+        self.executor.shutdown(wait=True, cancel_futures=False)
 
     def _mark_stopping_for_shutdown(self) -> None:
         self.running = False

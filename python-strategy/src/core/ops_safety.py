@@ -15,8 +15,9 @@ Implementation notes for the implementer:
 
 from __future__ import annotations
 
-from collections.abc import Iterable
-from contextlib import nullcontext
+from collections import Counter
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 import json
 import logging
@@ -69,7 +70,11 @@ class OpsSafetyService:
         self._recovery_operation_id: str | None = None
         self._kill_record_lock = threading.Lock()
         self._kill_version = 0
-        self._kill_open_ids: tuple[str, ...] = ()
+        self._kill_open: dict[str, int] = {}
+        self._kill_seq = 0
+        self._kill_flights: Counter[str] = Counter()
+        self._kill_flight_done = threading.Condition(self._kill_record_lock)
+        self._kill_thread = threading.local()
         self._kill_writer: tuple[str | None, str | None] = (None, None)
 
     def kill_switch(
@@ -191,10 +196,75 @@ class OpsSafetyService:
             if self._recovery_result is not None:
                 self._recovery_result["recovery_failures"].append(dict(failure))
 
+    def kill_received(self, kill_id: str) -> None:
+        with self._kill_record_lock:
+            self._kill_seq += 1
+            self._kill_open[kill_id] = self._kill_seq
+            self._kill_flights[kill_id] += 1
+
+    @contextmanager
+    def kill_flight(self, kill_id: str) -> Iterator[None]:
+        self._kill_thread.kill_id = kill_id
+        try:
+            yield
+        finally:
+            self._kill_thread.kill_id = None
+            with self._kill_record_lock:
+                self._kill_flights[kill_id] -= 1
+                self._kill_flight_done.notify_all()
+
+    def receipt_mark(self) -> int:
+        with self._kill_record_lock:
+            return self._kill_seq
+
+    def wait_for_kills(
+        self,
+        mark: int,
+        running: Callable[[], bool],
+        ready: Callable[[], bool] = lambda: True,
+    ) -> bool:
+        with self._kill_record_lock:
+            while not ready() or any(
+                self._kill_flights[i] for i, seq in self._kill_open.items() if seq <= mark
+            ):
+                if not running():
+                    return False
+                self._kill_flight_done.wait(0.1)
+        return True
+
+    @contextmanager
+    def clearing(self, mark: int) -> Iterator[None]:
+        self._kill_thread.mark = mark
+        self._kill_thread.written = None
+        try:
+            yield
+        finally:
+            self._kill_thread.mark = None
+            self._kill_thread.written = None
+
+    def release_if_clear(self, release: Callable[[], None]) -> bool:
+        mark = getattr(self._kill_thread, "mark", None)
+        with self._kill_record_lock:
+            newer = list(self._kill_open) if mark is None else self._open_after(mark)
+            if not newer:
+                release()
+                return True
+        self._logger.warning(
+            "Kill switch stays LOCKDOWN after clear: open ids %s", newer
+        )
+        return False
+
+    def _open_after(self, mark: int) -> list[str]:
+        return [i for i, seq in self._kill_open.items() if seq > mark]
+
+    def _drop_seen(self, mark: int) -> None:
+        self._kill_open = {i: seq for i, seq in self._kill_open.items() if seq > mark}
+
     def clear_kill_switch(self, *, persist_clear: Callable[[], None]) -> dict:
-        with self._inline_handbacks_after(), self._kill_switch_lock:
-            if self._recovery_pending:
-                return {"cleared": False, "reason": "recovery_pending"}
+        with self._inline_handbacks_after():
+            with self._kill_switch_lock:
+                if self._recovery_pending:
+                    return {"cleared": False, "reason": "recovery_pending"}
             try:
                 positions, degraded_reason = self._positions()
                 orders = self._open_orders()
@@ -205,8 +275,19 @@ class OpsSafetyService:
             if positions or orders:
                 return {"cleared": False, "reason": "exposure_not_flat"}
 
-            persist_clear()
-            self._execution_engine.resume_submissions()
+            mark = getattr(self._kill_thread, "mark", None)
+            while True:
+                persist_clear()
+                written = getattr(self._kill_thread, "written", None)
+                if mark is None or written is None:
+                    break
+                with self._kill_record_lock:
+                    if written == self._open_after(mark):
+                        break
+            if mark is not None:
+                with self._kill_record_lock:
+                    self._drop_seen(mark)
+            self.release_if_clear(self._execution_engine.resume_submissions)
             return {"cleared": True, "reason": None}
 
     def persist_kill_switch_state(
@@ -220,12 +301,25 @@ class OpsSafetyService:
         with self._kill_record_lock:
             self._kill_version = max(self._kill_version + 1, time.time_ns() // 1_000_000)
             version = self._kill_version
-            seen = self._kill_open_ids
+            clear_mark = getattr(self._kill_thread, "mark", None)
+            mark = self._kill_seq if clear_mark is None else clear_mark
             if state == "LOCKDOWN":
-                new_id = operation_id or f"lock:{uuid4().hex}"
-                if new_id not in seen:
-                    self._kill_open_ids = (*seen, new_id)
-            open_ids = list(self._kill_open_ids) if state == "LOCKDOWN" else []
+                new_id = (
+                    operation_id
+                    or getattr(self._kill_thread, "kill_id", None)
+                    or f"lock:{uuid4().hex}"
+                )
+                self._kill_thread.kill_id = None
+                if new_id not in self._kill_open:
+                    self._kill_seq += 1
+                    self._kill_open[new_id] = self._kill_seq
+                open_ids = list(self._kill_open)
+                word = state
+            else:
+                open_ids = self._open_after(mark)
+                word = "LOCKDOWN" if open_ids else state
+                if clear_mark is not None:
+                    self._kill_thread.written = open_ids
             self._kill_writer = (actor, operation_id)
         self._write_event(
             actor=actor,
@@ -234,23 +328,31 @@ class OpsSafetyService:
                 if reason is not None and reason.startswith("rithmic_")
                 else reason
             ),
-            result={"state": state, "version": version, "open_ids": open_ids},
+            result={"state": word, "version": version, "open_ids": open_ids},
             event_subtype="kill_switch_state",
             operation_id=operation_id,
         )
-        if state == "OK":
+        if state == "OK" and clear_mark is None:
             with self._kill_record_lock:
-                self._kill_open_ids = tuple(
-                    i for i in self._kill_open_ids if i not in seen
-                )
+                self._drop_seen(mark)
 
-    def kill_record_json(self) -> str:
+    def state_word(self, state: str) -> str:
+        mark = getattr(self._kill_thread, "mark", None)
+        with self._kill_record_lock:
+            return "LOCKDOWN" if mark is not None and self._open_after(mark) else state
+
+    def kill_record_json(self, state: str | None = None) -> str:
+        mark = getattr(self._kill_thread, "mark", None)
         with self._kill_record_lock:
             actor, operation_id = self._kill_writer
             return json.dumps(
                 {
                     "version": self._kill_version,
-                    "open_ids": list(self._kill_open_ids),
+                    "open_ids": (
+                        self._open_after(mark)
+                        if state == "OK" and mark is not None
+                        else list(self._kill_open)
+                    ),
                     "actor": actor,
                     "operation_id": operation_id,
                 }
@@ -290,7 +392,7 @@ class OpsSafetyService:
         with self._kill_record_lock:
             if newest:
                 self._kill_version = max(self._kill_version, newest["version"])
-            self._kill_open_ids = tuple(dict.fromkeys((*open_ids, *self._kill_open_ids)))
+            self._kill_open = {**dict.fromkeys(open_ids, 0), **self._kill_open}
 
     def latest_kill_switch_state(self, *, startup: bool = False) -> str | None:
         payload = self._latest_state_payload("kill_switch_state", startup=startup)
