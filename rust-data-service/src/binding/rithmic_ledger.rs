@@ -1,11 +1,11 @@
 use crate::rithmic_ledger::{
     ledger::{
-        AccountSummarySnapshot, FillSnapshot, InstrumentPositionSnapshot, OrderSnapshot,
-        TransactionType,
+        AccountIdentity, AccountSummarySnapshot, FillSnapshot, InstrumentPositionSnapshot,
+        OrderSnapshot, TransactionType,
     },
     ledger_runtime::{
         connect_diagnostics, is_retryable_snapshot_error, session_failure_diagnostics,
-        LedgerSnapshotFailure, RecoveryQuery, RemoteLedgerSnapshot,
+        LedgerSnapshotFailure, OrderStage, RecoveryQuery, RemoteLedgerSnapshot,
     },
     profile_lock::ProfileLease,
 };
@@ -148,10 +148,13 @@ pub struct PyLedgerSnapshot {
     pub account_id: String,
     #[pyo3(get)]
     pub account_currency: Option<String>,
+    #[pyo3(get)]
+    pub sequence: Option<u64>,
+    pub(super) account: AccountIdentity,
     orders: Vec<PyLedgerOrder>,
-    order_history: Vec<PyLedgerOrder>,
+    order_history: Option<Vec<PyLedgerOrder>>,
     fills: Vec<PyLedgerFill>,
-    positions: Vec<PyLedgerPosition>,
+    positions: Option<Vec<PyLedgerPosition>>,
     account_summary: Option<PyLedgerAccountSummary>,
 }
 
@@ -163,8 +166,10 @@ impl PyLedgerSnapshot {
     }
 
     #[getter]
-    fn order_history(&self) -> Vec<PyLedgerOrder> {
-        self.order_history.clone()
+    fn order_history(&self) -> PyResult<Vec<PyLedgerOrder>> {
+        self.order_history
+            .clone()
+            .ok_or_else(|| PyRuntimeError::new_err("rithmic_order_history_unavailable"))
     }
 
     #[getter]
@@ -173,8 +178,10 @@ impl PyLedgerSnapshot {
     }
 
     #[getter]
-    fn positions(&self) -> Vec<PyLedgerPosition> {
-        self.positions.clone()
+    fn positions(&self) -> PyResult<Vec<PyLedgerPosition>> {
+        self.positions
+            .clone()
+            .ok_or_else(|| PyRuntimeError::new_err("rithmic_positions_unknown"))
     }
 
     #[getter]
@@ -245,25 +252,47 @@ pub fn rithmic_ledger_snapshot(
 impl From<RemoteLedgerSnapshot> for PyLedgerSnapshot {
     fn from(snapshot: RemoteLedgerSnapshot) -> Self {
         Self {
-            account_id: snapshot.account.identity.account_id,
+            account_id: snapshot.account.identity.account_id.clone(),
             account_currency: snapshot.account.currency,
+            sequence: None,
+            account: snapshot.account.identity,
             orders: snapshot
                 .orders
                 .into_iter()
                 .map(PyLedgerOrder::from)
                 .collect(),
-            order_history: snapshot
-                .order_history
-                .into_iter()
-                .map(PyLedgerOrder::from)
-                .collect(),
+            order_history: Some(
+                snapshot
+                    .order_history
+                    .into_iter()
+                    .map(PyLedgerOrder::from)
+                    .collect(),
+            ),
             fills: snapshot.fills.into_iter().map(PyLedgerFill::from).collect(),
-            positions: snapshot
-                .positions
-                .into_iter()
-                .map(PyLedgerPosition::from)
-                .collect(),
+            positions: Some(
+                snapshot
+                    .positions
+                    .into_iter()
+                    .map(PyLedgerPosition::from)
+                    .collect(),
+            ),
             account_summary: snapshot.account_summary.map(PyLedgerAccountSummary::from),
+        }
+    }
+}
+
+impl PyLedgerSnapshot {
+    pub(super) fn from_order_line((account, orders, _, fills): OrderStage, sequence: u64) -> Self {
+        Self {
+            account_id: account.identity.account_id.clone(),
+            account_currency: account.currency,
+            sequence: Some(sequence),
+            account: account.identity,
+            orders: orders.into_iter().map(PyLedgerOrder::from).collect(),
+            order_history: None,
+            fills: fills.into_iter().map(PyLedgerFill::from).collect(),
+            positions: None,
+            account_summary: None,
         }
     }
 }
@@ -354,7 +383,7 @@ impl From<AccountSummarySnapshot> for PyLedgerAccountSummary {
     }
 }
 
-fn runtime_error(py: Python<'_>, error: anyhow::Error) -> PyErr {
+pub(super) fn runtime_error(py: Python<'_>, error: anyhow::Error) -> PyErr {
     let failure = error
         .downcast_ref::<LedgerSnapshotFailure>()
         .copied()
@@ -1408,8 +1437,9 @@ def run(native_error, expect_detail):
             snapshot.orders[0].average_fill_price.as_deref(),
             Some("20000.25")
         );
-        assert_eq!(snapshot.positions[0].net_quantity, "-1");
-        assert_eq!(snapshot.positions[0].open_pnl.as_deref(), Some("-12.50"));
+        let positions = snapshot.positions.as_deref().unwrap();
+        assert_eq!(positions[0].net_quantity, "-1");
+        assert_eq!(positions[0].open_pnl.as_deref(), Some("-12.50"));
         assert_eq!(
             snapshot
                 .account_summary

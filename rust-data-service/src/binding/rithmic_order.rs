@@ -1,16 +1,21 @@
-use super::rithmic_ledger::PyLedgerOrder;
+use super::{
+    rithmic_ledger::{self, PyLedgerOrder, PyLedgerSnapshot},
+    rithmic_pnl::PyPnlClient,
+};
 use crate::rithmic_ledger::{
-    ledger::TransactionType,
+    ledger::{AccountIdentity, TransactionType},
+    ledger_runtime::FillWindow,
     order_command::{
         BracketOrder, ExitPosition, NewOrder, OrderAck, OrderSide, OrderType, ProtectionLeg,
         ProtectionModification,
     },
     order_event::OrderEvent,
     order_runtime::{OrderRuntimeHandle, UNDECODABLE_MESSAGE},
+    pnl_runtime::PnlRuntimeHandle,
 };
 use pyo3::{exceptions::PyRuntimeError, exceptions::PyValueError, prelude::*};
 use rust_decimal::Decimal;
-use std::{str::FromStr, sync::Mutex};
+use std::{str::FromStr, time::Duration};
 
 const RITHMIC_ORDER_CAPABILITIES: [&str; 3] = [
     "exit_position.window_name",
@@ -95,6 +100,8 @@ pub struct PyOrderEvent {
     pub cumulative_average_price: Option<String>,
     #[pyo3(get)]
     pub timestamp_ms: Option<i64>,
+    #[pyo3(get)]
+    pub sequence: u64,
 }
 
 impl From<OrderEvent> for PyOrderEvent {
@@ -125,13 +132,15 @@ impl From<OrderEvent> for PyOrderEvent {
             cumulative_filled_quantity: decimal_text(value.cumulative_filled_quantity),
             cumulative_average_price: decimal_text(value.cumulative_average_price),
             timestamp_ms: value.timestamp_ms,
+            sequence: value.sequence,
         }
     }
 }
 
 #[pyclass(name = "RithmicOrderClient")]
 pub struct PyOrderClient {
-    runtime: Mutex<OrderRuntimeHandle>,
+    runtime: OrderRuntimeHandle,
+    profile: String,
 }
 
 #[pymethods]
@@ -141,23 +150,21 @@ impl PyOrderClient {
     fn new(py: Python<'_>, profile: String, account_id: Option<String>) -> PyResult<Self> {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let runtime = py
-            .allow_threads(|| OrderRuntimeHandle::start(profile, account_id))
+            .allow_threads(|| OrderRuntimeHandle::start(profile.clone(), account_id))
             .map_err(|error| runtime_error(py, error))?;
-        Ok(Self {
-            runtime: Mutex::new(runtime),
-        })
+        Ok(Self { runtime, profile })
     }
 
     #[getter]
     fn is_connected(&self) -> PyResult<bool> {
-        Ok(self.lock_runtime()?.is_connected())
+        Ok(self.runtime.is_connected())
     }
 
     /// Successful (re)connect count. A strictly higher value than a previously
     /// observed one means the order session reconnected in between, which the
     /// engine uses to trigger owned-order reconciliation.
     fn connection_generation(&self) -> PyResult<u64> {
-        Ok(self.lock_runtime()?.connection_generation())
+        Ok(self.runtime.connection_generation())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -183,14 +190,9 @@ impl PyOrderClient {
             order_type: parse_order_type(order_type)?,
         };
         let runtime = &self.runtime;
-        py.allow_threads(|| {
-            runtime
-                .lock()
-                .map_err(|_| anyhow::anyhow!("Rithmic order runtime lock is unavailable"))?
-                .submit(order)
-        })
-        .map(PyOrderAck::from)
-        .map_err(|error| runtime_error(py, error))
+        py.allow_threads(|| runtime.submit(order))
+            .map(PyOrderAck::from)
+            .map_err(|error| runtime_error(py, error))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -232,14 +234,9 @@ impl PyOrderClient {
             target_ticks,
         };
         let runtime = &self.runtime;
-        py.allow_threads(|| {
-            runtime
-                .lock()
-                .map_err(|_| anyhow::anyhow!("Rithmic order runtime lock is unavailable"))?
-                .submit_bracket(order)
-        })
-        .map(PyOrderAck::from)
-        .map_err(|error| runtime_error(py, error))
+        py.allow_threads(|| runtime.submit_bracket(order))
+            .map(PyOrderAck::from)
+            .map_err(|error| runtime_error(py, error))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -268,26 +265,16 @@ impl PyOrderClient {
             price: decimal(price, "price")?,
         };
         let runtime = &self.runtime;
-        py.allow_threads(|| {
-            runtime
-                .lock()
-                .map_err(|_| anyhow::anyhow!("Rithmic order runtime lock is unavailable"))?
-                .modify(modification)
-        })
-        .map(|()| true)
-        .map_err(|error| runtime_error(py, error))
+        py.allow_threads(|| runtime.modify(modification))
+            .map(|()| true)
+            .map_err(|error| runtime_error(py, error))
     }
 
     fn cancel(&self, py: Python<'_>, basket_id: String) -> PyResult<bool> {
         let runtime = &self.runtime;
-        py.allow_threads(|| {
-            runtime
-                .lock()
-                .map_err(|_| anyhow::anyhow!("Rithmic order runtime lock is unavailable"))?
-                .cancel(basket_id)
-        })
-        .map(|()| true)
-        .map_err(|error| runtime_error(py, error))
+        py.allow_threads(|| runtime.cancel(basket_id))
+            .map(|()| true)
+            .map_err(|error| runtime_error(py, error))
     }
 
     #[pyo3(signature = (exchange, symbol, window_name=None))]
@@ -304,14 +291,9 @@ impl PyOrderClient {
             window_name,
         };
         let runtime = &self.runtime;
-        py.allow_threads(|| {
-            runtime
-                .lock()
-                .map_err(|_| anyhow::anyhow!("Rithmic order runtime lock is unavailable"))?
-                .exit_position(position)
-        })
-        .map(|()| true)
-        .map_err(|error| runtime_error(py, error))
+        py.allow_threads(|| runtime.exit_position(position))
+            .map(|()| true)
+            .map_err(|error| runtime_error(py, error))
     }
 
     fn lookup(
@@ -322,34 +304,81 @@ impl PyOrderClient {
         symbol: String,
     ) -> PyResult<Option<PyLedgerOrder>> {
         let runtime = &self.runtime;
-        py.allow_threads(|| {
-            runtime
-                .lock()
-                .map_err(|_| anyhow::anyhow!("Rithmic order runtime lock is unavailable"))?
-                .lookup(client_order_id, exchange, symbol)
-        })
-        .map(|attempts| highest_attempt(attempts).map(PyLedgerOrder::from))
-        .map_err(|error| runtime_error(py, error))
+        py.allow_threads(|| runtime.lookup(client_order_id, exchange, symbol))
+            .map(|attempts| highest_attempt(attempts).map(PyLedgerOrder::from))
+            .map_err(|error| runtime_error(py, error))
+    }
+
+    fn lookup_attempts(
+        &self,
+        py: Python<'_>,
+        client_order_id: String,
+        exchange: String,
+        symbol: String,
+    ) -> PyResult<Vec<PyLedgerOrder>> {
+        let runtime = &self.runtime;
+        py.allow_threads(|| runtime.lookup(client_order_id, exchange, symbol))
+            .map(|attempts| attempts.into_iter().map(PyLedgerOrder::from).collect())
+            .map_err(|error| runtime_error(py, error))
+    }
+
+    #[pyo3(signature = (account_id=None, *, fill_window=None, time_limit=None))]
+    fn snapshot(
+        &self,
+        py: Python<'_>,
+        account_id: Option<String>,
+        fill_window: Option<(i32, i32)>,
+        time_limit: Option<f64>,
+    ) -> PyResult<PyLedgerSnapshot> {
+        let fills = fill_window.map(|(start_index, finish_index)| FillWindow {
+            start_index,
+            finish_index,
+        });
+        let limit = time_limit.map(seconds).transpose()?;
+        let runtime = &self.runtime;
+        py.allow_threads(|| runtime.ledger_snapshot(account_id, fills, limit))
+            .map(|(stage, sequence)| PyLedgerSnapshot::from_order_line(stage, sequence))
+            .map_err(|error| rithmic_ledger::runtime_error(py, error))
+    }
+
+    fn start_pnl(
+        &self,
+        py: Python<'_>,
+        snapshot: PyRef<'_, PyLedgerSnapshot>,
+    ) -> PyResult<PyPnlClient> {
+        self.start_pnl_with(py, &snapshot, PnlRuntimeHandle::start)
     }
 
     fn poll_event(&self, py: Python<'_>) -> PyResult<Option<PyOrderEvent>> {
-        self.lock_runtime()?
+        self.runtime
             .try_next_event()
             .map(|event| event.map(PyOrderEvent::from))
             .map_err(|error| poll_error(py, error))
     }
 }
 
+fn highest_attempt<T>(ascending: Vec<T>) -> Option<T> {
+    ascending.into_iter().last()
+}
+
 impl PyOrderClient {
-    fn lock_runtime(&self) -> PyResult<std::sync::MutexGuard<'_, OrderRuntimeHandle>> {
-        self.runtime
-            .lock()
-            .map_err(|_| PyRuntimeError::new_err("Rithmic order runtime lock is unavailable"))
+    fn start_pnl_with(
+        &self,
+        py: Python<'_>,
+        snapshot: &PyLedgerSnapshot,
+        start: impl FnOnce(String, AccountIdentity) -> anyhow::Result<PnlRuntimeHandle> + Send,
+    ) -> PyResult<PyPnlClient> {
+        let profile = self.profile.clone();
+        let account = snapshot.account.clone();
+        py.allow_threads(|| start(profile, account))
+            .map(PyPnlClient::new)
+            .map_err(|error| runtime_error(py, error))
     }
 }
 
-fn highest_attempt<T>(ascending: Vec<T>) -> Option<T> {
-    ascending.into_iter().last()
+pub(super) fn seconds(limit: f64) -> PyResult<Duration> {
+    Duration::try_from_secs_f64(limit.max(0.0))
+        .map_err(|_| PyValueError::new_err("invalid Rithmic time limit"))
 }
 
 fn decimal(value: &str, field: &str) -> PyResult<Decimal> {
@@ -448,6 +477,7 @@ fn runtime_error(py: Python<'_>, error: anyhow::Error) -> PyErr {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rithmic_ledger::{ledger::Account, order_runtime::ScriptedSnapshot};
 
     #[test]
     fn lookup_hands_python_the_highest_attempt() {
@@ -579,10 +609,8 @@ def run(expected_field):
 
     #[test]
     fn sparse_order_event_binding_preserves_quantity_presence_and_native_context() {
-        use crate::rithmic_ledger::ledger::AccountIdentity;
-
         let event = OrderEvent {
-            sequence: 0,
+            sequence: 9,
             account: AccountIdentity {
                 fcm_id: "FCM".to_string(),
                 ib_id: "IB".to_string(),
@@ -615,6 +643,14 @@ def run(expected_field):
         };
         Python::with_gil(|py| {
             let projected = Py::new(py, PyOrderEvent::from(event)).unwrap();
+            assert_eq!(
+                projected
+                    .getattr(py, "sequence")
+                    .unwrap()
+                    .extract::<u64>(py)
+                    .unwrap(),
+                9
+            );
             assert_eq!(
                 projected
                     .getattr(py, "status")
@@ -664,7 +700,6 @@ def run(expected_field):
     fn sparse_official_payload_reaches_durable_python_fill_pipeline() {
         let _project_import_guard = crate::binding::embedded_python_project_import_lock();
         use crate::rithmic_ledger::{
-            ledger::AccountIdentity,
             order_event::decode_order_event,
             protocol::{exchange_order_notification::TransactionType, ExchangeOrderNotification},
         };
@@ -779,6 +814,257 @@ def run(expected_field):
                 signature.str().unwrap().to_str().unwrap(),
                 "(self, /, exchange, symbol, window_name=None)"
             );
+        });
+    }
+
+    fn client(handle: OrderRuntimeHandle) -> Py<PyOrderClient> {
+        Python::with_gil(|py| {
+            let client = PyOrderClient {
+                runtime: handle,
+                profile: "test".to_string(),
+            };
+            Py::new(py, client).unwrap()
+        })
+    }
+
+    #[test]
+    fn a_close_is_written_while_a_snapshot_waits() {
+        let (handle, mut next) = OrderRuntimeHandle::scripted(Duration::from_secs(10));
+        let client = client(handle);
+        let (reader, closer) = Python::with_gil(|py| (client.clone_ref(py), client.clone_ref(py)));
+        let snapshot = std::thread::spawn(move || {
+            Python::with_gil(|py| {
+                let client = reader.borrow(py);
+                client.snapshot(py, None, None, None).map(|_| ())
+            })
+        });
+        let asked_snapshot = next(vec![]);
+        let cancel = std::thread::spawn(move || {
+            Python::with_gil(|py| closer.borrow(py).cancel(py, "basket".to_string()))
+        });
+        let (written, seen) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = written.send(next(vec![]));
+        });
+        let asked_cancel = seen.recv_timeout(Duration::from_secs(3));
+        drop(asked_snapshot);
+        assert!(asked_cancel.is_ok(), "the close waited for the snapshot");
+        drop(asked_cancel);
+        assert!(snapshot.join().unwrap().is_err());
+        assert!(cancel.join().unwrap().is_err());
+    }
+
+    fn identity() -> AccountIdentity {
+        AccountIdentity {
+            fcm_id: "FCM".into(),
+            ib_id: "IB".into(),
+            account_id: "ACCOUNT".into(),
+        }
+    }
+
+    fn attempt(basket: &str) -> crate::rithmic_ledger::ledger::OrderSnapshot {
+        crate::rithmic_ledger::ledger::OrderSnapshot {
+            account: identity(),
+            client_order_id: None,
+            window_name: None,
+            originator_window_name: None,
+            exchange_order_id: None,
+            basket_id: basket.into(),
+            original_basket_id: None,
+            linked_basket_ids: None,
+            exchange: "CME".into(),
+            symbol: "MNQZ6".into(),
+            status: "open".into(),
+            notification_type: None,
+            completion_reason: None,
+            report_text: None,
+            transaction_type: TransactionType::Buy,
+            quantity: Decimal::ONE,
+            price: None,
+            trigger_price: None,
+            price_type: None,
+            bracket_type: None,
+            filled_quantity: None,
+            unfilled_quantity: None,
+            average_fill_price: None,
+            timestamp_ms: None,
+        }
+    }
+
+    fn gil_is_free() -> bool {
+        let (held, free) = std::sync::mpsc::channel();
+        std::thread::spawn(move || Python::with_gil(|_| held.send(())));
+        free.recv_timeout(Duration::from_secs(2)).is_ok()
+    }
+
+    #[test]
+    fn snapshot_hands_the_fill_window_to_the_line() {
+        let (handle, mut next) = OrderRuntimeHandle::scripted(Duration::from_secs(10));
+        let client = client(handle);
+        let snapshot = std::thread::spawn(move || {
+            Python::with_gil(|py| {
+                let client = client.borrow(py);
+                client.snapshot(py, None, Some((5, 9)), None).map(|_| ())
+            })
+        });
+        let asked = next(vec![]);
+        let window = asked
+            .downcast_ref::<ScriptedSnapshot>()
+            .map(|asked| asked.fill_window);
+        drop(asked);
+        assert!(snapshot.join().unwrap().is_err());
+        assert_eq!(window, Some(Some((5, 9))));
+    }
+
+    #[test]
+    fn snapshot_ends_at_the_callers_limit() {
+        let (handle, mut next) = OrderRuntimeHandle::scripted(Duration::from_secs(10));
+        let client = client(handle);
+        let (done, answered) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            Python::with_gil(|py| {
+                let client = client.borrow(py);
+                let error = client.snapshot(py, None, None, Some(0.1)).err();
+                let _ = done.send(error);
+            })
+        });
+        let asked = next(vec![]);
+        let answer = answered.recv_timeout(Duration::from_secs(3));
+        drop(asked);
+        assert!(answer.expect("the caller's limit was ignored").is_some());
+    }
+
+    #[test]
+    fn cancel_and_lookups_leave_the_gil_free() {
+        let (handle, mut next) = OrderRuntimeHandle::scripted(Duration::from_secs(10));
+        let client = client(handle);
+        type Call = fn(&PyOrderClient, Python<'_>) -> bool;
+        let calls: [Call; 3] = [
+            |client, py| client.cancel(py, "basket".into()).is_err(),
+            |client, py| {
+                client
+                    .lookup(py, "id".into(), "CME".into(), "MNQZ6".into())
+                    .is_err()
+            },
+            |client, py| {
+                client
+                    .lookup_attempts(py, "id".into(), "CME".into(), "MNQZ6".into())
+                    .is_err()
+            },
+        ];
+        for call in calls {
+            let caller = Python::with_gil(|py| client.clone_ref(py));
+            let waiting =
+                std::thread::spawn(move || Python::with_gil(|py| call(&caller.borrow(py), py)));
+            let (seen, command) = std::sync::mpsc::channel();
+            let actor = std::thread::spawn(move || {
+                let asked = next(vec![]);
+                let _ = seen.send(());
+                (next, asked)
+            });
+            command.recv_timeout(Duration::from_secs(2)).unwrap();
+            let (returned, asked) = actor.join().unwrap();
+            next = returned;
+            let free = gil_is_free();
+            drop(asked);
+            assert!(free, "the call holds the GIL");
+            waiting.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn start_pnl_uses_the_clients_profile_and_the_snapshots_account() {
+        let (handle, _next) = OrderRuntimeHandle::scripted(Duration::from_secs(1));
+        let client = client(handle);
+        let stage = (
+            Account {
+                identity: identity(),
+                name: None,
+                currency: None,
+            },
+            vec![],
+            vec![],
+            vec![],
+        );
+        let snapshot = PyLedgerSnapshot::from_order_line(stage, 1);
+        let (started, asked) = std::sync::mpsc::channel();
+        Python::with_gil(|py| {
+            let result =
+                client
+                    .borrow(py)
+                    .start_pnl_with(py, &snapshot, move |profile, account| {
+                        started.send((profile, account)).unwrap();
+                        Err(anyhow::anyhow!("not started"))
+                    });
+            assert!(result.is_err());
+        });
+        assert_eq!(asked.recv().unwrap(), ("test".to_string(), identity()));
+    }
+
+    #[test]
+    fn lookup_attempts_keeps_every_attempt_and_lookup_the_highest() {
+        let (handle, mut next) = OrderRuntimeHandle::scripted(Duration::from_secs(5));
+        let client = client(handle);
+        let rows = move || vec![attempt("first"), attempt("second")];
+        let actor = std::thread::spawn(move || {
+            next(rows());
+            next(rows());
+        });
+        Python::with_gil(|py| {
+            let client = client.borrow(py);
+            let ask = ("id".to_string(), "CME".to_string(), "MNQZ6".to_string());
+            let all = client
+                .lookup_attempts(py, ask.0.clone(), ask.1.clone(), ask.2.clone())
+                .unwrap();
+            let baskets: Vec<_> = all.iter().map(|row| row.basket_id.as_str()).collect();
+            assert_eq!(baskets, ["first", "second"]);
+            let highest = client.lookup(py, ask.0, ask.1, ask.2).unwrap().unwrap();
+            assert_eq!(highest.basket_id, "second");
+        });
+        actor.join().unwrap();
+    }
+
+    #[test]
+    fn an_order_line_snapshot_has_a_sequence_and_no_positions_or_history() {
+        use crate::rithmic_ledger::ledger::FillSnapshot;
+
+        let account = Account {
+            identity: identity(),
+            name: None,
+            currency: Some("USD".into()),
+        };
+        Python::with_gil(|py| {
+            let fill = FillSnapshot {
+                account: identity(),
+                basket_id: "basket-1".into(),
+                exchange_order_id: None,
+                fill_id: "fill-1".into(),
+                exchange: "CME".into(),
+                symbol: "MNQZ6".into(),
+                transaction_type: "BUY".into(),
+                fill_quantity: Decimal::ONE,
+                fill_price: Decimal::new(2000025, 2),
+                cumulative_filled_quantity: None,
+                cumulative_average_price: None,
+                timestamp_ms: None,
+            };
+            let stage = (account, vec![attempt("basket-1")], vec![], vec![fill]);
+            let snapshot = Py::new(py, PyLedgerSnapshot::from_order_line(stage, 11)).unwrap();
+            let snapshot = snapshot.bind(py);
+            let sequence = snapshot.getattr("sequence").unwrap();
+            assert_eq!(sequence.extract::<u64>().unwrap(), 11);
+            assert!(snapshot.getattr("positions").is_err());
+            assert!(snapshot.getattr("order_history").is_err());
+            let text = |rows: &str, field: &str| {
+                let rows = snapshot.getattr(rows).unwrap();
+                assert_eq!(rows.len().unwrap(), 1);
+                let row = rows.get_item(0).unwrap();
+                row.getattr(field).unwrap().extract::<String>().unwrap()
+            };
+            assert_eq!(text("orders", "basket_id"), "basket-1");
+            assert_eq!(text("orders", "quantity"), "1");
+            assert_eq!(text("fills", "fill_id"), "fill-1");
+            assert_eq!(text("fills", "fill_price"), "20000.25");
         });
     }
 

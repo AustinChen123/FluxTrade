@@ -9,6 +9,8 @@ pub mod rithmic_ledger;
 pub mod rithmic_market;
 #[cfg(feature = "rithmic")]
 pub mod rithmic_order;
+#[cfg(feature = "rithmic")]
+pub mod rithmic_pnl;
 pub mod scaled;
 pub(crate) mod spot_ledger;
 pub mod volume_profile;

@@ -48,6 +48,8 @@ fn fluxtrade_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m.add_class::<binding::rithmic_order::PyOrderAck>()?;
         m.add_class::<binding::rithmic_order::PyOrderEvent>()?;
         m.add_class::<binding::rithmic_order::PyOrderClient>()?;
+        m.add_class::<binding::rithmic_pnl::PyPnlClient>()?;
+        m.add_class::<binding::rithmic_pnl::PyPnlPositions>()?;
         m.add_function(wrap_pyfunction!(
             binding::rithmic_order::rithmic_order_capabilities,
             m
@@ -114,6 +116,8 @@ mod tests {
                 "RithmicOrderAck",
                 "RithmicOrderEvent",
                 "RithmicOrderClient",
+                "RithmicPnlClient",
+                "RithmicPnlPositions",
                 "rithmic_order_capabilities",
             ] {
                 assert!(

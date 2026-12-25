@@ -340,14 +340,11 @@ pub(crate) async fn order_snapshot(
     account_id: Option<&str>,
     recovery: Option<RecoveryQuery<'_>>,
 ) -> Result<OrderStage> {
-    let history = recovery
-        .as_ref()
-        .filter(|recovery| !recovery.basket_ids.is_empty());
-    let account_id = validate_request(account_id, history)?;
+    let account_id = validate_request(account_id, recovery.as_ref())?;
     order_stage(line, account_id, recovery).await
 }
 
-async fn order_stage(
+pub(crate) async fn order_stage(
     order_connection: &mut impl OrderLine,
     account_id: Option<&str>,
     recovery: Option<RecoveryQuery<'_>>,
@@ -1254,6 +1251,26 @@ pnl_snapshot|pnl_snapshot_failed|PNL snapshot failed";
 
     #[test]
     fn order_snapshot_authority_requires_a_quiet_collection_window() {
+        struct Untouched;
+        impl OrderLine for Untouched {
+            async fn stage_send(&mut self, _: Vec<u8>) -> Result<()> {
+                panic!("refused before any write")
+            }
+            async fn stage_next(&mut self, _: StageRead) -> Result<Vec<u8>> {
+                panic!("refused before any read")
+            }
+        }
+        let empty = RecoveryQuery {
+            basket_ids: &[],
+            fill_start_index: 1,
+            fill_finish_index: 2,
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let refused = runtime.block_on(order_snapshot(&mut Untouched, None, Some(empty)));
+        assert!(refused.is_err());
+
         for (interleaved, expected) in [(false, true), (true, false)] {
             assert_eq!(
                 order_snapshot_attempt_is_authoritative(interleaved),

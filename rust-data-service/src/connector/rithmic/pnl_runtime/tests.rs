@@ -154,7 +154,7 @@ async fn blocking<T: Send + 'static>(call: impl FnOnce() -> T + Send + 'static) 
 
 fn ask(handle: &Arc<PnlRuntimeHandle>) -> tokio::task::JoinHandle<Result<PnlPositions>> {
     let handle = Arc::clone(handle);
-    tokio::task::spawn_blocking(move || handle.position())
+    tokio::task::spawn_blocking(move || handle.position(WAIT))
 }
 
 async fn connected(fixture: &Fixture, answer_timeout: Duration) -> (Arc<PnlRuntimeHandle>, Socket) {
@@ -180,12 +180,21 @@ async fn send<M: prost::Message>(socket: &mut Socket, message: M) {
         .unwrap();
 }
 
-async fn finish(socket: &mut Socket, rp_code: &str) {
+async fn asked(socket: &mut Socket) -> String {
+    let Message::Binary(payload) = next_message(socket).await else {
+        panic!("expected a position request");
+    };
+    let request: protocol::RequestPnLPositionSnapshot = codec::decode(&payload).unwrap();
+    assert_eq!(request.template_id, 402);
+    request.user_msg[0].clone()
+}
+
+async fn finish(socket: &mut Socket, key: &str, rp_code: &str) {
     send(
         socket,
         protocol::ResponsePnLPositionSnapshot {
             template_id: 403,
-            user_msg: vec![PNL_SNAPSHOT_KEY.into()],
+            user_msg: vec![key.into()],
             rp_code: vec![rp_code.into()],
             ..Default::default()
         },
@@ -193,12 +202,16 @@ async fn finish(socket: &mut Socket, rp_code: &str) {
     .await;
 }
 
-async fn answer(socket: &mut Socket, net_quantity: i32) {
+async fn answer(socket: &mut Socket, key: &str, net_quantity: i32) {
     row(socket, "MNQZ6", net_quantity).await;
-    finish(socket, "0").await;
+    finish(socket, key, "0").await;
 }
 
 async fn row(socket: &mut Socket, symbol: &str, net_quantity: i32) {
+    row_on(socket, "CME", symbol, net_quantity).await;
+}
+
+async fn row_on(socket: &mut Socket, exchange: &str, symbol: &str, net_quantity: i32) {
     send(
         socket,
         protocol::InstrumentPnLPositionUpdate {
@@ -207,7 +220,7 @@ async fn row(socket: &mut Socket, symbol: &str, net_quantity: i32) {
             fcm_id: Some("FCM".into()),
             ib_id: Some("IB".into()),
             account_id: Some("ACCOUNT".into()),
-            exchange: Some("CME".into()),
+            exchange: Some(exchange.into()),
             symbol: Some(symbol.into()),
             net_quantity: Some(net_quantity),
             ..Default::default()
@@ -268,8 +281,8 @@ fn net(result: Result<PnlPositions>) -> i32 {
 
 async fn serve_one(handle: &Arc<PnlRuntimeHandle>, socket: &mut Socket, quantity: i32) {
     let question = ask(handle);
-    assert_template(next_message(socket).await, 402);
-    answer(socket, quantity).await;
+    let key = asked(socket).await;
+    answer(socket, &key, quantity).await;
     assert_eq!(net(question.await.unwrap()), quantity);
 }
 
@@ -299,7 +312,7 @@ async fn questions_at_once_each_get_their_own_answer() {
     let (handle, mut socket) = connected(&fixture, WAIT).await;
 
     let first = ask(&handle);
-    assert_template(next_message(&mut socket).await, 402);
+    let key = asked(&mut socket).await;
     let second = ask(&handle);
     tokio::time::sleep(Duration::from_millis(200)).await;
     let third = ask(&handle);
@@ -307,11 +320,11 @@ async fn questions_at_once_each_get_their_own_answer() {
         .await
         .is_err());
 
-    answer(&mut socket, 1).await;
-    assert_template(next_message(&mut socket).await, 402);
-    answer(&mut socket, 2).await;
-    assert_template(next_message(&mut socket).await, 402);
-    answer(&mut socket, 3).await;
+    answer(&mut socket, &key, 1).await;
+    let key = asked(&mut socket).await;
+    answer(&mut socket, &key, 2).await;
+    let key = asked(&mut socket).await;
+    answer(&mut socket, &key, 3).await;
 
     assert_eq!(net(first.await.unwrap()), 1);
     assert_eq!(net(second.await.unwrap()), 2);
@@ -325,7 +338,7 @@ async fn line_dropped_before_the_answer_fails_open_questions_and_the_new_line_wo
     let (handle, mut socket) = connected(&fixture, WAIT).await;
 
     let first = ask(&handle);
-    assert_template(next_message(&mut socket).await, 402);
+    asked(&mut socket).await;
     let second = ask(&handle);
     tokio::time::sleep(Duration::from_millis(200)).await;
     drop(socket);
@@ -334,7 +347,8 @@ async fn line_dropped_before_the_answer_fails_open_questions_and_the_new_line_wo
         assert!(error.contains("ask again"), "{error}");
     }
     let error = ask(&handle).await.unwrap().unwrap_err().to_string();
-    assert!(error.contains("disconnected"), "{error}");
+    assert!(error.contains("reconnecting"), "{error}");
+    assert!(handle.stopped_reason().is_none());
 
     let mut socket = fixture.line().await;
     let waiter = Arc::clone(&handle);
@@ -349,7 +363,7 @@ async fn silent_question_fails_and_the_next_line_works() {
     let (handle, mut socket) = connected(&fixture, Duration::from_secs(1)).await;
 
     let foreign = ask(&handle);
-    assert_template(next_message(&mut socket).await, 402);
+    asked(&mut socket).await;
     send(
         &mut socket,
         protocol::ResponsePnLPositionSnapshot {
@@ -367,7 +381,7 @@ async fn silent_question_fails_and_the_next_line_works() {
     let waiter = Arc::clone(&handle);
     blocking(move || until_connected(&waiter)).await;
     let silent = ask(&handle);
-    assert_template(next_message(&mut socket).await, 402);
+    asked(&mut socket).await;
     assert!(silent.await.unwrap().is_err());
     confirm_logout(&mut socket).await;
 
@@ -385,17 +399,17 @@ async fn refused_answers_fail_their_question_only_and_keep_the_line() {
 
     for _ in 0..8 {
         let refused = ask(&handle);
-        assert_template(next_message(&mut socket).await, 402);
+        let key = asked(&mut socket).await;
         row(&mut socket, "MESZ6", 9).await;
         summary(&mut socket, "111").await;
-        finish(&mut socket, "13").await;
+        finish(&mut socket, &key, "13").await;
         let error = refused.await.unwrap().unwrap_err().to_string();
         assert!(error.contains("code 13"), "{error}");
     }
     let question = ask(&handle);
-    assert_template(next_message(&mut socket).await, 402);
+    let key = asked(&mut socket).await;
     row(&mut socket, "MESZ6", 2).await;
-    finish(&mut socket, "0").await;
+    finish(&mut socket, &key, "0").await;
     let answer = question.await.unwrap().unwrap();
     assert_eq!(answer.positions.len(), 1);
     assert_eq!(answer.positions[0].net_quantity, 2);
@@ -410,9 +424,9 @@ async fn answer_carries_the_account_summary_of_its_own_request() {
     let (handle, mut socket) = connected(&fixture, WAIT).await;
 
     let question = ask(&handle);
-    assert_template(next_message(&mut socket).await, 402);
+    let key = asked(&mut socket).await;
     summary(&mut socket, "50000.25").await;
-    answer(&mut socket, 1).await;
+    answer(&mut socket, &key, 1).await;
     let summary = question.await.unwrap().unwrap().account_summary.unwrap();
     assert_eq!(summary.account, identity());
     assert_eq!(
@@ -590,11 +604,23 @@ async fn refused_login_latches_and_no_further_login_follows() {
 
     fixture.assert_no_connection(QUIET).await;
     assert!(handle.thread.as_ref().unwrap().is_finished());
-    assert!(handle.position().is_err());
-
+    let latch = fixture.dir.join("login-rejected.");
     let restarted = fixture.start(WAIT);
     fixture.assert_no_connection(QUIET).await;
     assert!(restarted.thread.as_ref().unwrap().is_finished());
+    for stopped in [&*handle, &restarted] {
+        let reason = stopped.stopped_reason().unwrap();
+        assert!(reason.contains(latch.to_str().unwrap()), "{reason}");
+        let error = stopped.position(WAIT).unwrap_err().to_string();
+        assert!(error.contains("stopped for good"), "{error}");
+        assert!(error.contains(latch.to_str().unwrap()), "{error}");
+        assert!(!error.contains("reconnecting"), "{error}");
+    }
+    let reason = handle.stopped_reason().unwrap();
+    assert!(
+        reason.contains("permission denied") || reason.contains("13"),
+        "{reason}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -648,7 +674,7 @@ async fn no_login_outside_cme_hours_and_the_line_closes_when_they_end() {
     let fixture = fixture().await;
     let handle = fixture.start_at(WAIT, closed_market);
     fixture.assert_no_connection(QUIET).await;
-    assert!(handle.position().is_err());
+    assert!(handle.position(WAIT).is_err());
     drop(handle);
 
     let closed = Arc::new(AtomicBool::new(false));
@@ -669,4 +695,75 @@ async fn no_login_outside_cme_hours_and_the_line_closes_when_they_end() {
     .await;
     push(&mut socket).await;
     assert_template(next_message(&mut socket).await, 12);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_second_answer_never_reaches_the_next_question() {
+    let _guard = crate::process_guard::flock();
+    for code in ["0", "13"] {
+        let fixture = fixture().await;
+        let (handle, mut socket) = connected(&fixture, WAIT).await;
+        let first = ask(&handle);
+        let first_key = asked(&mut socket).await;
+        let second = ask(&handle);
+        answer(&mut socket, &first_key, 1).await;
+        let second_key = asked(&mut socket).await;
+        assert_ne!(first_key, second_key);
+        finish(&mut socket, &first_key, code).await;
+        assert_eq!(net(first.await.unwrap()), 1);
+        let error = second.await.unwrap().unwrap_err().to_string();
+        assert!(error.contains("ask again"), "{error}");
+        confirm_logout(&mut socket).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_callers_limit_is_kept_and_the_line_stays() {
+    let _guard = crate::process_guard::flock();
+    let fixture = fixture().await;
+    let (handle, mut socket) = connected(&fixture, Duration::from_secs(30)).await;
+    let asker = Arc::clone(&handle);
+    let started = std::time::Instant::now();
+    let error = blocking(move || asker.position(Duration::from_millis(200)))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(started.elapsed() < Duration::from_secs(3));
+    assert!(error.contains("got no answer"), "{error}");
+    let late_key = asked(&mut socket).await;
+    answer(&mut socket, &late_key, 1).await;
+    serve_one(&handle, &mut socket, 2).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_same_symbol_on_two_exchanges_is_not_mixed() {
+    let _guard = crate::process_guard::flock();
+    let fixture = fixture().await;
+    let (handle, mut socket) = connected(&fixture, WAIT).await;
+    let question = ask(&handle);
+    let key = asked(&mut socket).await;
+    row_on(&mut socket, "CME", "MNQZ6", 2).await;
+    row_on(&mut socket, "CBOT", "MNQZ6", -1).await;
+    finish(&mut socket, &key, "0").await;
+    let positions = question.await.unwrap().unwrap().positions;
+    let rows: Vec<_> = positions
+        .iter()
+        .map(|row| (row.exchange.as_str(), row.symbol.as_str(), row.net_quantity))
+        .collect();
+    assert_eq!(rows, [("CME", "MNQZ6", 2), ("CBOT", "MNQZ6", -1)]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stop_logs_out_and_reads_as_stopped() {
+    let _guard = crate::process_guard::flock();
+    let fixture = fixture().await;
+    let (handle, mut socket) = connected(&fixture, WAIT).await;
+    let stopper = Arc::clone(&handle);
+    let stopped = tokio::task::spawn_blocking(move || stopper.stop());
+    confirm_logout(&mut socket).await;
+    stopped.await.unwrap();
+    let error = handle.position(WAIT).unwrap_err().to_string();
+    assert!(error.contains("stopped by the caller"), "{error}");
+    assert!(!error.contains("for good"), "{error}");
+    assert!(handle.stopped_reason().is_none());
 }

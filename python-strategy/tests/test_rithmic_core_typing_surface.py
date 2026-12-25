@@ -39,10 +39,16 @@ def test_feature_typing_surface_is_separate_and_exact() -> None:
     classes = {node.name: node for node in tree.body if isinstance(node, ast.ClassDef)}
 
     assert set(classes) == {
+        "RithmicLedgerAccountSummary",
+        "RithmicLedgerFill",
         "RithmicLedgerOrder",
+        "RithmicLedgerPosition",
+        "RithmicLedgerSnapshot",
         "RithmicOrderAck",
         "RithmicOrderClient",
         "RithmicOrderEvent",
+        "RithmicPnlClient",
+        "RithmicPnlPositions",
     }
     assert all(
         tuple(base.id for base in node.bases if isinstance(base, ast.Name))
@@ -87,7 +93,16 @@ def test_feature_typing_surface_is_separate_and_exact() -> None:
         "cancel": ("self", "basket_id"),
         "exit_position": ("self", "exchange", "symbol", "window_name"),
         "lookup": ("self", "client_order_id", "exchange", "symbol"),
+        "lookup_attempts": ("self", "client_order_id", "exchange", "symbol"),
+        "snapshot": ("self", "account_id"),
+        "start_pnl": ("self", "snapshot"),
         "poll_event": ("self",),
+    }
+    assert _method_parameters(classes["RithmicPnlClient"]) == {
+        "is_connected": ("self",),
+        "stopped_reason": ("self",),
+        "position": ("self", "time_limit"),
+        "stop": ("self",),
     }
     assert "Rithmic" not in COMMON_STUB.read_text()
     for forbidden in (

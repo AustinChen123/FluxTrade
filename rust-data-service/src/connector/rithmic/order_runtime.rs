@@ -21,7 +21,7 @@ use std::{
     future::Future,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc as std_mpsc, Arc,
+        mpsc as std_mpsc, Arc, Mutex,
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -56,14 +56,15 @@ pub(crate) const UNDECODABLE_MESSAGE: &str = "Rithmic order message could not be
 
 pub(crate) struct OrderRuntimeHandle {
     commands: mpsc::Sender<Command>,
-    events: std_mpsc::Receiver<Result<OrderEvent>>,
+    events: Mutex<std_mpsc::Receiver<Result<OrderEvent>>>,
     connected: Arc<AtomicBool>,
     // Monotonic counter incremented on every successful (re)connect. Lets the
     // Python owned-order recovery detect a reconnect without missing a fast
     // disconnect/reconnect flap the way a momentary `connected` bool would.
     generation: Arc<AtomicU64>,
     thread: Option<JoinHandle<()>>,
-    done: std_mpsc::Receiver<()>,
+    done: Mutex<std_mpsc::Receiver<()>>,
+    command_timeout: Duration,
 }
 
 fn spawn_runtime_thread(
@@ -135,11 +136,12 @@ impl OrderRuntimeHandle {
         }
         Ok(Self {
             commands: command_tx,
-            events: event_rx,
+            events: Mutex::new(event_rx),
             connected,
             generation,
             thread: Some(thread),
-            done,
+            done: Mutex::new(done),
+            command_timeout: COMMAND_TIMEOUT,
         })
     }
 
@@ -210,24 +212,32 @@ impl OrderRuntimeHandle {
     }
 
     /// D11-D2b2: the ORDER half of a ledger snapshot over this runtime's own connection.
-    #[allow(dead_code)]
     pub(crate) fn ledger_snapshot(
         &self,
         account_id: Option<String>,
         fills: Option<FillWindow>,
+        limit: Option<Duration>,
     ) -> Result<(OrderStage, u64)> {
-        self.begin_request(|deadline, reply| Command::Snapshot {
+        let answer = self.begin_request(|deadline, reply| Command::Snapshot {
             account_id,
             fills,
             deadline,
             reply,
-        })?
-        .recv()
-        .context("Rithmic order runtime stopped")?
+        })?;
+        match limit {
+            None => answer.recv().context("Rithmic order runtime stopped")?,
+            Some(limit) => answer
+                .recv_timeout(limit)
+                .context("Rithmic ledger snapshot got no answer")?,
+        }
     }
 
     pub(crate) fn try_next_event(&self) -> Result<Option<OrderEvent>> {
-        match self.events.try_recv() {
+        let events = self
+            .events
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        match events.try_recv() {
             Ok(event) => event.map(Some),
             Err(std_mpsc::TryRecvError::Empty) => Ok(None),
             Err(std_mpsc::TryRecvError::Disconnected) => {
@@ -238,7 +248,7 @@ impl OrderRuntimeHandle {
 
     fn request<T>(&self, command: impl FnOnce(Instant, Reply<T>) -> Command) -> Result<T> {
         self.begin_request(command)?
-            .recv_timeout(COMMAND_TIMEOUT)
+            .recv_timeout(self.command_timeout)
             .context("Rithmic order command timed out")?
     }
 
@@ -247,7 +257,7 @@ impl OrderRuntimeHandle {
         command: impl FnOnce(Instant, Reply<T>) -> Command,
     ) -> Result<std_mpsc::Receiver<Result<T>>> {
         ensure!(self.is_connected(), "Rithmic order runtime is disconnected");
-        let deadline = Instant::now() + COMMAND_TIMEOUT;
+        let deadline = Instant::now() + self.command_timeout;
         let (reply_tx, reply_rx) = std_mpsc::sync_channel(1);
         self.commands
             .blocking_send(command(deadline, reply_tx))
@@ -256,12 +266,60 @@ impl OrderRuntimeHandle {
     }
 }
 
+#[cfg(test)]
+pub(crate) type ScriptedCommands =
+    Box<dyn FnMut(Vec<OrderSnapshot>) -> Box<dyn std::any::Any + Send> + Send>;
+
+#[cfg(test)]
+pub(crate) struct ScriptedSnapshot {
+    pub(crate) fill_window: Option<(i32, i32)>,
+    _command: Command,
+}
+
+#[cfg(test)]
+impl OrderRuntimeHandle {
+    pub(crate) fn scripted(command_timeout: Duration) -> (Self, ScriptedCommands) {
+        let (commands, mut receiver) = mpsc::channel(8);
+        let handle = Self {
+            commands,
+            events: Mutex::new(std_mpsc::channel().1),
+            connected: Arc::new(AtomicBool::new(true)),
+            generation: Arc::default(),
+            thread: None,
+            done: Mutex::new(std_mpsc::channel().1),
+            command_timeout,
+        };
+        let next = move |attempts| match receiver.blocking_recv() {
+            Some(Command::Lookup { reply, .. }) => {
+                let _ = reply.send(Ok(attempts));
+                Box::new(()) as Box<dyn std::any::Any + Send>
+            }
+            Some(command) => match &command {
+                Command::Snapshot { fills, .. } => Box::new(ScriptedSnapshot {
+                    fill_window: fills
+                        .as_ref()
+                        .map(|fills| (fills.start_index, fills.finish_index)),
+                    _command: command,
+                })
+                    as Box<dyn std::any::Any + Send>,
+                _ => Box::new(command),
+            },
+            None => Box::new(()),
+        };
+        (handle, Box::new(next))
+    }
+}
+
 impl Drop for OrderRuntimeHandle {
     fn drop(&mut self) {
         // Never block or panic while requesting shutdown from Drop.
         let _ = self.commands.try_send(Command::Shutdown);
         if let Some(thread) = self.thread.take() {
-            match self.done.recv_timeout(DROP_JOIN_BOUND) {
+            let done = self
+                .done
+                .get_mut()
+                .unwrap_or_else(|error| error.into_inner());
+            match done.recv_timeout(DROP_JOIN_BOUND) {
                 Err(std_mpsc::RecvTimeoutError::Timeout) => warn!(
                     bound = ?DROP_JOIN_BOUND,
                     "Rithmic order runtime did not stop within the bound; detaching its thread (its session counts as residual if the process exits first)"
@@ -568,7 +626,7 @@ where
                         lists.handle(payload, account, &mut in_flight, policy.event_sequence, events)
                     }
                     Err(error) if transport::is_undecodable_message(&error) => {
-                        lists.unreadable(Vec::new());
+                        lists.unreadable(Vec::new(), in_flight.stage.as_ref());
                         Err(error)
                     }
                     Err(error) => {
@@ -844,7 +902,14 @@ mod list_queue {
             Ok(lists_orders)
         }
 
-        pub(super) fn unreadable(&mut self, payload: Vec<u8>) {
+        pub(super) fn unreadable(&mut self, payload: Vec<u8>, stage: Option<&Stage>) {
+            let asks_beside_the_list = self
+                .open
+                .iter()
+                .any(|question| question.asker == Asker::Stage && !question.lists_orders);
+            if let Some(stage) = stage.filter(|_| asks_beside_the_list) {
+                let _ = stage.replies.send(payload.clone());
+            }
             if self.open.iter().any(|question| question.lists_orders) {
                 self.rows.push(((0, None), payload));
             }
@@ -878,7 +943,7 @@ mod list_queue {
             let reply: Envelope = match codec::decode(&payload) {
                 Ok(reply) => reply,
                 Err(error) => {
-                    self.unreadable(payload);
+                    self.unreadable(payload, in_flight.stage.as_ref());
                     return Err(error);
                 }
             };
@@ -1027,7 +1092,9 @@ mod list_queue {
                     fill_start_index: fills.start_index,
                     fill_finish_index: fills.finish_index,
                 });
-                ledger_runtime::order_snapshot(&mut line, account_id.as_deref(), recovery).await
+                let account_id = ledger_runtime::normalize_account_id(account_id.as_deref())
+                    .context(ledger_runtime::LedgerSnapshotFailure::REQUEST_VALIDATION)?;
+                ledger_runtime::order_stage(&mut line, account_id, recovery).await
             });
             Self {
                 future,
@@ -1136,15 +1203,54 @@ mod tests {
     }
 
     #[test]
+    fn a_snapshot_caller_waits_past_the_command_time_unless_it_gives_a_limit() {
+        let (commands, mut received) = mpsc::channel(2);
+        let handle = OrderRuntimeHandle {
+            commands,
+            events: Mutex::new(std_mpsc::channel().1),
+            connected: Arc::new(AtomicBool::new(true)),
+            generation: Arc::default(),
+            thread: None,
+            done: Mutex::new(std_mpsc::channel().1),
+            command_timeout: Duration::from_millis(100),
+        };
+        let actor = thread::spawn(move || {
+            let Some(Command::Snapshot { reply, .. }) = received.blocking_recv() else {
+                panic!("expected a snapshot");
+            };
+            thread::sleep(Duration::from_millis(400));
+            let account = super::super::ledger::Account {
+                identity: AccountIdentity {
+                    fcm_id: "FCM".into(),
+                    ib_id: "IB".into(),
+                    account_id: "ACCOUNT".into(),
+                },
+                name: None,
+                currency: None,
+            };
+            let _ = reply.send(Ok(((account, vec![], vec![], vec![]), 7)));
+            received.blocking_recv()
+        });
+        assert_eq!(handle.ledger_snapshot(None, None, None).unwrap().1, 7);
+        let started = Instant::now();
+        let limit = Some(Duration::from_millis(100));
+        let error = handle.ledger_snapshot(None, None, limit).err().unwrap();
+        assert!(error.to_string().contains("got no answer"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        drop(actor.join().unwrap());
+    }
+
+    #[test]
     fn polling_the_undecodable_report_leaves_the_generation() {
         let (events, received) = std_mpsc::channel();
         let handle = OrderRuntimeHandle {
             commands: mpsc::channel(1).0,
-            events: received,
+            events: Mutex::new(received),
             connected: Arc::new(AtomicBool::new(true)),
             generation: Arc::new(AtomicU64::new(1)),
             thread: None,
-            done: std_mpsc::channel().1,
+            done: Mutex::new(std_mpsc::channel().1),
+            command_timeout: COMMAND_TIMEOUT,
         };
         events
             .send(Err(anyhow::anyhow!("cause").context(UNDECODABLE_MESSAGE)))
@@ -5751,6 +5857,55 @@ mod tests {
             let alert = runtime.events.recv_timeout(Duration::from_secs(2));
             assert!(alert.unwrap().is_err());
             assert_eq!(baskets(&runtime.lookup().await.unwrap()), ["A"]);
+            runtime.finish().await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn unreadable_message_in_a_fill_question_fails_the_snapshot_and_the_line_stays() {
+            let _guard = crate::process_guard::flock();
+            for bad in [
+                Message::Text("hello".into()),
+                Message::Binary(vec![0xff, 0xff].into()),
+            ] {
+                let runtime = Runtime::start(|mut socket| async move {
+                    serve_accounts(&mut socket, vec![], None).await;
+                    show_orders(&mut socket, vec![snap("A", "ACCOUNT")]).await;
+                    let fills = request(&mut socket, 3512).await;
+                    socket.send(bad).await.unwrap();
+                    send(&mut socket, fills_done(fills)).await;
+                    let key = request(&mut socket, 320).await;
+                    send(&mut socket, row_352("A", "client-1")).await;
+                    send(&mut socket, orders_done(key)).await;
+                    socket
+                })
+                .await;
+                let snapshot = with_fills(&runtime, Duration::from_secs(5)).await;
+                assert!(wait(snapshot).is_err());
+                let alert = runtime.events.recv_timeout(Duration::from_secs(2));
+                assert!(alert.unwrap().is_err());
+                assert_eq!(baskets(&runtime.lookup().await.unwrap()), ["A"]);
+                runtime.finish().await;
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn unreadable_message_for_a_lookup_does_not_fail_the_snapshot_beside_it() {
+            let _guard = crate::process_guard::flock();
+            let runtime = Runtime::start(|mut socket| async move {
+                let lookup = request(&mut socket, 320).await;
+                serve_accounts(&mut socket, vec![], None).await;
+                let stage = request(&mut socket, 320).await;
+                socket.send(Message::Text("hello".into())).await.unwrap();
+                send(&mut socket, orders_done(lookup)).await;
+                send(&mut socket, snap("S", "ACCOUNT")).await;
+                send(&mut socket, orders_done(stage)).await;
+                socket
+            })
+            .await;
+            let lookup = runtime.lookup_sent().await;
+            let snapshot = runtime.snapshot().await;
+            assert!(wait(lookup).is_err());
+            assert_eq!(baskets(&wait(snapshot).unwrap().0 .1), ["S"]);
             runtime.finish().await;
         }
 

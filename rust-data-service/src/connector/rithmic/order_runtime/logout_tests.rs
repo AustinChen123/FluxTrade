@@ -186,11 +186,12 @@ async fn order_runtime_drop_in_async_context_logs_out_within_bound() {
         ready_rx.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
         let handle = OrderRuntimeHandle {
             commands,
-            events: event_rx,
+            events: Mutex::new(event_rx),
             connected,
             generation,
             thread: Some(thread),
-            done,
+            done: Mutex::new(done),
+            command_timeout: COMMAND_TIMEOUT,
         };
 
         let dropped_at = Instant::now();
@@ -216,11 +217,12 @@ fn order_runtime_drop_returns_within_bound_when_runtime_is_unresponsive() {
     .unwrap();
     let handle = OrderRuntimeHandle {
         commands,
-        events: event_rx,
+        events: Mutex::new(event_rx),
         connected,
         generation,
         thread: Some(thread),
-        done,
+        done: Mutex::new(done),
+        command_timeout: COMMAND_TIMEOUT,
     };
 
     let dropped_at = Instant::now();
@@ -245,11 +247,12 @@ fn order_runtime_drop_tolerates_a_panicked_runtime_thread() {
     assert!(thread.is_finished(), "runtime panic did not finish the thread");
     let handle = OrderRuntimeHandle {
         commands,
-        events: event_rx,
+        events: Mutex::new(event_rx),
         connected,
         generation,
         thread: Some(thread),
-        done,
+        done: Mutex::new(done),
+        command_timeout: COMMAND_TIMEOUT,
     };
 
     let dropped_at = Instant::now();

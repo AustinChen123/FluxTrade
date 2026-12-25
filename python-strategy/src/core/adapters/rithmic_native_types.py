@@ -19,7 +19,52 @@ class RithmicLedgerOrder(Protocol):
     average_fill_price: str | None
 
 
+class RithmicLedgerFill(Protocol):
+    basket_id: str
+    fill_id: str
+    fill_quantity: str
+    fill_price: str
+
+
+class RithmicLedgerPosition(Protocol):
+    exchange: str
+    symbol: str
+    net_quantity: str
+
+
+class RithmicLedgerAccountSummary(Protocol):
+    account_balance: str | None
+    day_pnl: str | None
+    timestamp_ms: int | None
+
+
+class RithmicLedgerSnapshot(Protocol):
+    account_id: str
+    account_currency: str | None
+    sequence: int | None
+    orders: list[RithmicLedgerOrder]
+    fills: list[RithmicLedgerFill]
+
+
+class RithmicPnlPositions(Protocol):
+    positions: list[RithmicLedgerPosition]
+    account_summary: RithmicLedgerAccountSummary | None
+
+
+class RithmicPnlClient(Protocol):
+    @property
+    def is_connected(self) -> bool: ...
+
+    @property
+    def stopped_reason(self) -> str | None: ...
+
+    def position(self, time_limit: float) -> RithmicPnlPositions: ...
+
+    def stop(self) -> None: ...
+
+
 class RithmicOrderEvent(Protocol):
+    sequence: int
     account_id: str
     client_order_id: str | None
     basket_id: str
@@ -98,6 +143,23 @@ class RithmicOrderClient(Protocol):
         exchange: str,
         symbol: str,
     ) -> RithmicLedgerOrder | None: ...
+
+    def lookup_attempts(
+        self,
+        client_order_id: str,
+        exchange: str,
+        symbol: str,
+    ) -> list[RithmicLedgerOrder]: ...
+
+    def snapshot(
+        self,
+        account_id: str | None = None,
+        *,
+        fill_window: tuple[int, int] | None = None,
+        time_limit: float | None = None,
+    ) -> RithmicLedgerSnapshot: ...
+
+    def start_pnl(self, snapshot: RithmicLedgerSnapshot) -> RithmicPnlClient: ...
 
     def poll_event(self) -> RithmicOrderEvent | None: ...
 

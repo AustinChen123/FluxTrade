@@ -3,8 +3,8 @@ use super::{
     ledger::{self, AccountIdentity, AccountSummarySnapshot, InstrumentPositionSnapshot},
     ledger_runtime::{accept_pnl_event, wait_for_heartbeat, PNL_SNAPSHOT_KEY, SNAPSHOT_TIMEOUT},
     logout_finisher, protocol,
-    session::{self, Plant},
-    session_registry::Refusal,
+    session::{self, LoginParameters, Plant},
+    session_registry::{Refusal, Registry, SessionKey},
     transport::{self, ConnectionEvent, RithmicConnection},
 };
 use anyhow::{Context, Result};
@@ -12,7 +12,7 @@ use chrono::{DateTime, Utc};
 use std::collections::{HashSet, VecDeque};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc as std_mpsc, Arc, Mutex};
+use std::sync::{mpsc as std_mpsc, Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -42,7 +42,8 @@ enum Command {
 pub(crate) struct PnlRuntimeHandle {
     commands: mpsc::Sender<Command>,
     connected: Arc<AtomicBool>,
-    timeout: Duration,
+    stopped: Arc<OnceLock<String>>,
+    closed: AtomicBool,
     thread: Option<JoinHandle<()>>,
     done: Mutex<std_mpsc::Receiver<()>>,
 }
@@ -75,6 +76,9 @@ impl PnlRuntimeHandle {
         let (commands, receiver) = mpsc::channel(8);
         let connected = Arc::new(AtomicBool::new(false));
         let thread_connected = Arc::clone(&connected);
+        let stopped = Arc::new(OnceLock::new());
+        let thread_stopped = Arc::clone(&stopped);
+        let unbuilt = Arc::clone(&stopped);
         let (done_tx, done) = std_mpsc::channel::<()>();
         let thread = thread::Builder::new()
             .name("rithmic-pnl-runtime".to_string())
@@ -86,6 +90,7 @@ impl PnlRuntimeHandle {
                     timeout,
                     receiver,
                     thread_connected,
+                    thread_stopped,
                     finisher,
                     connect,
                     now,
@@ -99,14 +104,18 @@ impl PnlRuntimeHandle {
                     .build()
                 {
                     Ok(runtime) => runtime.block_on(task),
-                    Err(error) => warn!(%error, "Rithmic PNL runtime could not be built"),
+                    Err(error) => {
+                        warn!(%error, "Rithmic PNL runtime could not be built");
+                        let _ = unbuilt.set(format!("runtime could not be built: {error}"));
+                    }
                 }
             })
             .context("failed to start Rithmic PNL runtime thread")?;
         Ok(Self {
             commands,
             connected,
-            timeout,
+            stopped,
+            closed: AtomicBool::new(false),
             thread: Some(thread),
             done: Mutex::new(done),
         })
@@ -118,15 +127,97 @@ impl PnlRuntimeHandle {
     }
 
     #[allow(dead_code)]
-    pub(crate) fn position(&self) -> Result<PnlPositions> {
-        anyhow::ensure!(self.is_connected(), "Rithmic PNL session is disconnected");
+    pub(crate) fn stopped_reason(&self) -> Option<&str> {
+        self.stopped.get().map(String::as_str)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn position(&self, limit: Duration) -> Result<PnlPositions> {
+        self.ensure_running()?;
+        anyhow::ensure!(
+            self.is_connected(),
+            "Rithmic PNL session is disconnected; reconnecting"
+        );
         let (reply, answer) = std_mpsc::sync_channel(1);
-        self.commands
+        if self
+            .commands
             .blocking_send(Command::Position(reply))
-            .map_err(|_| anyhow::anyhow!("Rithmic PNL session stopped"))?;
-        answer
-            .recv_timeout(self.timeout)
-            .context("Rithmic PNL position request got no answer")?
+            .is_err()
+        {
+            self.ensure_running()?;
+            anyhow::bail!("Rithmic PNL session stopped");
+        }
+        match answer.recv_timeout(limit) {
+            Ok(result) => result,
+            Err(error) => {
+                self.ensure_running()?;
+                Err(error).context("Rithmic PNL position request got no answer")
+            }
+        }
+    }
+
+    fn ensure_running(&self) -> Result<()> {
+        match self.stopped_reason() {
+            Some(cause) => anyhow::bail!("Rithmic PNL session stopped for good: {cause}"),
+            None => {
+                anyhow::ensure!(
+                    !self.closed.load(Ordering::Acquire),
+                    "Rithmic PNL session was stopped by the caller"
+                );
+                Ok(())
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn stop(&self) {
+        self.closed.store(true, Ordering::Release);
+        let _ = self.commands.try_send(Command::Shutdown);
+        let done = self.done.lock().unwrap_or_else(|error| error.into_inner());
+        if let Err(std_mpsc::RecvTimeoutError::Timeout) = done.recv_timeout(DROP_JOIN_BOUND) {
+            warn!(
+                bound = ?DROP_JOIN_BOUND,
+                "Rithmic PNL runtime did not stop within the bound"
+            );
+        }
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn scripted(
+        connected: bool,
+    ) -> (
+        Self,
+        impl FnMut() -> Box<dyn std::any::Any + Send> + Send,
+        std_mpsc::Sender<()>,
+    ) {
+        let (commands, mut receiver) = mpsc::channel(8);
+        let (done_tx, done) = std_mpsc::channel();
+        let handle = Self {
+            commands,
+            connected: Arc::new(AtomicBool::new(connected)),
+            stopped: Arc::default(),
+            closed: AtomicBool::new(false),
+            thread: Some(thread::spawn(|| {})),
+            done: Mutex::new(done),
+        };
+        let next = move || Box::new(receiver.blocking_recv()) as Box<dyn std::any::Any + Send>;
+        (handle, next, done_tx)
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn failing_for_test(message: &'static str) -> Result<Self> {
+        Self::spawn(
+            AccountIdentity {
+                fcm_id: "FCM".into(),
+                ib_id: "IB".into(),
+                account_id: "ACCOUNT".into(),
+            },
+            SNAPSHOT_TIMEOUT,
+            move || async move { Err(anyhow::anyhow!(message)) },
+            || "2026-09-21T16:00:00Z".parse().expect("fixed time"),
+        )
     }
 }
 
@@ -152,15 +243,36 @@ impl Drop for PnlRuntimeHandle {
 }
 
 async fn connect(runtime: config::RuntimeConfig) -> Result<RithmicConnection> {
+    let login = runtime.login.with_hourly_login_cap(HOURLY_LOGINS);
     let mut connection = transport::connect_with_maintenance_guard(
         &runtime.url,
-        runtime.login.with_hourly_login_cap(HOURLY_LOGINS),
+        login.clone(),
         RESPONSE_TIMEOUT,
         transport::maintenance_guard(),
     )
-    .await?;
+    .await
+    .map_err(|error| with_latch_path(error, &login))?;
     wait_for_heartbeat(&mut connection, "PNL").await?;
     Ok(connection)
+}
+
+fn with_latch_path(error: anyhow::Error, login: &LoginParameters) -> anyhow::Error {
+    if session::login_rejection(&error).is_none() {
+        return error;
+    }
+    let Some((dir, profile)) = login.session_registry() else {
+        return error;
+    };
+    let key = SessionKey {
+        user: login.user().to_string(),
+        system: login.system_name().to_string(),
+        plant: login.plant_label().to_string(),
+        profile: profile.to_string(),
+    };
+    match Registry::shared(dir).and_then(|registry| registry.reserve(&key)) {
+        Err(refusal @ Refusal::LoginRejectedLatched(_)) => error.context(refusal.to_string()),
+        _ => error,
+    }
 }
 
 fn retryable(error: &anyhow::Error) -> bool {
@@ -179,12 +291,12 @@ fn retryable(error: &anyhow::Error) -> bool {
         )
 }
 
-fn refused_answer(payload: &[u8]) -> Result<Option<String>> {
+fn refused_answer(payload: &[u8], key: &str) -> Result<Option<String>> {
     if codec::template_id(payload)? != 403 {
         return Ok(None);
     }
     let response: protocol::ResponsePnLPositionSnapshot = codec::decode(payload)?;
-    if response.user_msg.first().map(String::as_str) != Some(PNL_SNAPSHOT_KEY) {
+    if response.user_msg.first().map(String::as_str) != Some(key) {
         return Ok(None);
     }
     Ok(response
@@ -212,11 +324,13 @@ async fn refuse_for(commands: &mut mpsc::Receiver<Command>, delay: Duration) -> 
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run<C, F, N>(
     account: AccountIdentity,
     timeout: Duration,
     mut commands: mpsc::Receiver<Command>,
     connected: Arc<AtomicBool>,
+    stopped: Arc<OnceLock<String>>,
     finisher: Option<&'static logout_finisher::Finisher>,
     mut connect: C,
     now: N,
@@ -276,6 +390,7 @@ async fn run<C, F, N>(
             }
             Err(error) => {
                 warn!(%error, "Rithmic PNL connect failed fatally; stopping the PNL session");
+                let _ = stopped.set(format!("{error:#}"));
                 return;
             }
         }
@@ -299,15 +414,18 @@ where
     N: Fn() -> DateTime<Utc>,
 {
     let maintenance = || transport::maintenance_active(now());
-    let mut asked = None;
+    let mut asked: Option<(tokio::time::Instant, String)> = None;
+    let mut asked_count = 0_u64;
     let mut positions = Vec::new();
     let mut instruments = HashSet::new();
     let mut account_summary = None;
     loop {
         if asked.is_none() && !questions.is_empty() {
-            let request = ledger::pnl_position_snapshot_request(PNL_SNAPSHOT_KEY, account)?;
+            asked_count += 1;
+            let key = format!("{PNL_SNAPSHOT_KEY}-{asked_count}");
+            let request = ledger::pnl_position_snapshot_request(&key, account)?;
             connection.send_payload(request).await?;
-            asked = Some(tokio::time::Instant::now() + timeout);
+            asked = Some((tokio::time::Instant::now() + timeout, key));
         }
         tokio::select! {
             command = commands.recv() => match command {
@@ -317,8 +435,8 @@ where
             event = connection.next_event_guarded(maintenance) => match event? {
                 ConnectionEvent::HeartbeatConfirmed => *heartbeats = heartbeats.saturating_add(1),
                 ConnectionEvent::Payload(payload) => {
-                    if asked.is_some() {
-                        let outcome = if let Some(code) = refused_answer(&payload)? {
+                    if let Some((_, key)) = asked.as_ref() {
+                        let outcome = if let Some(code) = refused_answer(&payload, key)? {
                             positions.clear();
                             account_summary = None;
                             Err(anyhow::anyhow!(
@@ -328,7 +446,7 @@ where
                             &mut positions,
                             &mut instruments,
                             &mut account_summary,
-                            ledger::decode_pnl_snapshot_event(&payload, PNL_SNAPSHOT_KEY, account)?,
+                            ledger::decode_pnl_snapshot_event(&payload, key, account)?,
                         )? {
                             Ok(PnlPositions {
                                 account: account.clone(),
@@ -346,7 +464,7 @@ where
                     }
                 }
             },
-            () = tokio::time::sleep_until(asked.unwrap_or_else(tokio::time::Instant::now)),
+            () = tokio::time::sleep_until(asked.as_ref().map_or_else(tokio::time::Instant::now, |asked| asked.0)),
                 if asked.is_some() => anyhow::bail!("Rithmic PnL snapshot timed out"),
         }
     }
