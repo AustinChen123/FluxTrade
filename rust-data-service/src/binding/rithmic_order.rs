@@ -11,7 +11,9 @@ use crate::rithmic_ledger::{
     },
     order_event::OrderEvent,
     order_runtime::{OrderRuntimeHandle, UNDECODABLE_MESSAGE},
+    order_session::failed_start_state,
     pnl_runtime::PnlRuntimeHandle,
+    session::LineState,
 };
 use pyo3::{exceptions::PyRuntimeError, exceptions::PyValueError, prelude::*};
 use rust_decimal::Decimal;
@@ -137,6 +139,32 @@ impl From<OrderEvent> for PyOrderEvent {
     }
 }
 
+#[pyclass(frozen, name = "RithmicLineState")]
+pub struct PyLineState {
+    #[pyo3(get)]
+    pub kind: &'static str,
+    #[pyo3(get)]
+    pub summary: &'static str,
+    #[pyo3(get)]
+    pub cause: String,
+    #[pyo3(get)]
+    pub latch_path: Option<String>,
+    #[pyo3(get)]
+    pub since_ms: i64,
+}
+
+impl From<LineState> for PyLineState {
+    fn from(value: LineState) -> Self {
+        Self {
+            kind: value.kind,
+            summary: value.summary,
+            cause: value.cause,
+            latch_path: value.latch_path.map(|path| path.display().to_string()),
+            since_ms: value.since_ms,
+        }
+    }
+}
+
 #[pyclass(name = "RithmicOrderClient")]
 pub struct PyOrderClient {
     runtime: OrderRuntimeHandle,
@@ -151,7 +179,7 @@ impl PyOrderClient {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let runtime = py
             .allow_threads(|| OrderRuntimeHandle::start(profile.clone(), account_id))
-            .map_err(|error| runtime_error(py, error))?;
+            .map_err(|error| start_error(py, error))?;
         Ok(Self { runtime, profile })
     }
 
@@ -165,6 +193,11 @@ impl PyOrderClient {
     /// engine uses to trigger owned-order reconciliation.
     fn connection_generation(&self) -> PyResult<u64> {
         Ok(self.runtime.connection_generation())
+    }
+
+    #[getter]
+    fn line_state(&self) -> Option<PyLineState> {
+        self.runtime.line_state().map(PyLineState::from)
     }
 
     fn stop(&self, py: Python<'_>) {
@@ -427,6 +460,13 @@ fn transaction_type_name(value: TransactionType) -> &'static str {
 
 fn decimal_text(value: Option<Decimal>) -> Option<String> {
     value.map(|value| value.to_string())
+}
+
+fn start_error(py: Python<'_>, error: anyhow::Error) -> PyErr {
+    let state = failed_start_state(&error).map(PyLineState::from);
+    let raised = runtime_error(py, error);
+    let _ = raised.value(py).setattr("line_state", state);
+    raised
 }
 
 fn poll_error(py: Python<'_>, error: anyhow::Error) -> PyErr {
@@ -836,6 +876,33 @@ def run(expected_field):
             };
             Py::new(py, client).unwrap()
         })
+    }
+
+    #[test]
+    fn a_refused_start_and_a_running_line_hand_python_their_state() {
+        let path = "/registry/login-rejected.75.73.json";
+        let error = crate::rithmic_ledger::order_session::latched_start_for_test(path.into());
+        Python::with_gil(|py| {
+            let raised = start_error(py, error);
+            let state = raised.value(py).getattr("line_state").unwrap();
+            let text = |field: &str| state.getattr(field).unwrap().extract::<String>().unwrap();
+            assert_eq!(text("kind"), "stopped");
+            assert_eq!(text("latch_path"), path);
+            assert_eq!(
+                text("summary"),
+                "login refused; the latch stops ORDER and PNL"
+            );
+            assert!(text("cause").contains("latched"));
+            assert!(state.getattr("since_ms").unwrap().extract::<i64>().unwrap() > 0);
+
+            let raised = start_error(py, anyhow::anyhow!("already has an active session"));
+            assert!(raised.value(py).getattr("line_state").unwrap().is_none());
+        });
+        let (handle, _next) = OrderRuntimeHandle::scripted(Duration::from_secs(1));
+        let client = client(handle);
+        Python::with_gil(|py| {
+            assert!(client.getattr(py, "line_state").unwrap().is_none(py));
+        });
     }
 
     #[test]

@@ -44,6 +44,7 @@ def test_feature_typing_surface_is_separate_and_exact() -> None:
         "RithmicLedgerOrder",
         "RithmicLedgerPosition",
         "RithmicLedgerSnapshot",
+        "RithmicLineState",
         "RithmicOrderAck",
         "RithmicOrderClient",
         "RithmicOrderEvent",
@@ -58,6 +59,7 @@ def test_feature_typing_surface_is_separate_and_exact() -> None:
     assert _method_parameters(classes["RithmicOrderClient"]) == {
         "__init__": ("self", "profile", "account_id"),
         "is_connected": ("self",),
+        "line_state": ("self",),
         "connection_generation": ("self",),
         "stop": ("self",),
         "resume_submissions": ("self", "generation", "sequence"),
@@ -103,6 +105,7 @@ def test_feature_typing_surface_is_separate_and_exact() -> None:
     assert _method_parameters(classes["RithmicPnlClient"]) == {
         "is_connected": ("self",),
         "stopped_reason": ("self",),
+        "line_state": ("self",),
         "position": ("self", "time_limit"),
         "stop": ("self",),
     }
@@ -167,7 +170,13 @@ def test_adapter_keeps_feature_import_type_only_and_runtime_lazy() -> None:
     ] == [
         (
             "src.core.adapters.rithmic_native_types",
-            ("RithmicOrderClient", "RithmicOrderClientFactory"),
+            (
+                "RithmicLedgerSnapshot",
+                "RithmicLineState",
+                "RithmicOrderClient",
+                "RithmicOrderClientFactory",
+                "RithmicPnlClient",
+            ),
         )
     ]
     runtime_loader = next(

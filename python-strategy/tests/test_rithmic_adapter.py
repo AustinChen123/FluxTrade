@@ -3,6 +3,7 @@ import threading
 from typing import Any
 import weakref
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from decimal import Decimal, InvalidOperation
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -17,6 +18,7 @@ from src.core.adapters.rithmic_adapter import (
 )
 from src.core.interfaces.exchange import (
     ExchangeError,
+    ExchangeOrderEvent,
     ExchangeOrderSnapshot,
     NetworkError,
 )
@@ -69,6 +71,7 @@ def event(**overrides):
         "last_fill_quantity": "1",
         "last_fill_price": "20000.25",
         "timestamp_ms": 1_700_000_000_000,
+        "sequence": 7,
     }
     values.update(overrides)
     return SimpleNamespace(**values)
@@ -294,6 +297,138 @@ def test_ledger_position_projection_delegates_once_with_owned_identity(
         account_id="ACCOUNT",
         products_by_native_identity=adapter._products_by_native_identity,
     )
+
+
+def test_stop_returns_and_ends_the_command_that_holds_the_client_lock(adapter, client):
+    in_command, stopped = threading.Event(), threading.Event()
+
+    def cancel(_basket_id):
+        in_command.set()
+        assert stopped.wait(5.0)
+        raise RuntimeError("Rithmic order runtime stopped")
+
+    client.cancel.side_effect = cancel
+    client.stop.side_effect = stopped.set
+    adapter.stop_order_session()
+    client.stop.assert_not_called()
+    adapter.start_order_event_stream()
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        waiting = executor.submit(adapter.cancel_order, "basket-1", PRODUCT_ID)
+        assert in_command.wait(1.0)
+        executor.submit(adapter.stop_order_session).result(timeout=1.0)
+        with pytest.raises(NetworkError, match="stopped"):
+            waiting.result(timeout=1.0)
+
+
+def test_resume_hands_both_numbers_on_and_does_not_hold_the_client_lock(
+    adapter, client
+):
+    def resume(_generation, _sequence):
+        assert not adapter._client_lock.locked()
+        return False
+
+    client.resume_submissions.side_effect = resume
+    with pytest.raises(NetworkError, match="not_started"):
+        adapter.resume_submissions(1, 3, 41)
+    adapter.start_order_event_stream()
+    assert adapter.resume_submissions(1, 3, 41) is False
+    client.resume_submissions.assert_called_once_with(3, 41)
+
+    client.resume_submissions.side_effect = RuntimeError("runtime is disconnected")
+    with pytest.raises(NetworkError, match="rithmic_resume_submissions_failed"):
+        adapter.resume_submissions(1, 3, 41)
+
+
+def test_numbers_of_an_earlier_client_never_reopen_entries(adapter, client):
+    client.resume_submissions.return_value = True
+    adapter.start_order_event_stream()
+    adapter.close()
+    adapter.start_order_event_stream()
+
+    assert adapter.resume_submissions(1, 1, 41) is False
+    client.resume_submissions.assert_not_called()
+    assert adapter.resume_submissions(2, 1, 41) is True
+    client.resume_submissions.assert_called_once_with(1, 41)
+
+
+def test_events_carry_their_native_sequence_and_the_client_they_came_from(
+    adapter, client
+):
+    client.poll_event.side_effect = [event(sequence=9), event(sequence=1)]
+    adapter.start_order_event_stream()
+    first = adapter.poll_order_event()
+    adapter.close()
+    adapter.start_order_event_stream()
+    second = adapter.poll_order_event()
+
+    numbers = [
+        (item.raw["native_runtime"], item.raw["native_sequence"])
+        for item in (first, second)
+    ]
+    assert numbers == [(1, 9), (2, 1)]
+
+
+def test_the_adapter_owns_one_pnl_session(adapter, client):
+    ledger = SimpleNamespace(account_id="ACCOUNT")
+    pnl = client.start_pnl.return_value
+    pnl.stopped_reason = None
+    pnl.is_connected = False
+    assert adapter.wait_pnl_connected(5.0) is False
+    adapter.start_order_event_stream()
+    client.start_pnl.side_effect = RuntimeError("no thread")
+    with pytest.raises(NetworkError, match="rithmic_pnl_start_failed: no thread"):
+        adapter.start_pnl_session(ledger)
+    assert adapter.pnl_client is None
+    client.start_pnl.reset_mock(side_effect=True)
+    adapter.start_pnl_session(ledger)
+    adapter.start_pnl_session(ledger)
+
+    client.start_pnl.assert_called_once_with(ledger)
+    assert adapter.pnl_client is pnl
+    assert adapter.wait_pnl_connected(0.0) is False
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        waiting = executor.submit(adapter.wait_pnl_connected, 5.0)
+        assert not waiting.done()
+        pnl.is_connected = True
+        assert waiting.result(timeout=1.0) is True
+    pnl.is_connected = False
+    pnl.stopped_reason = "refused"
+    assert adapter.wait_pnl_connected(60.0) is False
+
+    adapter.close()
+    pnl.stop.assert_not_called()
+    assert adapter.pnl_client is pnl
+    adapter.stop_pnl_session()
+    adapter.stop_pnl_session()
+    pnl.stop.assert_called_once_with()
+    assert adapter.pnl_client is None
+    assert adapter.line_states()["PNL"] is None
+
+
+def test_line_states_cover_a_refused_first_start_and_both_running_lines(client):
+    refused = RuntimeError("refused")
+    setattr(refused, "line_state", "refused")
+    factory = Mock(side_effect=[refused, RuntimeError("lease"), refused, client])
+    adapter = RithmicExchangeAdapter(
+        profile="test",
+        account_id="ACCOUNT",
+        instruments=INSTRUMENTS,
+        client_factory=factory,
+    )
+    assert adapter.line_states() == {"ORDER": None, "PNL": None}
+    for expected in ("refused", None, "refused"):
+        with pytest.raises(NetworkError, match="rithmic_order_start_failed"):
+            adapter.start_order_event_stream()
+        assert adapter.line_states() == {"ORDER": expected, "PNL": None}
+
+    client.line_state = "quota"
+    client.start_pnl.return_value.line_state = "session"
+    adapter.start_order_event_stream()
+    adapter.start_pnl_session(Mock())
+    assert adapter.line_states() == {"ORDER": "quota", "PNL": "session"}
+    adapter.close()
+    assert adapter.line_states() == {"ORDER": None, "PNL": "session"}
 
 
 def test_close_waits_for_active_order_client_call(adapter, client):
@@ -1473,7 +1608,7 @@ def test_poll_delegates_resolved_order_event_projection_once(
     adapter.start_order_event_stream()
     remote = event()
     client.poll_event.return_value = remote
-    expected = object()
+    expected = ExchangeOrderEvent("open", PRODUCT_ID, raw={"kept": 1})
     projection = Mock(return_value=expected)
     monkeypatch.setattr(
         rithmic_adapter_module,
@@ -1481,7 +1616,9 @@ def test_poll_delegates_resolved_order_event_projection_once(
         projection,
     )
 
-    assert adapter.poll_order_event() is expected
+    assert adapter.poll_order_event() == replace(
+        expected, raw={"kept": 1, "native_runtime": 1, "native_sequence": 7}
+    )
     projection.assert_called_once_with(
         remote,
         product_id=PRODUCT_ID,
@@ -1520,7 +1657,7 @@ def test_event_identity_and_bracket_resolution_precede_unlocked_projection(
         trace.append("resolve")
         return "resolved-child-client-1"
 
-    expected = object()
+    expected = ExchangeOrderEvent("open", PRODUCT_ID, raw={"kept": 1})
 
     def project(*args, **kwargs):
         assert adapter._client_lock.locked() is False
@@ -1549,7 +1686,9 @@ def test_event_identity_and_bracket_resolution_precede_unlocked_projection(
         project,
     )
 
-    assert adapter.poll_order_event() is expected
+    assert adapter.poll_order_event() == replace(
+        expected, raw={"kept": 1, "native_runtime": 1, "native_sequence": 7}
+    )
     assert trace == ["poll", "identity", "resolve", "project"]
     assert adapter._products_by_native_identity == mapping_before
 

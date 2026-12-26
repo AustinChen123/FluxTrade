@@ -56,6 +56,7 @@ fn start_runtime(
         generation,
         ready_tx,
         None,
+        Arc::default(),
         move || {
             let runtime = RuntimeConfig {
                 url: url.clone(),
@@ -172,6 +173,7 @@ async fn order_runtime_drop_in_async_context_logs_out_within_bound() {
                 thread_generation,
                 ready_tx,
                 None,
+                Arc::default(),
                 move || {
                     let runtime = RuntimeConfig {
                         url: url.clone(),
@@ -393,6 +395,7 @@ async fn shutdown_hands_the_logout_to_the_finisher_and_frees_the_lease_first() {
                 Arc::new(AtomicU64::new(0)),
                 ready_tx,
                 Some(finisher),
+                Arc::default(),
                 move || {
                     let runtime = RuntimeConfig {
                         url: url.clone(),

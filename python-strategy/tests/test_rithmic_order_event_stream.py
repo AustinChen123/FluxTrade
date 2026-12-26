@@ -1,14 +1,17 @@
 from decimal import Decimal
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
 
 from src.core.adapters.rithmic_order_event_stream import (
     RithmicOrderEventStreamService,
+    alert_line_change,
 )
 from src.core.adapters.rithmic_adapter import RithmicUnmappedOrderEvent
 from src.core.interfaces.exchange import ExchangeOrderEvent
+from src.core.position_book import SnapshotMark
 
 
 def _service(adapter, **overrides):
@@ -308,3 +311,133 @@ def test_terminal_loop_failure_logs_once_halts_and_stops_worker() -> None:
     assert calls == ["halt", "diagnostic"]
     assert "ACCOUNT_SECRET" not in str(dependencies["logger"].mock_calls)
     assert "exception-text" not in str(dependencies["logger"].mock_calls)
+
+
+def _fill(runtime: int, sequence: int) -> ExchangeOrderEvent:
+    return ExchangeOrderEvent(
+        status="partially_filled",
+        product_id="RITHMIC:NQ-202609",
+        exchange_order_id="basket-1",
+        cumulative_filled_quantity=Decimal(1),
+        raw={"native_runtime": runtime, "native_sequence": sequence},
+    )
+
+
+@pytest.mark.parametrize(
+    ("applied", "event", "processed"),
+    [
+        (True, _fill(2, 6), False),
+        (True, _fill(2, 8), True),
+        (True, _fill(1, 6), True),
+        (False, _fill(2, 6), True),
+        (False, ExchangeOrderEvent("open", "RITHMIC:NQ-202609"), True),
+    ],
+    ids=["older", "newer", "other-client", "no-snapshot", "no-snapshot-no-numbers"],
+)
+def test_only_an_event_older_than_the_applied_snapshot_is_skipped(
+    applied, event, processed
+) -> None:
+    adapter = MagicMock()
+    adapter.poll_order_event.return_value = event
+    owner, dependencies = _service(
+        adapter, process_event=MagicMock(return_value={"action": "applied"})
+    )
+    if applied:
+        owner.live_snapshot_applied(SnapshotMark.of([_fill(2, 7)], 2, 7))
+
+    owner._run()
+
+    assert dependencies["process_event"].called is processed
+    dependencies["lockdown"].assert_not_called()
+    dependencies["halt_submissions"].assert_not_called()
+
+
+def test_the_event_after_a_skipped_one_is_processed() -> None:
+    adapter = MagicMock()
+    old, new = _fill(2, 6), _fill(2, 8)
+    adapter.poll_order_event.side_effect = [old, new]
+    owner, dependencies = _service(
+        adapter,
+        is_running=MagicMock(side_effect=[True, True, False]),
+        process_event=MagicMock(return_value={"action": "applied"}),
+    )
+    owner.live_snapshot_applied(SnapshotMark.of([_fill(2, 7)], 2, 7))
+
+    owner._run()
+
+    dependencies["process_event"].assert_called_once_with(new)
+
+
+def _state(kind: str, since_ms: int = 1, cause: str = "why", latch: str | None = None) -> Any:
+    return SimpleNamespace(
+        kind=kind,
+        summary=f"summary of {kind}",
+        since_ms=since_ms,
+        cause=cause,
+        latch_path=latch,
+    )
+
+
+def test_one_alert_per_change_of_a_line_state() -> None:
+    sink = MagicMock()
+    last = None
+
+    def poll(state, times=10) -> int:
+        nonlocal last
+        before = sink.emit.call_count
+        for _ in range(times):
+            last = alert_line_change(sink, "ORDER", state, last)
+        return sink.emit.call_count - before
+
+    quota = "waiting_for_login_quota"
+    forced = "reconnected_after_forced_logout"
+    assert poll(None) == 0
+    assert poll(_state(quota)) == 1
+    assert poll(_state(quota, cause="again")) == 0
+    assert poll(_state("waiting_for_session", 2)) == 1
+    assert poll(_state(forced, 3)) == 1
+    assert poll(_state(forced, 4)) == 1
+    assert poll(None) == 0
+    assert poll(_state(quota, 5)) == 1
+    assert poll(_state("stopped", 6, "no open trade routes")) == 1
+    assert poll(_state("stopped", 7, "no open trade routes")) == 0
+    assert poll(_state("stopped", 8, "other")) == 1
+    assert poll(None) == 0
+    assert poll(_state("stopped", 9, "other")) == 1
+    texts = [call.args[0].reason for call in sink.emit.call_args_list]
+    assert texts[0] == "ORDER summary of waiting_for_login_quota"
+    assert all(text.startswith("ORDER ") for text in texts)
+    assert len(set(texts)) == 4
+
+
+@pytest.mark.parametrize(
+    "user", ["lt-example", "trader.with.a.very.long.name@example-mail.com"]
+)
+def test_a_refused_login_names_the_folder_and_no_login_once(user, caplog) -> None:
+    sink = MagicMock()
+    system = "Rithmic Paper Trading"
+    folder = "/Volumes/Dev/FluxTrade/credentials/production/rithmic-sessions"
+    path = f"{folder}/login-rejected.{user.encode().hex()}.{system.encode().hex()}.json"
+    last = None
+    for cause in (f"latched in {path}: 13", f"latched in {path}"):
+        state = _state("stopped", 1, cause, path)
+        state.summary = "login refused; the latch stops ORDER and PNL"
+        last = alert_line_change(sink, "ORDER", state, last)
+
+    [call] = sink.emit.call_args_list
+    alert = call.args[0]
+    assert alert.event_type == "rithmic_line_state"
+    assert alert.severity == "critical"
+    assert alert.reason == (
+        "ORDER login refused; the latch stops ORDER and PNL: "
+        f"{folder}/login-rejected.*.json"
+    )
+    assert f"latched in {path}: 13" in caplog.text
+
+
+def test_the_full_cause_goes_to_the_log_only(caplog) -> None:
+    sink = MagicMock()
+    alert_line_change(sink, "PNL", _state("stopped", 1, "no permission for USER"), None)
+
+    assert sink.emit.call_args.args[0].reason == "PNL summary of stopped"
+    assert "PNL line state: no permission for USER" in caplog.text

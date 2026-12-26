@@ -2,14 +2,18 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 from dataclasses import replace
 from decimal import Decimal, InvalidOperation
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from src.core.adapters.rithmic_native_types import (
+        RithmicLedgerSnapshot,
+        RithmicLineState,
         RithmicOrderClient,
         RithmicOrderClientFactory,
+        RithmicPnlClient,
     )
 
     def _load_rithmic_order_client_factory() -> RithmicOrderClientFactory: ...
@@ -89,6 +93,10 @@ class RithmicExchangeAdapter(IExchangeAdapter):
         self._client_factory = client_factory
         self._client: RithmicOrderClient | None = None
         self._client_lock = threading.Lock()
+        self._order_runtime = 0
+        self._order_start_state: RithmicLineState | None = None
+        self._pnl_client: RithmicPnlClient | None = None
+        self._pnl_lock = threading.Lock()
         self._client_order_ids_lock = threading.Lock()
         self._submitted_client_order_ids: set[str] = set()
         self._native_brackets_by_parent: dict[str, dict[str, str]] = {}
@@ -200,11 +208,68 @@ class RithmicExchangeAdapter(IExchangeAdapter):
             try:
                 self._client = factory(self.profile, self.account_id)
             except RuntimeError as error:
+                self._order_start_state = getattr(error, "line_state", None)
                 raise NetworkError(f"rithmic_order_start_failed: {error}") from error
+            self._order_start_state = None
+            self._order_runtime += 1
 
     def close(self) -> None:
         with self._client_lock:
             self._client = None
+
+    def stop_order_session(self) -> None:
+        client = self._client
+        if client is not None:
+            client.stop()
+
+    def resume_submissions(self, runtime: int, generation: int, sequence: int) -> bool:
+        with self._client_lock:
+            client = self._require_client()
+            if runtime != self._order_runtime:
+                return False
+        try:
+            return client.resume_submissions(generation, sequence)
+        except RuntimeError as error:
+            raise _map_runtime_error(
+                "rithmic_resume_submissions_failed", error
+            ) from error
+
+    @property
+    def pnl_client(self) -> RithmicPnlClient | None:
+        return self._pnl_client
+
+    def start_pnl_session(self, ledger: RithmicLedgerSnapshot) -> None:
+        with self._client_lock:
+            client = self._require_client()
+        with self._pnl_lock:
+            if self._pnl_client is None:
+                try:
+                    self._pnl_client = client.start_pnl(ledger)
+                except RuntimeError as error:
+                    raise NetworkError(f"rithmic_pnl_start_failed: {error}") from error
+
+    def wait_pnl_connected(self, timeout: float) -> bool:
+        deadline = time.monotonic() + timeout
+        while (client := self._pnl_client) and client.stopped_reason is None:
+            if client.is_connected:
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.05)
+        return False
+
+    def stop_pnl_session(self) -> None:
+        with self._pnl_lock:
+            client, self._pnl_client = self._pnl_client, None
+        if client is not None:
+            client.stop()
+
+    def line_states(self) -> dict[str, RithmicLineState | None]:
+        order, pnl = self._client, self._pnl_client
+        return {
+            "ORDER": self._order_start_state if order is None else order.line_state,
+            "PNL": None if pnl is None else pnl.line_state,
+        }
 
     def place_order(self, order: Order) -> str:
         self.validate_order(order)
@@ -433,6 +498,7 @@ class RithmicExchangeAdapter(IExchangeAdapter):
         try:
             with self._client_lock:
                 event = self._require_client().poll_event()
+                runtime = self._order_runtime
         except RuntimeError as error:
             diagnostic = getattr(error, "diagnostic", None)
             self.logger.warning(
@@ -462,11 +528,19 @@ class RithmicExchangeAdapter(IExchangeAdapter):
                 groups=self._native_brackets_by_parent,
                 parent_ids=self._native_bracket_parent_client_order_ids,
             )
-        return project_rithmic_order_event(
+        projected = project_rithmic_order_event(
             event,
             product_id=product_id,
             client_order_id=client_order_id,
             native_identity=native_identity,
+        )
+        return replace(
+            projected,
+            raw={
+                **(projected.raw or {}),
+                "native_runtime": runtime,
+                "native_sequence": event.sequence,
+            },
         )
 
     def get_instrument_spec(self, product_id: str) -> InstrumentSpec:

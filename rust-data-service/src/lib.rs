@@ -47,6 +47,7 @@ fn fluxtrade_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m.add_class::<binding::rithmic_market::PyLastTradeSnapshot>()?;
         m.add_class::<binding::rithmic_order::PyOrderAck>()?;
         m.add_class::<binding::rithmic_order::PyOrderEvent>()?;
+        m.add_class::<binding::rithmic_order::PyLineState>()?;
         m.add_class::<binding::rithmic_order::PyOrderClient>()?;
         m.add_class::<binding::rithmic_pnl::PyPnlClient>()?;
         m.add_class::<binding::rithmic_pnl::PyPnlPositions>()?;

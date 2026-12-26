@@ -23,7 +23,10 @@ class RithmicLiveSnapshot:
         pnl: RithmicPnlPositions | None,
         positions_unknown: str,
         history_asked: bool,
+        runtime: int,
     ) -> None:
+        self.ledger = order
+        self.runtime = runtime
         self.account_id = order.account_id
         self.account_currency = order.account_currency
         self.sequence = order.sequence
@@ -61,6 +64,7 @@ def load_rithmic_live_snapshot(
     del profile
     with adapter._client_lock:
         client = adapter._require_client()
+        runtime = adapter._order_runtime
     fill_window = (
         None
         if fill_start_index is None
@@ -75,4 +79,4 @@ def load_rithmic_live_snapshot(
         except RuntimeError as error:
             unknown = str(error)
             _LOGGER.warning("Rithmic PNL position unknown: %s", unknown)
-    return RithmicLiveSnapshot(order, pnl, unknown, bool(recovery_basket_ids))
+    return RithmicLiveSnapshot(order, pnl, unknown, bool(recovery_basket_ids), runtime)

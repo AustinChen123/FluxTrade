@@ -110,6 +110,8 @@ def test_both_lines_answer_like_todays_snapshot():
     assert snapshot.order_history == []
     assert snapshot.account_summary is SUMMARY
     assert snapshot.sequence == 41
+    assert snapshot.runtime == 1
+    assert snapshot.ledger.orders is ORDERS
     assert client.asked == [("ACCOUNT", None)]
     assert pnl.limits == [30.0]
     assert adapter._client is client

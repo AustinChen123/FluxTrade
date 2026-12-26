@@ -122,7 +122,7 @@ impl Fixture {
     }
 }
 
-fn forget_logins(dir: &Path) {
+fn forget(dir: &Path, list: &str) {
     let path = std::fs::read_dir(dir)
         .unwrap()
         .map(|entry| entry.unwrap().path())
@@ -133,8 +133,8 @@ fn forget_logins(dir: &Path) {
         .unwrap();
     let mut state: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    assert!(!state["logins"].as_array().unwrap().is_empty());
-    state["logins"] = serde_json::json!([]);
+    assert!(!state[list].as_array().unwrap().is_empty());
+    state[list] = serde_json::json!([]);
     std::fs::write(path, serde_json::to_vec(&state).unwrap()).unwrap();
 }
 
@@ -151,6 +151,18 @@ async fn blocking<T: Send + 'static>(call: impl FnOnce() -> T + Send + 'static) 
         .await
         .unwrap()
         .unwrap()
+}
+
+fn state(handle: &PnlRuntimeHandle) -> Option<&'static str> {
+    handle.line_state().map(|state| state.kind)
+}
+
+async fn until_state(handle: &PnlRuntimeHandle, kind: Option<&str>) {
+    let end = std::time::Instant::now() + Duration::from_secs(12);
+    while state(handle) != kind {
+        assert!(std::time::Instant::now() < end, "{:?}", handle.line_state());
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 fn ask(handle: &Arc<PnlRuntimeHandle>) -> tokio::task::JoinHandle<Result<PnlPositions>> {
@@ -508,6 +520,7 @@ async fn unreadable_registry_is_retried_until_it_is_readable() {
         .assert_no_connection(Duration::from_millis(2500))
         .await;
     assert!(!handle.thread.as_ref().unwrap().is_finished());
+    assert_eq!(state(&handle), Some("waiting_for_session"));
     std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o600)).unwrap();
 
     let mut socket = timeout(
@@ -534,6 +547,33 @@ async fn idle_forced_logout_reconnects_with_one_more_login() {
     blocking(move || until_connected(&waiter)).await;
     serve_one(&handle, &mut socket, 6).await;
     fixture.assert_no_connection(QUIET).await;
+    let first = handle.line_state().unwrap();
+    assert_eq!(first.kind, "reconnected_after_forced_logout");
+    assert!(first.latch_path.is_none());
+
+    send(&mut socket, protocol::ForcedLogout { template_id: 77 }).await;
+    until_state(&handle, Some("waiting_for_session")).await;
+    forget(&fixture.dir, "entries");
+    let mut socket = timeout(
+        Duration::from_secs(20),
+        serve_handshake(&fixture.listener, 30.0),
+    )
+    .await
+    .unwrap();
+    send_heartbeat_response(&mut socket).await;
+    until_state(&handle, Some(first.kind)).await;
+    assert!(handle.line_state().unwrap().since_ms > first.since_ms);
+
+    forget(&fixture.dir, "entries");
+    drop(socket);
+    let mut socket = timeout(
+        Duration::from_secs(20),
+        serve_handshake(&fixture.listener, 30.0),
+    )
+    .await
+    .unwrap();
+    send_heartbeat_response(&mut socket).await;
+    until_state(&handle, None).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -550,6 +590,7 @@ async fn forced_logout_during_login_is_retried() {
     let waiter = Arc::clone(&handle);
     blocking(move || until_connected(&waiter)).await;
     serve_one(&handle, &mut socket, 8).await;
+    assert_eq!(state(&handle), Some("reconnected_after_forced_logout"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -562,6 +603,7 @@ async fn a_live_session_of_the_same_profile_is_waited_for() {
     let handle = Arc::new(fixture.start(WAIT));
     fixture.assert_no_connection(QUIET).await;
     assert!(!handle.thread.as_ref().unwrap().is_finished());
+    assert_eq!(state(&handle), Some("waiting_for_session"));
 
     live.mark_logged_out();
     drop(live);
@@ -569,6 +611,7 @@ async fn a_live_session_of_the_same_profile_is_waited_for() {
     let waiter = Arc::clone(&handle);
     blocking(move || until_connected(&waiter)).await;
     serve_one(&handle, &mut socket, 9).await;
+    assert_eq!(state(&handle), None);
 }
 
 async fn login_request(fixture: &Fixture) -> Socket {
@@ -623,6 +666,10 @@ async fn refused_login_latches_and_no_further_login_follows() {
     for stopped in [&*handle, &restarted] {
         let reason = stopped.stopped_reason().unwrap();
         assert!(reason.contains(latch.to_str().unwrap()), "{reason}");
+        let state = stopped.line_state().unwrap();
+        assert_eq!((state.kind, &state.cause), ("stopped", &reason));
+        let path = state.latch_path.unwrap();
+        assert!(path.starts_with(&fixture.dir) && path.is_file(), "{path:?}");
         let error = stopped.position(WAIT).unwrap_err().to_string();
         assert!(error.contains("stopped for good"), "{error}");
         assert!(error.contains(latch.to_str().unwrap()), "{error}");
@@ -646,6 +693,10 @@ async fn used_up_hourly_cap_waits_and_stays_private_to_this_session() {
         .assert_no_connection(Duration::from_millis(2500))
         .await;
     assert!(!handle.thread.as_ref().unwrap().is_finished());
+    let waiting = handle.line_state().unwrap();
+    assert_eq!(waiting.kind, "waiting_for_login_quota");
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(handle.line_state().unwrap().since_ms, waiting.since_ms);
 
     let registry = Registry::shared(&fixture.dir).unwrap();
     let mut uncapped = registry.reserve(&fixture.key("snapshot")).unwrap();
@@ -653,7 +704,7 @@ async fn used_up_hourly_cap_waits_and_stays_private_to_this_session() {
     uncapped.mark_logged_out();
     drop(uncapped);
 
-    forget_logins(&fixture.dir);
+    forget(&fixture.dir, "logins");
     let mut socket = timeout(
         Duration::from_secs(20),
         serve_handshake(&fixture.listener, 30.0),
@@ -664,6 +715,7 @@ async fn used_up_hourly_cap_waits_and_stays_private_to_this_session() {
     let waiter = Arc::clone(&handle);
     blocking(move || until_connected(&waiter)).await;
     serve_one(&handle, &mut socket, 7).await;
+    assert_eq!(state(&handle), None);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -678,6 +730,12 @@ async fn full_plant_cap_waits_instead_of_stopping() {
     let handle = fixture.start(WAIT);
     fixture.assert_no_connection(QUIET).await;
     assert!(!handle.thread.as_ref().unwrap().is_finished());
+    assert_eq!(state(&handle), Some("waiting_for_session"));
+    blocking(move || {
+        handle.stop();
+        assert_eq!(state(&handle), None);
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -779,6 +837,7 @@ async fn stop_logs_out_and_reads_as_stopped() {
     assert!(error.contains("stopped by the caller"), "{error}");
     assert!(!error.contains("for good"), "{error}");
     assert!(handle.stopped_reason().is_none());
+    assert_eq!(state(&handle), None);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

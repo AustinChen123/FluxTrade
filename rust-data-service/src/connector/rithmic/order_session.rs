@@ -6,7 +6,7 @@ use super::{
         wait_for_heartbeat,
     },
     order::{self, TradeRoute, TradeRouteEvent},
-    session::{LineStop, Plant},
+    session::{is_forced_logout, with_latch_path, LineState, LineStop, Plant},
     session_registry::Refusal,
     transport::{self, MaintenanceGuard, RithmicConnection},
 };
@@ -75,6 +75,23 @@ pub(super) fn is_retryable_order_session_error(error: &anyhow::Error) -> bool {
     })
 }
 
+pub(super) fn is_retried(error: &anyhow::Error) -> bool {
+    is_retryable_order_session_error(error) || is_forced_logout(error)
+}
+
+#[allow(dead_code)]
+pub(crate) fn failed_start_state(error: &anyhow::Error) -> Option<LineState> {
+    error
+        .chain()
+        .any(|source| source.is::<OrderSessionFailure>())
+        .then(|| LineState::stopped(error))
+}
+
+#[cfg(test)]
+pub(crate) fn latched_start_for_test(path: std::path::PathBuf) -> anyhow::Error {
+    classify_order_session_failure(Refusal::LoginRejectedLatched(path).into())
+}
+
 pub(super) async fn connect_and_prepare(
     profile: &str,
     account_id: Option<&str>,
@@ -137,6 +154,7 @@ async fn connect_and_prepare_runtime_guarded(
     UserType,
     Vec<TradeRoute>,
 )> {
+    let login = runtime.login.clone();
     let connect = async {
         if let Some(capture) = capture {
             transport::connect_with_maintenance_guard_and_capture(
@@ -157,7 +175,9 @@ async fn connect_and_prepare_runtime_guarded(
             .await
         }
     };
-    let mut connection = connect.await.map_err(classify_order_session_failure)?;
+    let mut connection = connect
+        .await
+        .map_err(|error| classify_order_session_failure(with_latch_path(error, &login)))?;
     wait_for_heartbeat(&mut connection, "ORDER")
         .await
         .map_err(classify_order_session_failure)?;

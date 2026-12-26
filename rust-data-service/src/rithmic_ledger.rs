@@ -71,7 +71,7 @@ mod order_pending;
 pub(crate) mod order_runtime;
 
 #[path = "connector/rithmic/order_session.rs"]
-mod order_session;
+pub(crate) mod order_session;
 
 #[path = "connector/rithmic/pnl_runtime.rs"]
 pub(crate) mod pnl_runtime;
@@ -94,7 +94,7 @@ pub(crate) mod protocol {
 
 #[path = "connector/rithmic/session.rs"]
 #[allow(dead_code)]
-mod session;
+pub(crate) mod session;
 
 #[path = "connector/rithmic/transport.rs"]
 #[allow(dead_code)]

@@ -1,12 +1,12 @@
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::{ensure, Context, Result};
 
-use super::session_registry::Refusal;
+use super::session_registry::{check_latch, Refusal};
 use super::{codec, protocol, transport::LOGOUT_BUDGET};
 use tokio::sync::Notify;
 
@@ -85,6 +85,40 @@ pub(crate) fn login_rejection(error: &anyhow::Error) -> Option<Option<u32>> {
     .then_some(fatal.provider_response_code)
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("{refusal}")]
+struct RefusedLogin {
+    refusal: Refusal,
+    #[source]
+    source: anyhow::Error,
+}
+
+pub(crate) fn with_latch_path(error: anyhow::Error, login: &LoginParameters) -> anyhow::Error {
+    if login_rejection(&error).is_none() {
+        return error;
+    }
+    let Some((dir, _)) = login.session_registry() else {
+        return error;
+    };
+    match check_latch(dir, login.user(), login.system_name()) {
+        Err(refusal @ Refusal::LoginRejectedLatched(_)) => RefusedLogin {
+            refusal,
+            source: error,
+        }
+        .into(),
+        _ => error,
+    }
+}
+
+fn refusal(error: &anyhow::Error) -> Option<&Refusal> {
+    error.chain().find_map(|source| {
+        source
+            .downcast_ref::<RefusedLogin>()
+            .map(|login| &login.refusal)
+            .or_else(|| source.downcast_ref())
+    })
+}
+
 pub(crate) fn failure_diagnostics(error: &anyhow::Error) -> (&'static str, Option<u32>) {
     error
         .chain()
@@ -159,11 +193,75 @@ pub(crate) enum ResponseDisposition {
     Failed(Vec<String>),
 }
 
+const STOPPED: &str = "stopped";
+const LOGIN_QUOTA: &str = "waiting_for_login_quota";
+const SESSION_WAIT: &str = "waiting_for_session";
+const FORCED_LOGOUT_OVER: &str = "reconnected_after_forced_logout";
+
+#[derive(Clone, Debug)]
+pub(crate) struct LineState {
+    pub(crate) kind: &'static str,
+    pub(crate) summary: &'static str,
+    pub(crate) cause: String,
+    pub(crate) latch_path: Option<PathBuf>,
+    pub(crate) since_ms: i64,
+}
+
+impl LineState {
+    fn new(kind: &'static str, summary: &'static str, cause: String) -> Self {
+        Self {
+            kind,
+            summary,
+            cause,
+            latch_path: None,
+            since_ms: chrono::Utc::now().timestamp_millis(),
+        }
+    }
+
+    pub(crate) fn stopped(error: &anyhow::Error) -> Self {
+        let (latch_path, summary) = match refusal(error) {
+            Some(Refusal::LoginRejectedLatched(path)) => (
+                Some(path.clone()),
+                "login refused; the latch stops ORDER and PNL",
+            ),
+            _ if login_rejection(error).is_some() => {
+                (None, "stopped for good: Rithmic refused the handshake")
+            }
+            _ => (None, "stopped for good; the log has the cause"),
+        };
+        Self {
+            latch_path,
+            ..Self::new(STOPPED, summary, format!("{error:#}"))
+        }
+    }
+
+    fn waiting(error: &anyhow::Error) -> Option<Self> {
+        let (kind, summary) = match refusal(error)? {
+            Refusal::LoginQuotaExhausted => (LOGIN_QUOTA, "waits for the hourly login quota"),
+            Refusal::PlantCapReached { .. } => (
+                SESSION_WAIT,
+                "waits: live or leftover sessions fill the session cap",
+            ),
+            Refusal::SameProfilePlantLive => (
+                SESSION_WAIT,
+                "waits: another session of this profile is live",
+            ),
+            Refusal::RegistryUnavailable(_) => {
+                (SESSION_WAIT, "waits: the session registry is unavailable")
+            }
+            Refusal::LoginRejectedLatched(_) => return None,
+        };
+        Some(Self::new(kind, summary, format!("{error:#}")))
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct LineStop {
     asked: Notify,
     login_sent: AtomicBool,
     login_done: Notify,
+    forced_logout: AtomicBool,
+    state: Mutex<Option<LineState>>,
 }
 
 impl LineStop {
@@ -171,8 +269,57 @@ impl LineStop {
         self.asked.notify_one();
     }
 
-    pub(crate) async fn watch_login<T>(&self, connect: impl Future<Output = T>) -> T {
+    pub(crate) fn state(&self) -> Option<LineState> {
+        self.lock_state().clone()
+    }
+
+    pub(crate) fn stopped_reason(&self) -> Option<String> {
+        self.state()
+            .filter(|state| state.kind == STOPPED)
+            .map(|state| state.cause)
+    }
+
+    pub(crate) fn stopped_for_good(&self, error: &anyhow::Error) {
+        *self.lock_state() = Some(LineState::stopped(error));
+    }
+
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, Option<LineState>> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn connected(&self) {
+        let forced = self.forced_logout.swap(false, Ordering::AcqRel);
+        *self.lock_state() = forced.then(|| {
+            LineState::new(
+                FORCED_LOGOUT_OVER,
+                "is connected again after a ForcedLogout",
+                "Rithmic forced the session to log out; the line is connected again".into(),
+            )
+        });
+    }
+
+    fn waiting(&self, error: &anyhow::Error) {
+        let mut state = self.lock_state();
+        let mut next = LineState::waiting(error);
+        if let (Some(old), Some(new)) = (state.as_ref(), next.as_mut()) {
+            if old.kind == new.kind {
+                new.since_ms = old.since_ms;
+            }
+        }
+        *state = next;
+    }
+
+    pub(crate) async fn watch_login<T>(
+        &self,
+        connect: impl Future<Output = Result<T>>,
+        retryable: fn(&anyhow::Error) -> bool,
+    ) -> Result<T> {
         let result = connect.await;
+        match &result {
+            Ok(_) => self.connected(),
+            Err(error) if retryable(error) => self.waiting(error),
+            Err(error) => self.stopped_for_good(error),
+        }
         self.login_sent.store(false, Ordering::Release);
         self.login_done.notify_waiters();
         result
@@ -183,6 +330,7 @@ impl LineStop {
         if self.login_sent.load(Ordering::Acquire) {
             let _ = tokio::time::timeout(LOGOUT_BUDGET, self.login_done.notified()).await;
         }
+        *self.lock_state() = None;
     }
 }
 
@@ -481,6 +629,9 @@ impl RithmicSession {
         expect_template(frame, FORCED_LOGOUT)?;
         let _: protocol::ForcedLogout = codec::decode(frame)?;
         self.state = SessionState::Failed;
+        if let Some(stop) = &self.login.stop {
+            stop.forced_logout.store(true, Ordering::Release);
+        }
         Err(FatalSessionError::new(
             "Rithmic forced the session to log out",
             SessionFailureReason::ForcedLogout,
@@ -1293,5 +1444,73 @@ mod tests {
             Plant::Ticker,
         )
         .is_err());
+    }
+
+    #[test]
+    fn each_wait_and_each_stop_has_one_fixed_text_of_its_own() {
+        let detail = || "PRIVATE".to_string();
+        let handshake =
+            |reason| anyhow::Error::from(FatalSessionError::new(detail(), reason, None));
+        let forced = LineStop::default();
+        forced.forced_logout.store(true, Ordering::Release);
+        forced.connected();
+        let waits = [
+            Refusal::LoginQuotaExhausted,
+            Refusal::PlantCapReached {
+                live: 0,
+                residual: 3,
+            },
+            Refusal::SameProfilePlantLive,
+            Refusal::RegistryUnavailable(detail()),
+        ]
+        .map(|refusal| LineState::waiting(&anyhow::Error::from(refusal)).unwrap());
+        let stops = [
+            Refusal::LoginRejectedLatched(detail().into()).into(),
+            handshake(SessionFailureReason::ResponseCodeRejected),
+            handshake(SessionFailureReason::HeartbeatIntervalMissing),
+        ]
+        .map(|error| LineState::stopped(&error));
+        let states: Vec<_> = waits
+            .into_iter()
+            .chain(stops)
+            .chain(forced.state())
+            .map(|state| (state.kind, state.summary))
+            .collect();
+        assert_eq!(
+            states,
+            [
+                (LOGIN_QUOTA, "waits for the hourly login quota"),
+                (
+                    SESSION_WAIT,
+                    "waits: live or leftover sessions fill the session cap"
+                ),
+                (
+                    SESSION_WAIT,
+                    "waits: another session of this profile is live"
+                ),
+                (SESSION_WAIT, "waits: the session registry is unavailable"),
+                (STOPPED, "login refused; the latch stops ORDER and PNL"),
+                (STOPPED, "stopped for good: Rithmic refused the handshake"),
+                (STOPPED, "stopped for good; the log has the cause"),
+                (
+                    FORCED_LOGOUT_OVER,
+                    "is connected again after a ForcedLogout"
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_wait_keeps_its_start_until_its_kind_changes_or_it_ends() {
+        let line = LineStop::default();
+        let since = || line.state().unwrap().since_ms;
+        line.waiting(&Refusal::LoginQuotaExhausted.into());
+        line.lock_state().as_mut().unwrap().since_ms = 1;
+        line.waiting(&Refusal::LoginQuotaExhausted.into());
+        assert_eq!(since(), 1);
+        line.waiting(&Refusal::SameProfilePlantLive.into());
+        assert!(since() > 1);
+        line.waiting(&anyhow::anyhow!("connection reset"));
+        assert!(line.state().is_none());
     }
 }

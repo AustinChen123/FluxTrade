@@ -172,6 +172,9 @@ fn a_stopped_session_and_a_reconnecting_one_read_differently() {
             py.allow_threads(|| thread::sleep(Duration::from_millis(10)));
         }
         assert!(stopped.stopped_reason().unwrap().contains(cause));
+        let state = stopped.line_state().unwrap();
+        assert_eq!((state.kind, state.latch_path), ("stopped", None));
+        assert!(state.cause.contains(cause));
         let error = stopped.position(py, 1.0).err().unwrap().to_string();
         assert!(error.contains("stopped for good"), "{error}");
         assert!(error.contains(cause), "{error}");
@@ -181,6 +184,7 @@ fn a_stopped_session_and_a_reconnecting_one_read_differently() {
     Python::with_gil(|py| {
         let reconnecting = reconnecting.borrow(py);
         assert!(reconnecting.stopped_reason().is_none());
+        assert!(reconnecting.line_state().is_none());
         let error = reconnecting.position(py, 1.0).err().unwrap().to_string();
         assert!(error.contains("reconnecting"), "{error}");
         assert!(!error.contains("stopped"), "{error}");

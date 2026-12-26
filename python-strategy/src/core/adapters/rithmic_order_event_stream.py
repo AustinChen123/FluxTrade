@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import logging
 import threading
 from collections.abc import Callable
 from logging import Logger
-from typing import Any, Protocol
+from pathlib import PurePath
+from typing import TYPE_CHECKING, Any, Protocol
 
+from src.core.book_writer import raise_alert
 from src.core.interfaces.exchange import ExchangeOrderEvent
 from src.core.notifications import NotificationSink
 from src.core.ops_diagnostic_dispatcher import OpsDiagnosticDispatcher
+from src.core.position_book import SnapshotMark
 from src.core.safe_diagnostics import diagnostic_from_exception
 
 from .rithmic_adapter import (
@@ -17,7 +21,33 @@ from .rithmic_adapter import (
     RithmicUnmappedOrderEvent,
 )
 
+if TYPE_CHECKING:
+    from .rithmic_native_types import RithmicLineState
+
 _SAFE_ACTIONS = frozenset({"applied", "applied_position_cache_failed"})
+
+
+def alert_line_change(
+    sink: NotificationSink | None,
+    line: str,
+    state: RithmicLineState | None,
+    last: object,
+) -> object:
+    if state is None:
+        return None
+    stopped = state.kind == "stopped"
+    current = (
+        state.kind,
+        (state.latch_path or state.cause) if stopped else state.since_ms,
+    )
+    if current == last:
+        return current
+    text = f"{line} {state.summary}"
+    if state.latch_path is not None:
+        text += f": {PurePath(state.latch_path).parent}/login-rejected.*.json"
+    logging.getLogger(__name__).error("%s line state: %s", line, state.cause)
+    raise_alert(sink, "rithmic_line_state", text)
+    return current
 
 
 class RithmicOrderEventAdapter(Protocol):
@@ -67,6 +97,17 @@ class RithmicOrderEventStreamService:
         self._logger = logger
         self.notification_sink = notification_sink
         self._diagnostic_dispatcher = diagnostic_dispatcher
+        self._live_snapshot: SnapshotMark | None = None
+
+    def live_snapshot_applied(self, mark: SnapshotMark) -> None:
+        self._live_snapshot = mark
+
+    def _in_live_snapshot(self, event: ExchangeOrderEvent) -> bool:
+        mark = self._live_snapshot
+        if mark is None:
+            return False
+        raw = event.raw or {}
+        return mark.covers(event, raw["native_runtime"], raw["native_sequence"])
 
     def start(self, *, halt_on_failure: bool = True) -> bool:
         try:
@@ -96,6 +137,8 @@ class RithmicOrderEventStreamService:
                 event = self._adapter.poll_order_event()
                 if event is None:
                     self._stop_event.wait(0.05)
+                    continue
+                if self._in_live_snapshot(event):
                     continue
                 self._assert_runtime_leadership()
                 result = self._process_event(event)

@@ -1,6 +1,6 @@
 use super::{
     rithmic_ledger::{PyLedgerAccountSummary, PyLedgerPosition},
-    rithmic_order::seconds,
+    rithmic_order::{seconds, PyLineState},
 };
 use crate::rithmic_ledger::pnl_runtime::{PnlPositions, PnlRuntimeHandle};
 use pyo3::{exceptions::PyRuntimeError, prelude::*};
@@ -65,7 +65,12 @@ impl PyPnlClient {
 
     #[getter]
     fn stopped_reason(&self) -> Option<String> {
-        self.runtime().stopped_reason().map(str::to_string)
+        self.runtime().stopped_reason()
+    }
+
+    #[getter]
+    fn line_state(&self) -> Option<PyLineState> {
+        self.runtime().line_state().map(PyLineState::from)
     }
 
     fn position(&self, py: Python<'_>, time_limit: f64) -> PyResult<PyPnlPositions> {

@@ -3,8 +3,8 @@ use super::{
     ledger::{self, AccountIdentity, AccountSummarySnapshot, InstrumentPositionSnapshot},
     ledger_runtime::{accept_pnl_event, wait_for_heartbeat, PNL_SNAPSHOT_KEY, SNAPSHOT_TIMEOUT},
     logout_finisher, protocol,
-    session::{self, LineStop, LoginParameters, Plant},
-    session_registry::{check_latch, Refusal},
+    session::{self, LineState, LineStop, Plant},
+    session_registry::Refusal,
     transport::{self, ConnectionEvent, RithmicConnection},
 };
 use anyhow::{Context, Result};
@@ -12,7 +12,7 @@ use chrono::{DateTime, Utc};
 use std::collections::{HashSet, VecDeque};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc as std_mpsc, Arc, Mutex, OnceLock};
+use std::sync::{mpsc as std_mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -41,7 +41,6 @@ enum Command {
 pub(crate) struct PnlRuntimeHandle {
     commands: mpsc::Sender<Command>,
     connected: Arc<AtomicBool>,
-    stopped: Arc<OnceLock<String>>,
     closed: AtomicBool,
     stop: Arc<LineStop>,
     thread: Option<JoinHandle<()>>,
@@ -76,11 +75,8 @@ impl PnlRuntimeHandle {
         let (commands, receiver) = mpsc::channel(8);
         let connected = Arc::new(AtomicBool::new(false));
         let thread_connected = Arc::clone(&connected);
-        let stopped = Arc::new(OnceLock::new());
-        let thread_stopped = Arc::clone(&stopped);
         let stop = Arc::<LineStop>::default();
         let thread_stop = Arc::clone(&stop);
-        let unbuilt = Arc::clone(&stopped);
         let (done_tx, done) = std_mpsc::channel::<()>();
         let thread = thread::Builder::new()
             .name("rithmic-pnl-runtime".to_string())
@@ -93,9 +89,8 @@ impl PnlRuntimeHandle {
                     timeout,
                     receiver,
                     Arc::clone(&thread_connected),
-                    thread_stopped,
                     finisher,
-                    move || stop.watch_login(connect(Arc::clone(stop))),
+                    move || stop.watch_login(connect(Arc::clone(stop)), retryable),
                     now,
                 );
                 let task = async {
@@ -116,7 +111,9 @@ impl PnlRuntimeHandle {
                     Ok(runtime) => runtime.block_on(task),
                     Err(error) => {
                         warn!(%error, "Rithmic PNL runtime could not be built");
-                        let _ = unbuilt.set(format!("runtime could not be built: {error}"));
+                        stop.stopped_for_good(&anyhow::anyhow!(
+                            "runtime could not be built: {error}"
+                        ));
                     }
                 }
             })
@@ -124,7 +121,6 @@ impl PnlRuntimeHandle {
         Ok(Self {
             commands,
             connected,
-            stopped,
             closed: AtomicBool::new(false),
             stop,
             thread: Some(thread),
@@ -138,8 +134,13 @@ impl PnlRuntimeHandle {
     }
 
     #[allow(dead_code)]
-    pub(crate) fn stopped_reason(&self) -> Option<&str> {
-        self.stopped.get().map(String::as_str)
+    pub(crate) fn stopped_reason(&self) -> Option<String> {
+        self.stop.stopped_reason()
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn line_state(&self) -> Option<LineState> {
+        self.stop.state()
     }
 
     #[allow(dead_code)]
@@ -208,7 +209,6 @@ impl PnlRuntimeHandle {
         let handle = Self {
             commands,
             connected: Arc::new(AtomicBool::new(connected)),
-            stopped: Arc::default(),
             closed: AtomicBool::new(false),
             stop: Arc::clone(&stop),
             thread: Some(thread::spawn(|| {})),
@@ -263,22 +263,9 @@ async fn connect(runtime: config::RuntimeConfig, stop: Arc<LineStop>) -> Result<
         transport::maintenance_guard(),
     )
     .await
-    .map_err(|error| with_latch_path(error, &login))?;
+    .map_err(|error| session::with_latch_path(error, &login))?;
     wait_for_heartbeat(&mut connection, "PNL").await?;
     Ok(connection)
-}
-
-fn with_latch_path(error: anyhow::Error, login: &LoginParameters) -> anyhow::Error {
-    if session::login_rejection(&error).is_none() {
-        return error;
-    }
-    let Some((dir, _)) = login.session_registry() else {
-        return error;
-    };
-    match check_latch(dir, login.user(), login.system_name()) {
-        Err(refusal @ Refusal::LoginRejectedLatched(_)) => error.context(refusal.to_string()),
-        _ => error,
-    }
 }
 
 fn retryable(error: &anyhow::Error) -> bool {
@@ -336,7 +323,6 @@ async fn run<C, F, N>(
     timeout: Duration,
     mut commands: mpsc::Receiver<Command>,
     connected: Arc<AtomicBool>,
-    stopped: Arc<OnceLock<String>>,
     finisher: Option<&'static logout_finisher::Finisher>,
     mut connect: C,
     now: N,
@@ -396,7 +382,6 @@ async fn run<C, F, N>(
             }
             Err(error) => {
                 warn!(%error, "Rithmic PNL connect failed fatally; stopping the PNL session");
-                let _ = stopped.set(format!("{error:#}"));
                 return;
             }
         }

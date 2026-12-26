@@ -7,9 +7,9 @@ use super::{
     order_dispatch::{begin_command, reject_command, Command, Reply},
     order_event::{self, OrderEvent},
     order_pending::{self, fail_pending, pending_expired, Pending},
-    order_session::{connect_and_prepare, is_retryable_order_session_error},
+    order_session::{connect_and_prepare, is_retried},
     profile_lock::ProfileLease,
-    session::{is_forced_logout, LineStop},
+    session::{is_forced_logout, LineState, LineStop},
     transport::{
         self, heartbeat_establishes_stability, is_retryable_connection_error, maintenance_active,
         maintenance_retry_delay, ConnectionEvent, RithmicConnection,
@@ -41,7 +41,7 @@ use super::order_pending::{
 };
 #[cfg(test)]
 use super::order_session::{
-    connect_and_prepare_runtime, connect_and_prepare_runtime_with_capture,
+    connect_and_prepare_runtime, connect_and_prepare_runtime_with_capture, failed_start_state,
     retryable_order_session_failure, SUBSCRIBE_KEY, TRADE_ROUTES_KEY,
 };
 
@@ -93,10 +93,16 @@ impl OrderRuntimeHandle {
                 async move { connect_and_prepare(&profile, account_id.as_deref(), stop).await }
             },
             Utc::now,
+            STARTUP_TIMEOUT,
         )
     }
 
-    fn spawn<C, F, N>(lease: ProfileLease, mut connect: C, now: N) -> Result<Self>
+    fn spawn<C, F, N>(
+        lease: ProfileLease,
+        mut connect: C,
+        now: N,
+        startup_timeout: Duration,
+    ) -> Result<Self>
     where
         C: FnMut(Arc<LineStop>) -> F + Send + 'static,
         F: Future<
@@ -130,7 +136,8 @@ impl OrderRuntimeHandle {
                     thread_generation,
                     ready_tx,
                     finisher,
-                    move || stop.watch_login(connect(Arc::clone(stop))),
+                    Arc::clone(stop),
+                    move || stop.watch_login(connect(Arc::clone(stop)), is_retried),
                     now,
                 );
                 tokio::select! {
@@ -156,7 +163,7 @@ impl OrderRuntimeHandle {
         })
         .context("failed to start Rithmic order runtime thread")?;
 
-        match ready_rx.recv_timeout(STARTUP_TIMEOUT) {
+        match ready_rx.recv_timeout(startup_timeout) {
             Ok(Ok(())) => {}
             Ok(Err(error)) => {
                 let _ = thread.join();
@@ -164,6 +171,7 @@ impl OrderRuntimeHandle {
             }
             Err(error) => {
                 let _ = command_tx.blocking_send(Command::Shutdown);
+                stop.ask();
                 let _ = thread.join();
                 return Err(error).context("Rithmic order runtime startup timed out");
             }
@@ -188,6 +196,10 @@ impl OrderRuntimeHandle {
     /// between two observations means the session reconnected in between.
     pub(crate) fn connection_generation(&self) -> u64 {
         self.generation.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn line_state(&self) -> Option<LineState> {
+        self.stop.state()
     }
 
     pub(crate) fn stop(&self) {
@@ -405,6 +417,7 @@ async fn run_with_connector<C, F, N>(
     generation: Arc<AtomicU64>,
     ready: Reply<()>,
     finisher: Option<&'static logout_finisher::Finisher>,
+    line: Arc<LineStop>,
     mut connect: C,
     maintenance_now: N,
 ) where
@@ -462,6 +475,7 @@ async fn run_with_connector<C, F, N>(
                         maintenance_now: &maintenance_now,
                         generation: &generation,
                         event_sequence: &event_sequence,
+                        line: &line,
                     },
                 )
                 .await;
@@ -493,7 +507,7 @@ async fn run_with_connector<C, F, N>(
             }
             Err(error) => {
                 connected.store(false, Ordering::Release);
-                if !is_retryable_order_session_error(&error) && !is_forced_logout(&error) {
+                if !is_retried(&error) {
                     warn!(%error, "Rithmic order runtime preparation failed fatally; stopping runtime");
                     if let Some(ready) = ready.take() {
                         let _ = ready.send(Err(error));
@@ -544,6 +558,7 @@ struct ConnectedPolicy<'a, N> {
     maintenance_now: &'a N,
     generation: &'a AtomicU64,
     event_sequence: &'a AtomicU64,
+    line: &'a LineStop,
 }
 
 async fn run_connected<N>(
@@ -674,7 +689,7 @@ where
                         Err(error)
                     }
                     Err(error) => {
-                        return read_failure(error, maintenance(), heartbeat_confirmations, &mut in_flight, events);
+                        return read_failure(error, maintenance(), heartbeat_confirmations, &mut in_flight, events, policy.line);
                     }
                 };
                 if let Err(error) = handled {
@@ -785,6 +800,7 @@ fn read_failure(
     heartbeat_confirmations: u32,
     in_flight: &mut InFlight,
     events: &std_mpsc::Sender<Result<OrderEvent>>,
+    line: &LineStop,
 ) -> ConnectedExit {
     if maintenance {
         in_flight.fail(MAINTENANCE_UNKNOWN);
@@ -796,6 +812,7 @@ fn read_failure(
         return retry_exit(heartbeat_confirmations);
     }
     warn!(%error, "Rithmic order session failed fatally; stopping runtime");
+    line.stopped_for_good(&error);
     let _ = events.send(Err(
         error.context("Rithmic order session terminated without reconnect")
     ));
@@ -1352,6 +1369,7 @@ mod tests {
             Arc::new(AtomicU64::new(0)),
             std_mpsc::sync_channel(1).0,
             None,
+            Arc::default(),
             move || {
                 connect_calls.fetch_add(1, Ordering::SeqCst);
                 let runtime = RuntimeConfig {
@@ -1407,6 +1425,7 @@ mod tests {
             Arc::clone(&generation),
             ready_tx,
             None,
+            Arc::default(),
             move || {
                 runtime_calls.fetch_add(1, Ordering::SeqCst);
                 async {
@@ -1546,6 +1565,7 @@ mod tests {
             generation,
             ready_tx,
             None,
+            Arc::default(),
             {
                 let url = url.clone();
                 let login = login.clone();
@@ -1647,6 +1667,7 @@ mod tests {
             Arc::clone(&generation),
             ready_tx,
             None,
+            Arc::default(),
             move || {
                 runtime_calls.fetch_add(1, Ordering::SeqCst);
                 async {
@@ -1786,6 +1807,7 @@ mod tests {
             runtime_generation,
             ready_tx,
             None,
+            Arc::default(),
             move || -> Pin<Box<dyn Future<Output = ConnectOutput> + Send>> {
                 let attempt = runtime_calls.fetch_add(1, Ordering::SeqCst);
                 if attempt == 0 {
@@ -1886,6 +1908,7 @@ mod tests {
             Arc::clone(&generation),
             ready_tx,
             None,
+            Arc::default(),
             move || {
                 runtime_calls.fetch_add(1, Ordering::SeqCst);
                 async {
@@ -1962,6 +1985,7 @@ mod tests {
             Arc::clone(&generation),
             ready_tx,
             None,
+            Arc::default(),
             move || {
                 let runtime = RuntimeConfig {
                     url: url.clone(),
@@ -2064,6 +2088,7 @@ mod tests {
             runtime_generation,
             ready_tx,
             None,
+            Arc::default(),
             move || {
                 let runtime = RuntimeConfig {
                     url: url.clone(),
@@ -2674,6 +2699,7 @@ mod tests {
             runtime_generation,
             ready_tx,
             None,
+            Arc::default(),
             move || {
                 let capture_for_attempt = capture_for_connect.clone();
                 let runtime = RuntimeConfig {
@@ -4047,6 +4073,7 @@ mod tests {
                     Arc::clone(&generation),
                     std_mpsc::sync_channel(1).0,
                     None,
+                    Arc::default(),
                     move || {
                         let first = counted.fetch_add(1, Ordering::AcqRel) == 0;
                         let runtime = RuntimeConfig {
@@ -5037,6 +5064,7 @@ mod tests {
                 };
                 let generation = AtomicU64::new(1);
                 let event_sequence = AtomicU64::new(0);
+                let line = LineStop::default();
                 let actor = run_connected(
                     &mut connection,
                     &account,
@@ -5049,6 +5077,7 @@ mod tests {
                         maintenance_now: &maintenance_now,
                         generation: &generation,
                         event_sequence: &event_sequence,
+                        line: &line,
                     },
                 );
                 let trigger = async {
@@ -5178,6 +5207,7 @@ mod tests {
                     maintenance_now: &outside_maintenance,
                     generation: &AtomicU64::new(0),
                     event_sequence: &AtomicU64::new(0),
+                    line: &LineStop::default(),
                 },
             )
             .await;

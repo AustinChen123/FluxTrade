@@ -51,12 +51,23 @@ class RithmicPnlPositions(Protocol):
     account_summary: RithmicLedgerAccountSummary | None
 
 
+class RithmicLineState(Protocol):
+    kind: str
+    summary: str
+    cause: str
+    latch_path: str | None
+    since_ms: int
+
+
 class RithmicPnlClient(Protocol):
     @property
     def is_connected(self) -> bool: ...
 
     @property
     def stopped_reason(self) -> str | None: ...
+
+    @property
+    def line_state(self) -> RithmicLineState | None: ...
 
     def position(self, time_limit: float) -> RithmicPnlPositions: ...
 
@@ -91,6 +102,9 @@ class RithmicOrderClient(Protocol):
 
     @property
     def is_connected(self) -> bool: ...
+
+    @property
+    def line_state(self) -> RithmicLineState | None: ...
 
     def connection_generation(self) -> int: ...
 
