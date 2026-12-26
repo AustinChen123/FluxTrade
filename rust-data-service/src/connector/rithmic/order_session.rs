@@ -6,12 +6,12 @@ use super::{
         wait_for_heartbeat,
     },
     order::{self, TradeRoute, TradeRouteEvent},
-    session::Plant,
+    session::{LineStop, Plant},
     session_registry::Refusal,
     transport::{self, MaintenanceGuard, RithmicConnection},
 };
 use anyhow::Result;
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
 pub(super) const TRADE_ROUTES_KEY: &str = "fluxtrade-order-routes";
@@ -78,14 +78,16 @@ pub(super) fn is_retryable_order_session_error(error: &anyhow::Error) -> bool {
 pub(super) async fn connect_and_prepare(
     profile: &str,
     account_id: Option<&str>,
+    stop: Arc<LineStop>,
 ) -> Result<(
     RithmicConnection,
     AccountIdentity,
     UserType,
     Vec<TradeRoute>,
 )> {
-    let runtime = config::load(profile, Plant::Order)
+    let mut runtime = config::load(profile, Plant::Order)
         .map_err(|error| mark_order_session_failure(error, OrderSessionDisposition::Fatal))?;
+    runtime.login = runtime.login.with_stop(stop);
     connect_and_prepare_runtime_guarded(runtime, account_id, transport::maintenance_guard(), None)
         .await
 }

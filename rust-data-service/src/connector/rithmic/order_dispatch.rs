@@ -57,6 +57,11 @@ pub(super) enum Command {
         deadline: Instant,
         reply: Reply<(OrderStage, u64)>,
     },
+    ResumeSubmissions {
+        generation: u64,
+        sequence: u64,
+        reply: Reply<bool>,
+    },
     Shutdown,
 }
 
@@ -296,7 +301,9 @@ pub(super) async fn begin_command(
                 reply,
             }))
         }
-        Command::Snapshot { .. } | Command::Shutdown => Ok(None),
+        Command::Snapshot { .. } | Command::ResumeSubmissions { .. } | Command::Shutdown => {
+            Ok(None)
+        }
     }
 }
 
@@ -339,6 +346,9 @@ pub(super) fn reject_command(command: Command, message: &str) {
             let _ = reply.send(Err(anyhow::anyhow!(message.to_string())));
         }
         Command::Snapshot { reply, .. } => {
+            let _ = reply.send(Err(anyhow::anyhow!(message.to_string())));
+        }
+        Command::ResumeSubmissions { reply, .. } => {
             let _ = reply.send(Err(anyhow::anyhow!(message.to_string())));
         }
         Command::Shutdown => {}

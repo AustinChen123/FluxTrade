@@ -1,10 +1,14 @@
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{ensure, Context, Result};
 
 use super::session_registry::Refusal;
-use super::{codec, protocol};
+use super::{codec, protocol, transport::LOGOUT_BUDGET};
+use tokio::sync::Notify;
 
 #[derive(Debug, thiserror::Error)]
 #[error("{message}")]
@@ -89,6 +93,10 @@ pub(crate) fn failure_diagnostics(error: &anyhow::Error) -> (&'static str, Optio
         .unwrap_or(("unclassified", None))
 }
 
+pub(crate) fn is_forced_logout(error: &anyhow::Error) -> bool {
+    failure_diagnostics(error).0 == SessionFailureReason::ForcedLogout.as_str()
+}
+
 pub(crate) fn is_retryable_session_error(error: &anyhow::Error) -> bool {
     error
         .chain()
@@ -151,6 +159,33 @@ pub(crate) enum ResponseDisposition {
     Failed(Vec<String>),
 }
 
+#[derive(Default)]
+pub(crate) struct LineStop {
+    asked: Notify,
+    login_sent: AtomicBool,
+    login_done: Notify,
+}
+
+impl LineStop {
+    pub(crate) fn ask(&self) {
+        self.asked.notify_one();
+    }
+
+    pub(crate) async fn watch_login<T>(&self, connect: impl Future<Output = T>) -> T {
+        let result = connect.await;
+        self.login_sent.store(false, Ordering::Release);
+        self.login_done.notify_waiters();
+        result
+    }
+
+    pub(crate) async fn end_line(&self) {
+        self.asked.notified().await;
+        if self.login_sent.load(Ordering::Acquire) {
+            let _ = tokio::time::timeout(LOGOUT_BUDGET, self.login_done.notified()).await;
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct LoginParameters {
     user: String,
@@ -162,6 +197,7 @@ pub(crate) struct LoginParameters {
     session_registry: Option<(PathBuf, String)>,
     aggregated_quotes: Option<bool>,
     hourly_login_cap: Option<usize>,
+    stop: Option<Arc<LineStop>>,
 }
 
 impl LoginParameters {
@@ -177,6 +213,11 @@ impl LoginParameters {
 
     pub(crate) fn with_hourly_login_cap(mut self, cap: usize) -> Self {
         self.hourly_login_cap = Some(cap);
+        self
+    }
+
+    pub(crate) fn with_stop(mut self, stop: Arc<LineStop>) -> Self {
+        self.stop = Some(stop);
         self
     }
 
@@ -235,6 +276,7 @@ impl LoginParameters {
             session_registry: None,
             aggregated_quotes: None,
             hourly_login_cap: None,
+            stop: None,
         })
     }
 }
@@ -320,6 +362,9 @@ impl RithmicSession {
             aggregated_quotes: self.login.aggregated_quotes,
         })?;
         self.state = SessionState::AwaitingLogin;
+        if let Some(stop) = &self.login.stop {
+            stop.login_sent.store(true, Ordering::Release);
+        }
         Ok(frame)
     }
 

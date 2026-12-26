@@ -94,6 +94,10 @@ class RithmicOrderClient(Protocol):
 
     def connection_generation(self) -> int: ...
 
+    def stop(self) -> None: ...
+
+    def resume_submissions(self, generation: int, sequence: int) -> bool: ...
+
     def submit(
         self,
         client_order_id: str,

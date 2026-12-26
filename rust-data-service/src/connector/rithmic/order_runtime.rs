@@ -9,6 +9,7 @@ use super::{
     order_pending::{self, fail_pending, pending_expired, Pending},
     order_session::{connect_and_prepare, is_retryable_order_session_error},
     profile_lock::ProfileLease,
+    session::{is_forced_logout, LineStop},
     transport::{
         self, heartbeat_establishes_stability, is_retryable_connection_error, maintenance_active,
         maintenance_retry_delay, ConnectionEvent, RithmicConnection,
@@ -62,6 +63,7 @@ pub(crate) struct OrderRuntimeHandle {
     // Python owned-order recovery detect a reconnect without missing a fast
     // disconnect/reconnect flap the way a momentary `connected` bool would.
     generation: Arc<AtomicU64>,
+    stop: Arc<LineStop>,
     thread: Option<JoinHandle<()>>,
     done: Mutex<std_mpsc::Receiver<()>>,
     command_timeout: Duration,
@@ -82,7 +84,31 @@ fn spawn_runtime_thread(
 
 impl OrderRuntimeHandle {
     pub(crate) fn start(profile: String, account_id: Option<String>) -> Result<Self> {
-        let _lease = ProfileLease::acquire(&profile)?;
+        let lease = ProfileLease::acquire(&profile)?;
+        Self::spawn(
+            lease,
+            move |stop| {
+                let profile = profile.clone();
+                let account_id = account_id.clone();
+                async move { connect_and_prepare(&profile, account_id.as_deref(), stop).await }
+            },
+            Utc::now,
+        )
+    }
+
+    fn spawn<C, F, N>(lease: ProfileLease, mut connect: C, now: N) -> Result<Self>
+    where
+        C: FnMut(Arc<LineStop>) -> F + Send + 'static,
+        F: Future<
+            Output = Result<(
+                RithmicConnection,
+                AccountIdentity,
+                UserType,
+                Vec<TradeRoute>,
+            )>,
+        >,
+        N: Fn() -> chrono::DateTime<Utc> + Send + 'static,
+    {
         let (command_tx, command_rx) = mpsc::channel(8);
         let (event_tx, event_rx) = std_mpsc::channel();
         let (ready_tx, ready_rx) = std_mpsc::sync_channel(1);
@@ -90,20 +116,28 @@ impl OrderRuntimeHandle {
         let thread_connected = Arc::clone(&connected);
         let generation = Arc::new(AtomicU64::new(0));
         let thread_generation = Arc::clone(&generation);
+        let stop = Arc::<LineStop>::default();
+        let thread_stop = Arc::clone(&stop);
         let (thread, done) = spawn_runtime_thread(move || {
             let build_error = ready_tx.clone();
-            let task = |finisher| {
-                run(
-                    profile,
-                    account_id,
-                    _lease,
+            let stop = &thread_stop;
+            let task = |finisher| async move {
+                let line = run_with_connector(
+                    lease,
                     command_rx,
                     event_tx,
-                    thread_connected,
+                    Arc::clone(&thread_connected),
                     thread_generation,
                     ready_tx,
                     finisher,
-                )
+                    move || stop.watch_login(connect(Arc::clone(stop))),
+                    now,
+                );
+                tokio::select! {
+                    biased;
+                    () = stop.end_line() => thread_connected.store(false, Ordering::Release),
+                    () = line => {}
+                }
             };
             // Sockets bind to the runtime that creates them, so a handed-off logout can finish there.
             if let Some(finisher) = logout_finisher::global() {
@@ -139,6 +173,7 @@ impl OrderRuntimeHandle {
             events: Mutex::new(event_rx),
             connected,
             generation,
+            stop,
             thread: Some(thread),
             done: Mutex::new(done),
             command_timeout: COMMAND_TIMEOUT,
@@ -153,6 +188,22 @@ impl OrderRuntimeHandle {
     /// between two observations means the session reconnected in between.
     pub(crate) fn connection_generation(&self) -> u64 {
         self.generation.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn stop(&self) {
+        self.stop.ask();
+        let done = self.done.lock().unwrap_or_else(|error| error.into_inner());
+        if let Err(std_mpsc::RecvTimeoutError::Timeout) = done.recv_timeout(DROP_JOIN_BOUND) {
+            warn!(bound = ?DROP_JOIN_BOUND, "Rithmic order runtime did not stop within the bound");
+        }
+    }
+
+    pub(crate) fn resume_submissions(&self, generation: u64, sequence: u64) -> Result<bool> {
+        self.request(|_, reply| Command::ResumeSubmissions {
+            generation,
+            sequence,
+            reply,
+        })
     }
 
     pub(crate) fn submit(&self, order: NewOrder) -> Result<OrderAck> {
@@ -249,7 +300,13 @@ impl OrderRuntimeHandle {
     fn request<T>(&self, command: impl FnOnce(Instant, Reply<T>) -> Command) -> Result<T> {
         self.begin_request(command)?
             .recv_timeout(self.command_timeout)
-            .context("Rithmic order command timed out")?
+            .map_err(|error| {
+                let message = match error {
+                    std_mpsc::RecvTimeoutError::Timeout => "Rithmic order command timed out",
+                    std_mpsc::RecvTimeoutError::Disconnected => "Rithmic order runtime stopped",
+                };
+                anyhow::Error::new(error).context(message)
+            })?
     }
 
     fn begin_request<T>(
@@ -262,6 +319,7 @@ impl OrderRuntimeHandle {
         self.commands
             .blocking_send(command(deadline, reply_tx))
             .map_err(|_| anyhow::anyhow!("Rithmic order runtime stopped"))?;
+        ensure!(!self.commands.is_closed(), "Rithmic order runtime stopped");
         Ok(reply_rx)
     }
 }
@@ -280,31 +338,36 @@ pub(crate) struct ScriptedSnapshot {
 impl OrderRuntimeHandle {
     pub(crate) fn scripted(command_timeout: Duration) -> (Self, ScriptedCommands) {
         let (commands, mut receiver) = mpsc::channel(8);
+        let (running, done) = std_mpsc::channel();
         let handle = Self {
             commands,
             events: Mutex::new(std_mpsc::channel().1),
             connected: Arc::new(AtomicBool::new(true)),
             generation: Arc::default(),
+            stop: Arc::default(),
             thread: None,
-            done: Mutex::new(std_mpsc::channel().1),
+            done: Mutex::new(done),
             command_timeout,
         };
-        let next = move |attempts| match receiver.blocking_recv() {
-            Some(Command::Lookup { reply, .. }) => {
-                let _ = reply.send(Ok(attempts));
-                Box::new(()) as Box<dyn std::any::Any + Send>
+        let next = move |attempts| {
+            let _: &std_mpsc::Sender<()> = &running;
+            match receiver.blocking_recv() {
+                Some(Command::Lookup { reply, .. }) => {
+                    let _ = reply.send(Ok(attempts));
+                    Box::new(()) as Box<dyn std::any::Any + Send>
+                }
+                Some(command) => match &command {
+                    Command::Snapshot { fills, .. } => Box::new(ScriptedSnapshot {
+                        fill_window: fills
+                            .as_ref()
+                            .map(|fills| (fills.start_index, fills.finish_index)),
+                        _command: command,
+                    })
+                        as Box<dyn std::any::Any + Send>,
+                    _ => Box::new(command),
+                },
+                None => Box::new(()),
             }
-            Some(command) => match &command {
-                Command::Snapshot { fills, .. } => Box::new(ScriptedSnapshot {
-                    fill_window: fills
-                        .as_ref()
-                        .map(|fills| (fills.start_index, fills.finish_index)),
-                    _command: command,
-                })
-                    as Box<dyn std::any::Any + Send>,
-                _ => Box::new(command),
-            },
-            None => Box::new(()),
         };
         (handle, Box::new(next))
     }
@@ -314,6 +377,7 @@ impl Drop for OrderRuntimeHandle {
     fn drop(&mut self) {
         // Never block or panic while requesting shutdown from Drop.
         let _ = self.commands.try_send(Command::Shutdown);
+        self.stop.ask();
         if let Some(thread) = self.thread.take() {
             let done = self
                 .done
@@ -330,36 +394,6 @@ impl Drop for OrderRuntimeHandle {
             }
         }
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn run(
-    profile: String,
-    account_id: Option<String>,
-    _lease: ProfileLease,
-    commands: mpsc::Receiver<Command>,
-    events: std_mpsc::Sender<Result<OrderEvent>>,
-    connected: Arc<AtomicBool>,
-    generation: Arc<AtomicU64>,
-    ready: Reply<()>,
-    finisher: Option<&'static logout_finisher::Finisher>,
-) {
-    run_with_connector(
-        _lease,
-        commands,
-        events,
-        connected,
-        generation,
-        ready,
-        finisher,
-        move || {
-            let profile = profile.clone();
-            let account_id = account_id.clone();
-            async move { connect_and_prepare(&profile, account_id.as_deref()).await }
-        },
-        Utc::now,
-    )
-    .await;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -459,7 +493,7 @@ async fn run_with_connector<C, F, N>(
             }
             Err(error) => {
                 connected.store(false, Ordering::Release);
-                if !is_retryable_order_session_error(&error) {
+                if !is_retryable_order_session_error(&error) && !is_forced_logout(&error) {
                     warn!(%error, "Rithmic order runtime preparation failed fatally; stopping runtime");
                     if let Some(ready) = ready.take() {
                         let _ = ready.send(Err(error));
@@ -528,6 +562,9 @@ where
     let mut in_flight = InFlight::default();
     let mut lists = list_queue::ListQueue::default();
     let mut heartbeat_confirmations = 0_u32;
+    let mut unreadable_at = 0;
+    let mut expiry = tokio::time::interval(Duration::from_millis(100));
+    expiry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let maintenance = || maintenance_active((policy.maintenance_now)());
     loop {
         if maintenance_active((policy.maintenance_now)()) {
@@ -545,6 +582,13 @@ where
                         reject_command(command, "Rithmic order runtime entered maintenance");
                         in_flight.fail(MAINTENANCE_UNKNOWN);
                         return ConnectedExit::Maintenance;
+                    }
+                    if let Command::ResumeSubmissions { generation, sequence, reply } = command {
+                        let current = generation == policy.generation.load(Ordering::Acquire)
+                            && sequence >= unreadable_at;
+                        policy.submissions_allowed |= current;
+                        let _ = reply.send(Ok(current));
+                        continue;
                     }
                     if !policy.submissions_allowed && command.is_submission() {
                         reject_command(
@@ -636,13 +680,14 @@ where
                 if let Err(error) = handled {
                     warn!(%error, "undecodable Rithmic order message; entries stopped until reconciliation");
                     policy.submissions_allowed = false;
+                    unreadable_at = policy.event_sequence.fetch_add(1, Ordering::AcqRel) + 1;
                     if events.send(Err(error.context(UNDECODABLE_MESSAGE))).is_err() {
                         in_flight.fail("Rithmic order command result is ambiguous");
                         return ConnectedExit::Shutdown;
                     }
                 }
             },
-            () = tokio::time::sleep(Duration::from_millis(100)), if !in_flight.pending.is_empty() => {
+            _ = expiry.tick(), if !in_flight.pending.is_empty() => {
                 if let Some(exit) = expired_exit(&mut in_flight, heartbeat_confirmations, policy.generation) {
                     return exit;
                 }
@@ -678,9 +723,7 @@ impl InFlight {
                 )));
                 continue;
             }
-            self.stage = Some(list_queue::Stage::new(
-                account_id, fills, deadline, limit, reply,
-            ));
+            self.stage = Some(list_queue::Stage::new(account_id, fills, limit, reply));
         }
     }
 
@@ -748,7 +791,7 @@ fn read_failure(
         return ConnectedExit::Maintenance;
     }
     in_flight.fail("Rithmic order command result is ambiguous");
-    if is_retryable_connection_error(&error) {
+    if is_retryable_connection_error(&error) || is_forced_logout(&error) {
         warn!(%error, "Rithmic order connection lost; reconnecting");
         return retry_exit(heartbeat_confirmations);
     }
@@ -1074,7 +1117,6 @@ mod list_queue {
         pub(super) fn new(
             account_id: Option<String>,
             fills: Option<FillWindow>,
-            deadline: Instant,
             limit: Duration,
             reply: Reply<(OrderStage, u64)>,
         ) -> Self {
@@ -1101,7 +1143,7 @@ mod list_queue {
                 requests,
                 replies,
                 live_update,
-                deadline,
+                deadline: Instant::now() + limit,
                 limit,
                 event_sequence: 0,
                 reply,
@@ -1210,6 +1252,7 @@ mod tests {
             events: Mutex::new(std_mpsc::channel().1),
             connected: Arc::new(AtomicBool::new(true)),
             generation: Arc::default(),
+            stop: Arc::default(),
             thread: None,
             done: Mutex::new(std_mpsc::channel().1),
             command_timeout: Duration::from_millis(100),
@@ -1248,6 +1291,7 @@ mod tests {
             events: Mutex::new(received),
             connected: Arc::new(AtomicBool::new(true)),
             generation: Arc::new(AtomicU64::new(1)),
+            stop: Arc::default(),
             thread: None,
             done: Mutex::new(std_mpsc::channel().1),
             command_timeout: COMMAND_TIMEOUT,
@@ -1874,7 +1918,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn forced_logout_stops_connected_runtime_without_reconnect() {
+    async fn forced_logout_reconnects_with_one_more_login_and_no_latch() {
         let _guard = crate::process_guard::flock();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
@@ -1885,9 +1929,12 @@ mod tests {
                 codec::encode(&protocol::ForcedLogout { template_id: 77 }).unwrap(),
             )
             .await;
+            drop(socket);
+            let socket = serve_order_startup(&listener).await;
             assert!(timeout(Duration::from_millis(1_500), listener.accept())
                 .await
                 .is_err());
+            socket
         });
 
         let (registry, profile) = super::super::transport::tests::fresh_test_registry();
@@ -1900,7 +1947,7 @@ mod tests {
             Plant::Order,
         )
         .unwrap()
-        .with_session_registry(registry, profile);
+        .with_session_registry(registry.clone(), profile);
         let (_command_tx, command_rx) = mpsc::channel(1);
         let (event_tx, event_rx) = std_mpsc::channel();
         let connected = Arc::new(AtomicBool::new(false));
@@ -1929,18 +1976,21 @@ mod tests {
             .recv_timeout(Duration::from_secs(2))
             .unwrap()
             .unwrap();
-        let error = event_rx
-            .recv_timeout(Duration::from_secs(2))
-            .unwrap()
-            .unwrap_err();
-        assert!(error.to_string().contains("terminated without reconnect"));
-        timeout(Duration::from_secs(2), runtime)
+        let socket = timeout(Duration::from_secs(15), server)
             .await
             .unwrap()
             .unwrap();
-        server.await.unwrap();
-        assert_eq!(generation.load(Ordering::Acquire), 1);
-        assert!(!connected.load(Ordering::Acquire));
+        assert!(event_rx.try_recv().is_err());
+        assert!(!runtime.is_finished());
+        assert_eq!(generation.load(Ordering::Acquire), 2);
+        assert!(connected.load(Ordering::Acquire));
+        assert!(!std::fs::read_dir(registry).unwrap().any(|entry| {
+            let name = entry.unwrap().file_name();
+            name.to_str().unwrap().starts_with("login-rejected")
+        }));
+        runtime.abort();
+        assert!(runtime.await.unwrap_err().is_cancelled());
+        drop(socket);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2335,6 +2385,11 @@ mod tests {
                 deadline: Instant::now() + COMMAND_TIMEOUT,
                 reply: lookup_tx,
             },
+            Command::ResumeSubmissions {
+                generation: 1,
+                sequence: 0,
+                reply: std_mpsc::sync_channel(1).0,
+            },
             Command::Shutdown,
             Command::Submit {
                 order: test_order(),
@@ -2346,7 +2401,7 @@ mod tests {
 
         assert_eq!(
             commands.map(|command| command.is_submission()),
-            [true, true, true, false, false, false, false, false]
+            [true, true, true, false, false, false, false, false, false]
         );
     }
 
@@ -4092,6 +4147,8 @@ mod tests {
             }
         }
 
+        include!("order_runtime/resident_line_tests.rs");
+
         fn wait<T>(reply: std_mpsc::Receiver<Result<T>>) -> Result<T> {
             reply.recv_timeout(Duration::from_secs(5)).unwrap()
         }
@@ -5268,8 +5325,7 @@ mod tests {
             let _guard = crate::process_guard::flock();
             let runtime = Runtime::start(|mut socket| async move {
                 request(&mut socket, 300).await;
-                let forced = protocol::ForcedLogout { template_id: 77 };
-                send(&mut socket, codec::encode(&forced).unwrap()).await;
+                send(&mut socket, heartbeat_response()).await;
                 socket
             })
             .await;

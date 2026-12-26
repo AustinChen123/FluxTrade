@@ -189,6 +189,7 @@ async fn order_runtime_drop_in_async_context_logs_out_within_bound() {
             events: Mutex::new(event_rx),
             connected,
             generation,
+            stop: Arc::default(),
             thread: Some(thread),
             done: Mutex::new(done),
             command_timeout: COMMAND_TIMEOUT,
@@ -220,6 +221,7 @@ fn order_runtime_drop_returns_within_bound_when_runtime_is_unresponsive() {
         events: Mutex::new(event_rx),
         connected,
         generation,
+        stop: Arc::default(),
         thread: Some(thread),
         done: Mutex::new(done),
         command_timeout: COMMAND_TIMEOUT,
@@ -250,6 +252,7 @@ fn order_runtime_drop_tolerates_a_panicked_runtime_thread() {
         events: Mutex::new(event_rx),
         connected,
         generation,
+        stop: Arc::default(),
         thread: Some(thread),
         done: Mutex::new(done),
         command_timeout: COMMAND_TIMEOUT,
@@ -307,7 +310,7 @@ async fn order_runtime_heartbeat_timeout_logs_out_then_reconnects() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn order_runtime_forced_logout_closes_without_logout_request() {
+async fn order_runtime_forced_logout_closes_without_logout_request_and_is_retried_at_login_too() {
     let _guard = crate::process_guard::flock();
     timeout(Duration::from_secs(15), async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -324,20 +327,23 @@ async fn order_runtime_forced_logout_closes_without_logout_request() {
                 .unwrap()
                 .unwrap()
                 .unwrap());
-            assert!(timeout(Duration::from_millis(1_500), listener.accept())
-                .await
-                .is_err());
+            let mut socket = serve_handshake(&listener).await;
+            send(
+                &mut socket,
+                codec::encode(&protocol::ForcedLogout { template_id: 77 }).unwrap(),
+            )
+            .await;
+            drop(socket);
+            serve_order_startup(&listener).await
         });
         let (_commands, _, runtime) = start_runtime(
             url,
             login_parameters(),
             "order-logout-forced-loopback",
         );
-        server.await.unwrap();
-        timeout(Duration::from_secs(2), runtime)
-            .await
-            .unwrap()
-            .unwrap();
+        drop(server.await.unwrap());
+        runtime.abort();
+        assert!(runtime.await.unwrap_err().is_cancelled());
     })
     .await
     .unwrap();

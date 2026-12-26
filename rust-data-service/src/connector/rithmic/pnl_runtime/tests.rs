@@ -76,11 +76,12 @@ impl Fixture {
         PnlRuntimeHandle::spawn(
             identity(),
             answer_timeout,
-            move || {
-                connect(config::RuntimeConfig {
+            move |stop| {
+                let runtime = config::RuntimeConfig {
                     url: url.clone(),
                     login: login.clone(),
-                })
+                };
+                connect(runtime, stop)
             },
             now,
         )
@@ -570,12 +571,7 @@ async fn a_live_session_of_the_same_profile_is_waited_for() {
     serve_one(&handle, &mut socket, 9).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn refused_login_latches_and_no_further_login_follows() {
-    let _guard = crate::process_guard::flock();
-    let fixture = fixture().await;
-    let handle = Arc::new(fixture.start(WAIT));
-
+async fn login_request(fixture: &Fixture) -> Socket {
     let (stream, _) = fixture.listener.accept().await.unwrap();
     let mut discovery = accept_async(stream).await.unwrap();
     assert_template(next_message(&mut discovery).await, 16);
@@ -592,8 +588,12 @@ async fn refused_login_latches_and_no_further_login_follows() {
     let (stream, _) = fixture.listener.accept().await.unwrap();
     let mut login = accept_async(stream).await.unwrap();
     assert_template(next_message(&mut login).await, 10);
+    login
+}
+
+async fn refuse(login: &mut Socket) {
     send(
-        &mut login,
+        login,
         protocol::ResponseLogin {
             template_id: 11,
             rp_code: vec!["13".into(), "permission denied".into()],
@@ -601,6 +601,16 @@ async fn refused_login_latches_and_no_further_login_follows() {
         },
     )
     .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn refused_login_latches_and_no_further_login_follows() {
+    let _guard = crate::process_guard::flock();
+    let fixture = fixture().await;
+    let handle = Arc::new(fixture.start(WAIT));
+
+    let mut login = login_request(&fixture).await;
+    refuse(&mut login).await;
 
     fixture.assert_no_connection(QUIET).await;
     assert!(handle.thread.as_ref().unwrap().is_finished());
@@ -608,6 +618,8 @@ async fn refused_login_latches_and_no_further_login_follows() {
     let restarted = fixture.start(WAIT);
     fixture.assert_no_connection(QUIET).await;
     assert!(restarted.thread.as_ref().unwrap().is_finished());
+    let stopper = Arc::clone(&handle);
+    blocking(move || stopper.stop()).await;
     for stopped in [&*handle, &restarted] {
         let reason = stopped.stopped_reason().unwrap();
         assert!(reason.contains(latch.to_str().unwrap()), "{reason}");
@@ -762,8 +774,60 @@ async fn stop_logs_out_and_reads_as_stopped() {
     let stopped = tokio::task::spawn_blocking(move || stopper.stop());
     confirm_logout(&mut socket).await;
     stopped.await.unwrap();
+    assert!(!handle.is_connected());
     let error = handle.position(WAIT).unwrap_err().to_string();
     assert!(error.contains("stopped by the caller"), "{error}");
     assert!(!error.contains("for good"), "{error}");
     assert!(handle.stopped_reason().is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refusal_that_arrives_after_stop_is_latched_and_stays_the_reason() {
+    let _guard = crate::process_guard::flock();
+    let fixture = fixture().await;
+    let handle = Arc::new(fixture.start(WAIT));
+    let mut login = login_request(&fixture).await;
+    let stopper = Arc::clone(&handle);
+    let stopped = tokio::task::spawn_blocking(move || stopper.stop());
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    refuse(&mut login).await;
+    stopped.await.unwrap();
+    let latch = fixture.dir.join("login-rejected.");
+    let reason = handle.stopped_reason().unwrap();
+    assert!(reason.contains(latch.to_str().unwrap()), "{reason}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_login_follows_a_stop_or_a_drop_during_a_slow_connect() {
+    let _guard = crate::process_guard::flock();
+    for by_drop in [false, true] {
+        let fixture = fixture().await;
+        let handle = Arc::new(fixture.start(WAIT));
+        let (stream, _) = fixture.listener.accept().await.unwrap();
+        let mut discovery = accept_async(stream).await.unwrap();
+        assert_template(next_message(&mut discovery).await, 16);
+        let started = std::time::Instant::now();
+        let stopper = Arc::clone(&handle);
+        let kept = (!by_drop).then_some(handle);
+        blocking(move || {
+            if by_drop {
+                drop(stopper);
+            } else {
+                stopper.stop();
+            }
+        })
+        .await;
+        assert!(started.elapsed() < Duration::from_millis(1500));
+        let system_info = protocol::ResponseRithmicSystemInfo {
+            template_id: 17,
+            rp_code: vec!["0".into()],
+            system_name: vec!["test-system".into()],
+            ..Default::default()
+        };
+        let _ = discovery
+            .send(Message::Binary(codec::encode(&system_info).unwrap().into()))
+            .await;
+        fixture.assert_no_connection(QUIET).await;
+        drop(kept);
+    }
 }

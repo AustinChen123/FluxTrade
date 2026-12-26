@@ -566,7 +566,7 @@ fn latch_path(dir: &Path, user: &str, system: &str) -> PathBuf {
     dir.join(format!("login-rejected.{}.{}.json", hex(user), hex(system)))
 }
 
-fn check_latch(dir: &Path, user: &str, system: &str) -> Result<(), Refusal> {
+pub(crate) fn check_latch(dir: &Path, user: &str, system: &str) -> Result<(), Refusal> {
     let path = latch_path(dir, user, system);
     match fs::metadata(&path) {
         Ok(_) => {

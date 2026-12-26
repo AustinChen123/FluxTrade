@@ -1155,7 +1155,7 @@ callpoint_pair!(
     order_runtime_start_closed_gate_opens_no_socket,
     order_runtime_start_open_gate_connects,
     |profile: String| async move {
-        super::super::order_session::connect_and_prepare(&profile, None)
+        super::super::order_session::connect_and_prepare(&profile, None, Default::default())
             .await
             .map(|(connection, _, _, _)| drop(connection))
     }

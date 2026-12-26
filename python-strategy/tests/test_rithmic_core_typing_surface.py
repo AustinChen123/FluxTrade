@@ -59,6 +59,8 @@ def test_feature_typing_surface_is_separate_and_exact() -> None:
         "__init__": ("self", "profile", "account_id"),
         "is_connected": ("self",),
         "connection_generation": ("self",),
+        "stop": ("self",),
+        "resume_submissions": ("self", "generation", "sequence"),
         "submit": (
             "self",
             "client_order_id",

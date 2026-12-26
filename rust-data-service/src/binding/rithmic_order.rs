@@ -167,6 +167,17 @@ impl PyOrderClient {
         Ok(self.runtime.connection_generation())
     }
 
+    fn stop(&self, py: Python<'_>) {
+        let runtime = &self.runtime;
+        py.allow_threads(|| runtime.stop());
+    }
+
+    fn resume_submissions(&self, py: Python<'_>, generation: u64, sequence: u64) -> PyResult<bool> {
+        let runtime = &self.runtime;
+        py.allow_threads(|| runtime.resume_submissions(generation, sequence))
+            .map_err(|error| runtime_error(py, error))
+    }
+
     #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (client_order_id, exchange, symbol, quantity, side, order_type, price=None))]
     fn submit(
@@ -969,6 +980,34 @@ def run(expected_field):
             drop(asked);
             assert!(free, "the call holds the GIL");
             waiting.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn stop_and_resume_leave_the_gil_free() {
+        let (handle, next) = OrderRuntimeHandle::scripted(Duration::from_secs(10));
+        let client = client(handle);
+        type Call = fn(&PyOrderClient, Python<'_>);
+        let calls: [Call; 2] = [
+            |client, py| assert!(client.resume_submissions(py, 1, 0).is_err()),
+            |client, py| client.stop(py),
+        ];
+        let mut waiting = Vec::new();
+        for call in calls {
+            let caller = Python::with_gil(|py| client.clone_ref(py));
+            let (called, started) = std::sync::mpsc::channel();
+            waiting.push(std::thread::spawn(move || {
+                Python::with_gil(|py| {
+                    called.send(()).unwrap();
+                    call(&caller.borrow(py), py);
+                })
+            }));
+            started.recv().unwrap();
+            assert!(gil_is_free(), "the call holds the GIL");
+        }
+        drop(next);
+        for call in waiting {
+            call.join().unwrap();
         }
     }
 

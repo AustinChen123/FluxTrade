@@ -3,8 +3,8 @@ use super::{
     ledger::{self, AccountIdentity, AccountSummarySnapshot, InstrumentPositionSnapshot},
     ledger_runtime::{accept_pnl_event, wait_for_heartbeat, PNL_SNAPSHOT_KEY, SNAPSHOT_TIMEOUT},
     logout_finisher, protocol,
-    session::{self, LoginParameters, Plant},
-    session_registry::{Refusal, Registry, SessionKey},
+    session::{self, LineStop, LoginParameters, Plant},
+    session_registry::{check_latch, Refusal},
     transport::{self, ConnectionEvent, RithmicConnection},
 };
 use anyhow::{Context, Result};
@@ -36,7 +36,6 @@ type Reply = std_mpsc::SyncSender<Result<PnlPositions>>;
 
 enum Command {
     Position(Reply),
-    Shutdown,
 }
 
 pub(crate) struct PnlRuntimeHandle {
@@ -44,6 +43,7 @@ pub(crate) struct PnlRuntimeHandle {
     connected: Arc<AtomicBool>,
     stopped: Arc<OnceLock<String>>,
     closed: AtomicBool,
+    stop: Arc<LineStop>,
     thread: Option<JoinHandle<()>>,
     done: Mutex<std_mpsc::Receiver<()>>,
 }
@@ -54,9 +54,9 @@ impl PnlRuntimeHandle {
         Self::spawn(
             account,
             SNAPSHOT_TIMEOUT,
-            move || {
+            move |stop| {
                 let profile = profile.clone();
-                async move { connect(config::load(&profile, Plant::Pnl)?).await }
+                async move { connect(config::load(&profile, Plant::Pnl)?, stop).await }
             },
             Utc::now,
         )
@@ -65,11 +65,11 @@ impl PnlRuntimeHandle {
     fn spawn<C, F, N>(
         account: AccountIdentity,
         timeout: Duration,
-        connect: C,
+        mut connect: C,
         now: N,
     ) -> Result<Self>
     where
-        C: FnMut() -> F + Send + 'static,
+        C: FnMut(Arc<LineStop>) -> F + Send + 'static,
         F: Future<Output = Result<RithmicConnection>>,
         N: Fn() -> DateTime<Utc> + Send + 'static,
     {
@@ -78,6 +78,8 @@ impl PnlRuntimeHandle {
         let thread_connected = Arc::clone(&connected);
         let stopped = Arc::new(OnceLock::new());
         let thread_stopped = Arc::clone(&stopped);
+        let stop = Arc::<LineStop>::default();
+        let thread_stop = Arc::clone(&stop);
         let unbuilt = Arc::clone(&stopped);
         let (done_tx, done) = std_mpsc::channel::<()>();
         let thread = thread::Builder::new()
@@ -85,16 +87,24 @@ impl PnlRuntimeHandle {
             .spawn(move || {
                 let _done = done_tx;
                 let finisher = logout_finisher::global();
-                let task = run(
+                let stop = &thread_stop;
+                let line = run(
                     account,
                     timeout,
                     receiver,
-                    thread_connected,
+                    Arc::clone(&thread_connected),
                     thread_stopped,
                     finisher,
-                    connect,
+                    move || stop.watch_login(connect(Arc::clone(stop))),
                     now,
                 );
+                let task = async {
+                    tokio::select! {
+                        biased;
+                        () = stop.end_line() => thread_connected.store(false, Ordering::Release),
+                        () = line => {}
+                    }
+                };
                 if let Some(finisher) = finisher {
                     finisher.handle().block_on(task);
                     return;
@@ -116,6 +126,7 @@ impl PnlRuntimeHandle {
             connected,
             stopped,
             closed: AtomicBool::new(false),
+            stop,
             thread: Some(thread),
             done: Mutex::new(done),
         })
@@ -172,7 +183,7 @@ impl PnlRuntimeHandle {
     #[allow(dead_code)]
     pub(crate) fn stop(&self) {
         self.closed.store(true, Ordering::Release);
-        let _ = self.commands.try_send(Command::Shutdown);
+        self.stop.ask();
         let done = self.done.lock().unwrap_or_else(|error| error.into_inner());
         if let Err(std_mpsc::RecvTimeoutError::Timeout) = done.recv_timeout(DROP_JOIN_BOUND) {
             warn!(
@@ -193,15 +204,25 @@ impl PnlRuntimeHandle {
     ) {
         let (commands, mut receiver) = mpsc::channel(8);
         let (done_tx, done) = std_mpsc::channel();
+        let stop = Arc::<LineStop>::default();
         let handle = Self {
             commands,
             connected: Arc::new(AtomicBool::new(connected)),
             stopped: Arc::default(),
             closed: AtomicBool::new(false),
+            stop: Arc::clone(&stop),
             thread: Some(thread::spawn(|| {})),
             done: Mutex::new(done),
         };
-        let next = move || Box::new(receiver.blocking_recv()) as Box<dyn std::any::Any + Send>;
+        let next = move || {
+            let runtime = tokio::runtime::Builder::new_current_thread().build();
+            Box::new(runtime.expect("test runtime").block_on(async {
+                tokio::select! {
+                    command = receiver.recv() => command,
+                    () = stop.end_line() => None,
+                }
+            })) as Box<dyn std::any::Any + Send>
+        };
         (handle, next, done_tx)
     }
 
@@ -215,7 +236,7 @@ impl PnlRuntimeHandle {
                 account_id: "ACCOUNT".into(),
             },
             SNAPSHOT_TIMEOUT,
-            move || async move { Err(anyhow::anyhow!(message)) },
+            move |_| async move { Err(anyhow::anyhow!(message)) },
             || "2026-09-21T16:00:00Z".parse().expect("fixed time"),
         )
     }
@@ -223,27 +244,18 @@ impl PnlRuntimeHandle {
 
 impl Drop for PnlRuntimeHandle {
     fn drop(&mut self) {
-        let _ = self.commands.try_send(Command::Shutdown);
-        if let Some(thread) = self.thread.take() {
-            let done = self
-                .done
-                .get_mut()
-                .unwrap_or_else(|error| error.into_inner());
-            match done.recv_timeout(DROP_JOIN_BOUND) {
-                Err(std_mpsc::RecvTimeoutError::Timeout) => warn!(
-                    bound = ?DROP_JOIN_BOUND,
-                    "Rithmic PNL runtime did not stop within the bound; detaching its thread"
-                ),
-                _ => {
-                    let _ = thread.join();
-                }
-            }
+        self.stop();
+        if let Some(thread) = self.thread.take().filter(JoinHandle::is_finished) {
+            let _ = thread.join();
         }
     }
 }
 
-async fn connect(runtime: config::RuntimeConfig) -> Result<RithmicConnection> {
-    let login = runtime.login.with_hourly_login_cap(HOURLY_LOGINS);
+async fn connect(runtime: config::RuntimeConfig, stop: Arc<LineStop>) -> Result<RithmicConnection> {
+    let login = runtime
+        .login
+        .with_hourly_login_cap(HOURLY_LOGINS)
+        .with_stop(stop);
     let mut connection = transport::connect_with_maintenance_guard(
         &runtime.url,
         login.clone(),
@@ -260,16 +272,10 @@ fn with_latch_path(error: anyhow::Error, login: &LoginParameters) -> anyhow::Err
     if session::login_rejection(&error).is_none() {
         return error;
     }
-    let Some((dir, profile)) = login.session_registry() else {
+    let Some((dir, _)) = login.session_registry() else {
         return error;
     };
-    let key = SessionKey {
-        user: login.user().to_string(),
-        system: login.system_name().to_string(),
-        plant: login.plant_label().to_string(),
-        profile: profile.to_string(),
-    };
-    match Registry::shared(dir).and_then(|registry| registry.reserve(&key)) {
+    match check_latch(dir, login.user(), login.system_name()) {
         Err(refusal @ Refusal::LoginRejectedLatched(_)) => error.context(refusal.to_string()),
         _ => error,
     }
@@ -277,7 +283,7 @@ fn with_latch_path(error: anyhow::Error, login: &LoginParameters) -> anyhow::Err
 
 fn retryable(error: &anyhow::Error) -> bool {
     transport::is_retryable_connection_error(error)
-        || session::failure_diagnostics(error).0 == "forced_logout"
+        || session::is_forced_logout(error)
         || matches!(
             error
                 .chain()
@@ -318,7 +324,7 @@ async fn refuse_for(commands: &mut mpsc::Receiver<Command>, delay: Duration) -> 
                         "Rithmic PNL session is reconnecting; ask again"
                     )));
                 }
-                Some(Command::Shutdown) | None => return true,
+                None => return true,
             }
         }
     }
@@ -430,7 +436,7 @@ where
         tokio::select! {
             command = commands.recv() => match command {
                 Some(Command::Position(reply)) => questions.push_back(reply),
-                Some(Command::Shutdown) | None => return Ok(()),
+                None => return Ok(()),
             },
             event = connection.next_event_guarded(maintenance) => match event? {
                 ConnectionEvent::HeartbeatConfirmed => *heartbeats = heartbeats.saturating_add(1),
