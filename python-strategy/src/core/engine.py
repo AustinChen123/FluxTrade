@@ -1781,6 +1781,8 @@ class StrategyEngine:
                 ),
             }
         )
+        if word == SYSTEM_STATE_OK and self.ops_safety.state_word(state) != word:
+            self._write_system_state(state)
 
     def _halt_for_kill_switch(self) -> None:
         with self._startup_gate_lock:

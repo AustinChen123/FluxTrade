@@ -474,6 +474,104 @@ def test_kill_stored_during_clear_write_survives_a_lost_rewrite(
     assert _restart_locked(engine, store, sessions) == (True, ["b"])
 
 
+@pytest.mark.parametrize("kind", ["kill", "system"])
+@pytest.mark.parametrize("point", ["word_record", "before_mset"])
+def test_lock_during_clear_redis_write_survives_a_database_outage(
+    clearing, sessions, point, kind
+):
+    engine, store = clearing
+    ops = engine.ops_safety
+    engine._handle_command(_kill("a"))
+    record = ops.kill_record_json
+    fired = []
+
+    def system_lock():
+        engine._halt_for_kill_switch()
+        with pytest.raises(RuntimeError, match="db down"):
+            _lock(ops, actor="rithmic_order_stream")
+        engine._write_system_state("LOCKDOWN")
+
+    def lock_now(at):
+        if at != point or fired:
+            return
+        fired.append(True)
+        ops._db_session_factory = MagicMock(side_effect=RuntimeError("db down"))
+        if kind == "kill":
+            engine._receive_command(_kill("b"))
+            _wait_kills(engine)
+        else:
+            engine.executor.submit(system_lock).result(5)
+        assert store[engine._system_state_key] == "LOCKDOWN"
+
+    def record_json(state=None):
+        lock_now("word_record")
+        return record(state)
+
+    def redis(values):
+        lock_now("before_mset")
+        store.update(values)
+
+    ops.kill_record_json = record_json
+    engine.redis_client.mset.side_effect = redis
+    engine._receive_command(CLEAR)
+    _drain(engine)
+
+    assert fired and _halted(engine)
+    assert [e["state"] for e in _kill_events(sessions)] == ["LOCKDOWN", "OK"]
+    assert store[engine._system_state_key] == "LOCKDOWN"
+    locked, ids = _restart_locked(engine, store, sessions)
+    assert locked and len(ids) == 1
+    assert ids[0] == "b" if kind == "kill" else ids[0].startswith("lock:")
+
+
+@pytest.mark.parametrize("state", ["OK", "LOCKDOWN"])
+def test_system_state_without_a_new_lock_is_written_once(clearing, state):
+    engine, store = clearing
+    engine.ops_safety.kill_received("a")
+
+    engine._write_system_state(state)
+
+    engine.redis_client.mset.assert_called_once()
+    assert store[engine._system_state_key] == state
+
+
+def test_release_runs_under_the_record_lock(clearing):
+    ops = clearing[0].ops_safety
+    held = []
+
+    assert ops.release_if_clear(lambda: held.append(ops._kill_record_lock.locked()))
+    assert held == [True]
+
+
+def test_startup_reads_done_between_reconcile_result_and_heartbeat(clearing):
+    engine, _ = clearing
+    _stub_startup(engine)
+    seen = []
+
+    def watch(name, result=None):
+        def step(*_args):
+            seen.append((name, engine._startup_reads_done.is_set()))
+            return result
+
+        return step
+
+    engine._check_system_state = MagicMock(return_value=True)
+    engine._can_auto_resume_after_startup_recovery = watch("apply", True)
+    engine._persisted_lockdown = MagicMock(return_value=False)
+    engine._resume_after_kill_switch = watch("resume")
+    engine._start_heartbeat = watch("heartbeat")
+    engine._restore_active_strategies_on_startup = watch("restore")
+
+    engine.startup(leadership_guard=lambda: None)
+
+    assert seen == [
+        ("apply", False),
+        ("resume", False),
+        ("heartbeat", True),
+        ("restore", True),
+    ]
+
+
 def test_stays_locked_warning_is_logged_outside_the_record_lock(clearing):
     ops = clearing[0].ops_safety
     ops.kill_received("a")
